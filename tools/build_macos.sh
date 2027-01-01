@@ -7,7 +7,7 @@ if [[ "$(uname -sm)" != "Darwin arm64" || "$(sw_vers -productVersion | cut -d. -
     echo "Monocyte needs macOS 15 or newer on Apple silicon." >&2
     exit 1
 fi
-if ! xcrun --find swiftc >/dev/null || ! xcrun --find git >/dev/null; then
+if ! xcrun --find clang >/dev/null || ! xcrun --find git >/dev/null; then
     echo "Install Apple's Command Line Tools with xcode-select --install and try again." >&2
     exit 1
 fi
@@ -25,11 +25,12 @@ fi
 work=$(mktemp -d /private/tmp/monocyte.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 workdir="$work/build.noindex"
-mkdir -p "$workdir/source/cli" "$workdir/source/wasm"
+mkdir -p "$workdir/source/desktop" "$workdir/source/cli" "$workdir/source/wasm"
 source_dir="$workdir/source"
 cp ./*.blood package.lock blood-lint.json "$source_dir/"
 cp cli/*.blood "$source_dir/cli/"
 cp wasm/*.blood "$source_dir/wasm/"
+cp desktop/*.blood "$source_dir/desktop/"
 
 # Prefer a matching toolchain. Otherwise verify a temporary pinned archive.
 compiler=${BLOOD_BIN:-blood}
@@ -57,21 +58,13 @@ cmp package.lock "$source_dir/package.lock"
 bundle="$workdir/Monocyte.app"
 contents="$bundle/Contents"
 res="$contents/Resources"
-dash="$res/dashboard"
-mkdir -p "$contents/MacOS" "$contents/Helpers" "$dash/fonts" "$dash/data" "$workdir/Monocyte.iconset"
+mkdir -p "$contents/MacOS" "$contents/Helpers" "$res/data"
 cp macos/Info.plist "$contents/"
 cp "$workdir/cyte" "$contents/Helpers/cyte"
-cp LICENSE-APACHE LICENSE-MIT "$res/"
-cp dashboard/{index.html,*.js,*.css,*.svg} "$dash/"
-cp dashboard/data/{block-*,pages-*,trace-*,bloodwork-samples,live-demo,receipts}.json "$dash/data/"
-cp dashboard/fonts/{geist.woff2,geist-license.txt} "$dash/fonts/"
-
-echo "Building the dashboard window and icon..."
-sdk=$(xcrun --show-sdk-path)
-xcrun swiftc -sdk "$sdk" -swift-version 6 -target arm64-apple-macos15.0 -O \
-    macos/Engine.swift macos/main.swift -o "$contents/MacOS/Monocyte"
-xcrun swift -sdk "$sdk" macos/Icon.swift docs/screens/monocyte.svg "$workdir/Monocyte.iconset"
-iconutil -c icns "$workdir/Monocyte.iconset" -o "$res/Monocyte.icns"
+cp LICENSE-APACHE LICENSE-MIT macos/Monocyte.icns "$res/"
+cp dashboard/data/{block-*,pages-*,trace-*,bloodwork-samples,live-demo,receipts}.json desktop/presets.json "$res/data/"
+(cd "$source_dir/desktop" && "$compiler" build desktop.main --release --opt z -o "$contents/MacOS/Monocyte")
+cmp package.lock "$source_dir/package.lock"
 codesign --force --sign - --identifier org.emonad.Monocyte.cyte "$contents/Helpers/cyte"
 codesign --force --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"

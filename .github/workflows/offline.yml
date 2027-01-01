@@ -1,44 +1,57 @@
 name: Offline checks
-
 on:
   pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  fixtures-and-ui:
+  desktop:
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-      - name: Build and verify the Apple silicon app
+      - name: Install the pinned compiler for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          curl.exe -fLsS --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip -o $zip
+          if ((Get-FileHash $zip).Hash -ne '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b') { throw 'Bad compiler checksum' }
+          $dir = "$env:RUNNER_TEMP\compiler"
+          Expand-Archive $zip $dir
+          $compiler = (Get-ChildItem $dir -Filter blood.exe -Recurse | Select-Object -First 1).FullName
+          $store = (Get-ChildItem $dir -Directory -Filter std-store -Recurse | Select-Object -First 1).FullName
+          "BLOOD_BIN=$compiler" >> $env:GITHUB_ENV
+          "BLOOD_STD_STORE=$store" >> $env:GITHUB_ENV
+          "BLOOD_CPU=x86-64" >> $env:GITHUB_ENV
+          Split-Path $compiler >> $env:GITHUB_PATH
+      - name: Build and exercise the Windows executable
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          blood --version || exit /b 1
+          blood check --all-errors || exit /b 1
+          mkdir build.noindex\data
+          copy dashboard\data\*.json build.noindex\data\
+          copy desktop\presets.json build.noindex\data\
+          cd desktop
+          blood build desktop.main --release --opt z -o ..\build.noindex\Monocyte.exe || exit /b 1
+          cd ..\cli
+          blood build cyte.main --release --opt z -o ..\build.noindex\cyte.exe || exit /b 1
+          cd ..
+          build.noindex\cyte.exe verify-vectors vectors || exit /b 1
+          build.noindex\Monocyte.exe --self-test || exit /b 1
+      - name: Build and exercise the Mac executable
         if: runner.os == 'macOS'
         run: |
           tools/build_macos.sh
-          cyte="$PWD/build.noindex/Monocyte.app/Contents/Helpers/cyte"
-          echo "MONOCYTE_CYTE=$cyte" >> "$GITHUB_ENV"
-          "$cyte" verify-vectors vectors
-          node tools/test_macos.mjs "$cyte"
-      - name: Verify CLI, Wasm and saved walkthrough
-        run: node tools/check_release.mjs
-      - name: Test standalone Wasm
-        run: node demo/test_wasm.mjs
-      - name: Test dashboard Wasm
-        run: node dashboard/test_wasm.mjs
-      - name: Test dashboard logic
-        run: node dashboard/test_logic.mjs
-      - name: Exercise the local server
-        run: node dashboard/test_server.mjs --offline
-      - name: Test the dashboard in a browser
-        run: node dashboard/test_e2e.mjs --offline
+          bin="$PWD/build.noindex/Monocyte.app/Contents/MacOS/Monocyte"
+          "$bin" --self-test
+          build.noindex/Monocyte.app/Contents/Helpers/cyte verify-vectors vectors

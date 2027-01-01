@@ -1,0 +1,35 @@
+namespace desktop
+pub fn verify(mut st: State) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if count(st.presets) != 9 || n(st.feed,"head") == 0 || count(node(st.receipts,"wall")) == 0 { return false }
+    for i in 0..9u64 {
+        preset(mut st, i)
+        let exp = node(item(st.presets,i),"expect")
+        if n(st.monad,"gas_used") != n(node(exp,"monad"),"gas") || n(st.cancun,"gas_used") != n(node(exp,"cancun"),"gas")
+            || s(st.monad,"status") != s(node(exp,"monad"),"status") || s(st.cancun,"status") != s(node(exp,"cancun"),"status") {
+            std.sys.Stdio.eprintln("Preset ${i} failed. ${clip(st.monad.encode(),260)} / ${clip(st.cancun.encode(),260)}")
+            return false
+        }
+    }
+    for t in 3u64..6u64 {
+        let total: u64 = if t == 4 { 8 } else { 3 }
+        for i in 0..total {
+            let id = fixture(t,i)
+            let doc = saved(st.root,id)
+            if !yes(doc,"ok") { std.sys.Stdio.eprintln("Missing ${id}"); return false }
+        }
+    }
+    std.sys.Stdio.eprintln("Verified 9 dual-spec presets and 14 replay fixtures")
+    true
+}
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let home = std.path.parent(std.sys.Process.self_path()?) ?? "."
+        let local = std.path.join(home,"data")
+        let bundled = !(std.sys.Fs.exists(local) ?? false)
+        let root = if bundled { std.path.join(home,"../Resources/data") } else { local }
+        let st = initialize(root)
+        let arg = std.sys.Env.arg(0) ?? ""
+        if arg == "--self-test" { return if verify(mut st) { 0 } else { 1 } }
+        0
+    }
+}

@@ -18,7 +18,7 @@ namespace cyte
 const SERVE_DEFAULT_PORT: u64 = 8756
 const SERVE_MIN_PORT: u64 = 1024
 const SERVE_MAX_PORT: u64 = 65535
-const SERVE_VERSION_LINE: str = "cyte 0.3.0 (MONAD_TEN/Cancun/Constantinople/Frontier specs, core caps: [])"
+const SERVE_VERSION_LINE: str = "cyte 0.4.0 (MONAD_TEN/Cancun/Constantinople/Frontier specs, core caps: [])"
 
 const SERVE_RID_ROOT: u32 = 0u32
 const SERVE_RID_HEALTH: u32 = 1u32

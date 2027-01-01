@@ -1,0 +1,193 @@
+namespace desktop
+
+// Borrow data from the current document. Never clone a whole trace per row.
+pub fn node(d: std.json.Value, key: str) -> view std.json.Value from { d } {
+    if d.get_view(key) is .Some(x) { return x }
+    d
+}
+pub fn item(d: std.json.Value, i: u64) -> view std.json.Value from { d } {
+    if d.at_view(i) is .Some(x) { return x }
+    d
+}
+pub fn count(d: std.json.Value) -> u64 { if d.is_array() { d.len() } else { 0 } }
+pub fn s(d: std.json.Value, key: str) -> str {
+    if d.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+pub fn n(d: std.json.Value, key: str) -> u64 {
+    if d.get_view(key) is .Some(x) { return x.as_u64() ?? 0u64 }
+    0
+}
+pub fn yes(d: std.json.Value, key: str) -> bool {
+    if d.get_view(key) is .Some(x) { return x.as_bool() ?? false }
+    false
+}
+pub fn piece(t: str, a: u64, z: u64) -> str {
+    let b = std.text.Builder.new()
+    let end = std.text.floor_char_boundary(t, std.num.min(z, t.len()))
+    let start = std.text.floor_char_boundary(t, std.num.min(a, end))
+    b.push_str_range(t, start, end - start)
+    b.to_str()
+}
+pub fn clip(t: str, limit: u64) -> str {
+    if t.len() <= limit { return t.clone() }
+    "${piece(t, 0, limit)}…"
+}
+pub fn short(t: str) -> str {
+    if t.len() <= 17 { return t.clone() }
+    "${piece(t, 0, 8)}…${piece(t, t.len()-6, t.len())}"
+}
+pub fn digits(x: u64) -> str {
+    let t = "${x}"
+    let z = t.len()
+    if z < 4 { return t.clone() }
+    let b = std.text.Builder.new()
+    for i in 0..z {
+        if i > 0 && (z-i)%3 == 0 { b.push_str(",") }
+        b.push_str_range(t,i,1)
+    }
+    b.to_str()
+}
+pub fn decimal(x: u64) -> str { "${x/10}.${x%10}" }
+pub fn title(i: u64) -> str {
+    match i {
+        0 => "Overview", 1 => "Live", 2 => "Bloodwork", 3 => "Trace",
+        4 => "Block replay", 5 => "Storage pages", 6 => "Lab", _ => "Receipts",
+    }
+}
+pub fn fixture(tab: u64, i: u64) -> str {
+    let name = if i == 0 { "usdc" } else if i == 1 { "swap" } else { "aggregator" }
+    match tab {
+        3 => "trace-${name}", 5 => "pages-${name}",
+        4 => match i {
+            0 => "block-demo", 1 => "block-emo-day1", 2 => "block-monad-ten", 3 => "block-unlock",
+            4 => "block-815ba71", 5 => "block-815ba78", 6 => "block-815ba7c", _ => "block-815ba7d",
+        },
+        _ => "live-demo",
+    }
+}
+pub fn sample_key(i: u64) -> str {
+    match i {
+        0 => "bleed", 1 => "eoa", 2 => "clz_monad", 3 => "clz_cancun",
+        4 => "empty", 5 => "usdc_tx", _ => "usdc_addr",
+    }
+}
+
+pub enum Msg {
+    Tab { id: u64 }, Example { id: u64 }, Select { id: u64 }, Mode { id: u64 },
+    Edit { field: u64, value: str }, Page { next: bool }, Frame { id: u64 },
+    Jump { tab: u64, value: str }, Rotate { angle: f32 }, Copy { value: str },
+    Pause, Demo, Palette, Escape, Run, Pin, Export, Markdown, Cancel, Back, Pulse, Spin,
+    Entry { id: u64 }, Accept, None,
+}
+pub struct State {
+    root: str
+    tab: u64 = 0
+    feed: std.json.Value = .Null
+    recorded: std.json.Value = .Null
+    presets: std.json.Value = .Null
+    samples: std.json.Value = .Null
+    receipts: std.json.Value = .Null
+    report: std.json.Value = .Null
+    baseline: std.json.Value = .Null
+    trace: std.json.Value = .Null
+    block: std.json.Value = .Null
+    pages: std.json.Value = .Null
+    monad: std.json.Value = .Null
+    cancun: std.json.Value = .Null
+    selected: u64 = 0
+    active: u64 = 0
+    frame: u64 = 0
+    offset: u64 = 0
+    mode: u64 = 0
+    severity: u64 = 0
+    input: str = ""
+    code: str = ""
+    gas: str = ""
+    data: str = ""
+    extra: str = ""
+    query: str = ""
+    command: str = ""
+    message: str = ""
+    palette: bool = false
+    pause: bool = false
+    demo: bool = true
+    live: bool = false
+    pulse: bool = false
+    spin: bool = true
+    angle: f32 = 0.0
+    pending: Msg = .None
+    busy: bool = false
+    lab_id: u64 = 0
+    scan_id: u64 = 0
+    scan_mode: u64 = 0
+    scan_input: str = ""
+    scan_spec: str = "monad"
+    trace_id: u64 = 0
+    block_id: u64 = 0
+    pages_id: u64 = 0
+    matches: Vec<u64> = []
+}
+
+pub fn read_doc(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return .Null
+    std.json.Value.parse_bytes(bytes.view_of()) ?? .Null
+}
+pub fn saved(root: str, id: str) -> std.json.Value needs { std.sys.Fs } {
+    read_doc(std.path.join(root,"${id}.json"))
+}
+pub fn execute(req: str, scan: bool) -> std.json.Value {
+    let buf_out = std.buf.filled<u8>(2097152u64, 0u8)
+    let out: [u8] = std.buf.slice_mut<u8>(mut buf_out, 0u64, 2097152u64)
+    let len: u32 = 0
+    let bytes: [u8] = req
+    let _ = if scan { monocyte_wasm.bloodwork_json_impl(bytes, mut out, mut len) }
+        else { monocyte_wasm.simulate_json_impl(bytes, mut out, mut len) }
+    if len == 0 || len > 2097152 { return .Null }
+    let json = std.buf.slice<u8>(buf_out,0u64,len.to_u64())
+    std.json.Value.parse_bytes(json) ?? .Null
+}
+pub fn quote(t: str) -> str { std.json.Value.Str { value: t.clone() }.encode() }
+pub fn run_lab(mut st: State) {
+    let gas = std.text.parse_u64(st.gas) ?? 0u64
+    let extra = std.text.trim(st.extra)
+    let suffix = if extra == "" { "" } else { ",${extra}" }
+    let code = if st.code == "" { "" } else { ",\"code\":${quote(st.code)}" }
+    let data = if st.data == "" { "" } else { ",\"calldata\":${quote(st.data)}" }
+    let body = "\"gas\":${gas},\"trace\":true${code}${data}${suffix}"
+    st.monad = execute("{\"spec\":\"monad\",${body}}",false)
+    st.cancun = execute("{\"spec\":\"cancun\",${body}}",false)
+}
+pub fn preset(mut st: State, i: u64) {
+    st.lab_id = i
+    let p = item(st.presets,i)
+    st.code = s(p,"code")
+    st.data = s(p,"calldata")
+    st.gas = "${n(p,"gas")}"
+    st.extra = if p.get_view("tx") is .Some(tx) {
+        "\"tx\":${tx.encode()},\"accounts\":${node(p,"accounts").encode()}"
+    } else if p.get_view("storage") is .Some(store) {
+        "\"storage\":${store.encode()}"
+    } else { "" }
+    run_lab(mut st)
+}
+pub fn scan_sample(mut st: State, i: u64) {
+    st.scan_id = i
+    let p = node(node(st.samples,"samples"),sample_key(i))
+    let mode = s(p,"mode")
+    st.scan_input = s(p,mode)
+    st.scan_mode = if mode == "code" { 0 } else if mode == "tx" { 1 } else { 2 }
+    st.scan_spec = s(p,"spec")
+    st.report = p.get("report") ?? .Null
+}
+pub fn initialize(root: str) -> State needs { std.sys.Fs } {
+    let st = State {
+        root: root.clone(), recorded: saved(root,"live-demo"), samples: saved(root,"bloodwork-samples"),
+        presets: saved(root,"presets"), receipts: saved(root,"receipts"),
+        trace: saved(root,"trace-usdc"), block: saved(root,"block-demo"), pages: saved(root,"pages-usdc"),
+    }
+    st.feed = st.recorded.clone()
+    preset(mut st,0)
+    scan_sample(mut st,0)
+    move st
+}

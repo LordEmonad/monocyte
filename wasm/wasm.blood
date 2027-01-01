@@ -823,7 +823,7 @@ pub fn monad_simulate_json(req_json: [u8], mut out_json: [u8], mut out_len: u32)
     simulate_json_impl(req_json, mut out_json, mut out_len)
 }
 
-priv fn simulate_json_impl(req_json: [u8], mut out_json: [u8], mut out_len: u32) -> u32 {
+pub fn simulate_json_impl(req_json: [u8], mut out_json: [u8], mut out_len: u32) -> u32 {
     let input: [u8] = trim_request_tail(req_json)
     if input.len() == 0 {
         return json_error(mut out_json, mut out_len, "empty request")
@@ -1057,7 +1057,7 @@ pub fn monad_bloodwork_json(req_json: [u8], mut out_json: [u8], mut out_len: u32
     bloodwork_json_impl(req_json, mut out_json, mut out_len)
 }
 
-priv fn bloodwork_json_impl(req_json: [u8], mut out_json: [u8], mut out_len: u32) -> u32 {
+pub fn bloodwork_json_impl(req_json: [u8], mut out_json: [u8], mut out_len: u32) -> u32 {
     let input: [u8] = trim_request_tail(req_json)
     if input.len() == 0 {
         return json_error(mut out_json, mut out_len, "empty request")
