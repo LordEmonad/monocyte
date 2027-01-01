@@ -1,0 +1,274 @@
+namespace desktop
+
+priv fn example_name(tab: u64, i: u64) -> str {
+    if tab != 4 { return match i { 0 => "USDC", 1 => "Swap", _ => "Aggregator" } }
+    match i {
+        0 => "USDC",1 => "$$EMO",2 => "Ten",3 => "Unlock",4 => "71",5 => "78",6 => "7C",_ => "7D",
+    }
+}
+priv fn source(mut v: ui.View<Msg>,st: State) {
+    let d = results(st)
+    let chosen = if st.tab == 3 { st.trace_id } else if st.tab == 4 { st.block_id } else { st.pages_id }
+    v.row("request",line()) { mut v =>
+        field(mut v,"id",if st.tab == 4 { "Block number, hash or latest" } else { "Transaction hash   ·   0x…" },st.input,0)
+        action(mut v,"run",if st.tab == 5 { "Map pages" } else { "Replay" },true,.Run)
+    }
+    v.row("examples",line()) { mut v =>
+        label(mut v,"t","Saved")
+        let len: u64 = if st.tab == 4 { 8 } else { 3 }
+        for i in 0..len { action(mut v,"ex${i}",example_name(st.tab,i),i == chosen,.Example { id: i }) }
+    }
+    let id = if st.tab == 4 { s(d,"block_hex") } else { s(d,"tx") }
+    v.row("meta",line()) { mut v =>
+        mono(mut v,"key","Block #${n(d,"block")}   ·   ${s(d,"spec")}   ·   ${short(id)}",VIOLET)
+        action(mut v,"copy","Copy ID",false,.Copy { value: id.clone() })
+        if st.tab != 4 {
+            action(mut v,"jump",if st.tab == 3 { "Map pages" } else { "Trace" },false,.Jump { tab: if st.tab == 3 { 5 } else { 3 },value: id.clone() })
+        }
+    }
+}
+pub fn step_table(mut v: ui.View<Msg>,st: State,doc: std.json.Value,lab: bool) {
+    let steps = node(doc,"steps")
+    let len = if lab { count(steps) } else { st.matches.len() }
+    pager(mut v,st.offset,len)
+    v.row("columns",ui.Box { gap: 14.0,pad: ui.Insets.xy(12.0,1.0) }) { mut v =>
+        cell(mut v,"step","STEP",57.0,QUIET)
+        cell(mut v,"pc","PC",52.0,QUIET)
+        cell(mut v,"op","OPCODE",111.0,QUIET)
+        cell(mut v,"gas","GAS LEFT",102.0,QUIET)
+        cell(mut v,"stack","STACK",58.0,QUIET)
+        cell(mut v,"memory","MEM",69.0,QUIET)
+        mono(mut v,"top","TOP",QUIET)
+    }
+    for j in st.offset..std.num.min(st.offset+12,len) {
+        let i = if lab { j } else { st.matches[j] }
+        let step = item(steps,i)
+        let op = s(step,"op")
+        let key = if lab { "gas_remaining" } else { "gas_left" }
+        let gas = n(step,key)
+        let row = row_style(mut v,st.active == i+1)
+        v.row_ix(j,row) { mut v =>
+            cell(mut v,"step","${i}",57.0,QUIET)
+            cell(mut v,"pc","${n(step,"pc")}",52.0,QUIET)
+            cell(mut v,"op",op,111.0,if op == "SLOAD" || op == "SSTORE" { RED } else { VIOLET })
+            cell(mut v,"gas",digits(gas),102.0,WHITE)
+            cell(mut v,"stack","${n(step,if lab { "stack_depth" } else { "sp" })}",58.0,QUIET)
+            cell(mut v,"memory","${n(step,if lab { "mem_size" } else { "mem" })}",69.0,QUIET)
+            mono(mut v,"top",short(s(step,"top")),GREEN)
+        }
+        v.on_click(.Entry { id: i+1 })
+        if st.active == i+1 {
+            paragraph(mut v,"detail",step.encode())
+            if i+1 < count(steps) {
+                let next = item(steps,i+1)
+                if n(next,key) <= gas && n(next,"depth")==n(step,"depth") {
+                    mono(mut v,"cost","Gas to next instruction    ${digits(gas-n(next,key))}",AMBER)
+                }
+            }
+        }
+    }
+}
+priv fn trace(mut v: ui.View<Msg>,st: State) {
+    let d = results(st)
+    v.row("summary",line()) { mut v =>
+        metric(mut v,"status","Receipt status",s(d,"status"),if yes(d,"status_match") { GREEN } else { RED })
+        metric(mut v,"logs","Replayed logs","${n(d,"logs_replayed")} / ${n(d,"logs_expected")}",if yes(d,"logs_match") { GREEN } else { RED })
+        metric(mut v,"steps","Instructions",digits(n(d,"step_count")),VIOLET)
+        metric(mut v,"gas","Gas used",digits(n(d,"gas_used")),WHITE)
+    }
+    v.row("panes",line()) { mut v =>
+        action(mut v,"steps","Opcodes",st.mode == 0,.Mode { id: 0 })
+        action(mut v,"calls","Call tree",st.mode == 1,.Mode { id: 1 })
+        action(mut v,"logs","Events",st.mode == 2,.Mode { id: 2 })
+        label(mut v,"method",clip(s(d,"selector_signature"),35))
+    }
+    let card = paper(mut v)
+    v.col("inspector",card) { mut v =>
+        if st.mode == 0 {
+            v.row("filter",line()) { mut v =>
+                field(mut v,"filter","Search opcode or program counter",st.query,1)
+                if st.frame > 0 { action(mut v,"clear","Frame ${st.frame-1}   ×",true,.Frame { id: 0 }) }
+            }
+            step_table(mut v,st,d,false)
+        } else if st.mode == 1 {
+            let calls = node(d,"call_tree")
+            pager(mut v,st.offset,count(calls))
+            for i in st.offset..std.num.min(st.offset+12,count(calls)) {
+                let c = item(calls,i)
+                let row = row_style(mut v,st.frame == i+1)
+                v.row_ix(i,row) { mut v =>
+                    cell(mut v,"depth","#${i}",40.0,QUIET)
+                    v.spacer("indent",.Fixed { pt: std.num.min(n(c,"depth"),5u64).to_f32()*12.0 },.Hug)
+                    cell(mut v,"kind",s(c,"kind"),108.0,VIOLET)
+                    cell(mut v,"addr",short(s(c,"address")),142.0,WHITE)
+                    cell(mut v,"steps","${digits(n(c,"steps"))} steps",108.0,QUIET)
+                    mono(mut v,"status",s(c,"outcome"),GREEN)
+                }
+                v.on_click(.Frame { id: i+1 })
+            }
+        } else {
+            let events = node(d,"log_decodes")
+            pager(mut v,st.offset,count(events))
+            for i in st.offset..std.num.min(st.offset+12,count(events)) {
+                let event = item(events,i)
+                h2(mut v,"name${i}","#${i}    ${s(event,"kind")}")
+                paragraph(mut v,"event${i}",s(event,"text"))
+            }
+        }
+    }
+}
+priv fn waves(mut v: ui.View<Msg>,d: std.json.Value,st: State) {
+    let list = node(d,"waves")
+    let peak: u64 = 1
+    for i in 0..count(list) { peak = std.num.max(peak,item(list,i).as_u64() ?? 0u64) }
+    let width = v.width()-470.0
+    let max_count = peak
+    let card = paper(mut v)
+    v.col("waves",card) { mut v =>
+        h2(mut v,"t","Transactions per wave")
+        if count(list)>12 { pager(mut v,st.offset,count(list)) }
+        for i in st.offset..std.num.min(st.offset+12,count(list)) {
+            let k = item(list,i).as_u64() ?? 0u64
+            v.row_ix(i,ui.Box { h: .Fixed { pt: 22.0 },gap: 14.0,align: .Center }) { mut v =>
+                cell(mut v,"label","Wave ${i+1}",78.0,QUIET)
+                bar(mut v,"bar",width*k.to_f32()/max_count.to_f32(),13.0,if k == max_count { VIOLET } else { RED })
+                mono(mut v,"count","${k}",WHITE)
+            }
+        }
+        label(mut v,"caution","Waves describe observed dependencies. They do not measure elapsed time.")
+    }
+}
+pub fn conflict(d: std.json.Value, a: u64, b: u64) -> bool {
+    let list = node(item(d,std.num.max(a,b)),"conflict_with")
+    for i in 0..count(list) { if item(list,i).as_u64() == .Some(std.num.min(a,b)) { return true } }
+    false
+}
+priv fn matrix(mut v: ui.View<Msg>,d: std.json.Value,st: State) {
+    let txs = node(d,"txs")
+    let len = count(txs)
+    let size = std.num.min(len,80u64)
+    if size == 0 { label(mut v,"missing","No parallel trace for this block."); return }
+    let card = paper(mut v)
+    let pitch = std.num.min(24.0,412.0/size.to_f32())
+    let dim = size.to_f32()*pitch
+    let base = std.num.min(st.offset,len-size)
+    v.col("matrix",card) { mut v =>
+        h2(mut v,"title","Conflict matrix    /    ${base}–${base+size-1}")
+        if size < len { pager(mut v,st.offset,len) }
+        v.row("grid",ui.Box { gap: 18.0 }) { mut v =>
+            v.canvas_static("matrix",ui.Size { w: dim,h: dim }) { mut c =>
+                for i in 0..size {
+                    let x = pitch*(i.to_f32()+0.5)
+                    segment(mut c,x,0.0,x,dim,0x292c3a,pitch-1.0)
+                    segment(mut c,x-1.0,x,x+1.0,x,VIOLET,pitch*0.58)
+                }
+                for i in 0..size {
+                    let list = node(item(txs,base+i),"conflict_with")
+                    for j in 0..count(list) {
+                        let k = item(list,j).as_u64() ?? len
+                        if k >= base && k < base+size {
+                            let y = pitch*(i.to_f32()+0.5)
+                            let x = pitch*((k-base).to_f32()+0.5)
+                            segment(mut c,x-1.0,y,x+1.0,y,RED,pitch*0.69)
+                        }
+                    }
+                }
+            }
+            v.on_drag(|e| if e.kind is .Start {
+                .Some(.Entry { id: 1+(base+std.num.min(size-1,(std.f32.max(0.0,e.y-e.rect.y)/pitch).to_u64()))*len+base+std.num.min(size-1,(std.f32.max(0.0,e.x-e.rect.x)/pitch).to_u64()) })
+            } else { .None })
+            v.col("info",ui.Box { gap: 11.0 }) { mut v =>
+                mono(mut v,"edges","Red    /    conflict",RED)
+                mono(mut v,"self","Lilac  /    same tx",VIOLET)
+                if st.active > 0 {
+                    let a = (st.active-1)/len
+                    let b = (st.active-1)%len
+                    h2(mut v,"pair","Tx ${a}  ×  Tx ${b}")
+                    label(mut v,"result",if a == b { "Same transaction" } else if conflict(txs,a,b) { "Observed conflict" } else { "No direct conflict" })
+                    for j in 0..2u64 {
+                        let t = item(txs,if j == 0 { a } else { b })
+                        mono(mut v,"wave${j}","Wave ${n(t,"wave")+1}    R ${n(t,"reads")}   W ${n(t,"writes")}",WHITE)
+                    }
+                } else { label(mut v,"tip","Select a pair to inspect.") }
+            }
+        }
+    }
+}
+priv fn block(mut v: ui.View<Msg>,st: State) {
+    let d = node(st.block,"parallel")
+    let r = node(st.block,"replay")
+    v.row("totals",line()) { mut v =>
+        metric(mut v,"matches","Receipt matches","${n(r,"match")} / ${n(r,"total")}",if n(r,"mismatches") == 0 { GREEN } else { RED })
+        metric(mut v,"edges","Conflict edges","${n(d,"conflicts")}",RED)
+        metric(mut v,"waves","Waves","${count(node(d,"waves"))}",VIOLET)
+        metric(mut v,"gas","Gas used",digits(n(r,"gas_used")),WHITE)
+    }
+    v.row("panes",line()) { mut v =>
+        action(mut v,"waves","Execution waves",st.mode==0,.Mode { id: 0 })
+        action(mut v,"grid","Conflict matrix",st.mode==1,.Mode { id: 1 })
+        action(mut v,"list","Transactions",st.mode==2,.Mode { id: 2 })
+    }
+    if st.mode == 0 { waves(mut v,d,st) }
+    else if st.mode == 1 { matrix(mut v,d,st) }
+    else {
+        let list = node(r,"txs")
+        pager(mut v,st.offset,count(list))
+        for i in st.offset..std.num.min(st.offset+12,count(list)) {
+            let tx = item(list,i)
+            let row = row_style(mut v,st.active == i+1)
+            v.row_ix(i,row) { mut v =>
+                cell(mut v,"index","#${i}",42.0,QUIET)
+                cell(mut v,"hash",short(s(tx,"tx")),142.0,VIOLET)
+                cell(mut v,"status",s(tx,"status"),110.0,if yes(tx,"matched") { GREEN } else { RED })
+                cell(mut v,"gas","${digits(n(tx,"gas_used"))} gas",147.0,WHITE)
+                label(mut v,"match",if yes(tx,"system") { "System" } else if yes(tx,"matched") { "Matched" } else { "Mismatch" })
+            }
+            v.on_click(.Entry { id: i+1 })
+            if st.active == i+1 {
+                paragraph(mut v,"detail",tx.encode())
+                action(mut v,"trace","Trace transaction",true,.Jump { tab: 3,value: s(tx,"tx") })
+            }
+        }
+    }
+}
+priv fn pages(mut v: ui.View<Msg>,st: State) {
+    let d = results(st)
+    let pages = node(d,"pages")
+    let advice = node(d,"advice")
+    v.row("metrics",line()) { mut v =>
+        metric(mut v,"pages","Storage pages","${count(pages)}",VIOLET)
+        metric(mut v,"gas","Storage gas",digits(n(d,"storage_gas")),RED)
+        metric(mut v,"share","Share of gas",s(d,"storage_gas_pct"),WHITE)
+    }
+    let card = paper(mut v)
+    v.col("map",card) { mut v =>
+        h2(mut v,"title","Page map    /    128 slots per page")
+        field(mut v,"filter","Filter by address, page or starting slot",st.query,1)
+        pager(mut v,st.offset,st.matches.len())
+        for j in st.offset..std.num.min(st.offset+12,st.matches.len()) {
+            let i = st.matches[j]
+            let p = item(pages,i)
+            let row = row_style(mut v,st.active==i+1)
+            v.row_ix(j,row) { mut v =>
+                cell(mut v,"page",short(s(p,"page")),139.0,VIOLET)
+                cell(mut v,"reads","R ${n(p,"reads")}   W ${n(p,"writes")}",100.0,QUIET)
+                cell(mut v,"cold","${n(p,"cold_loads")} cold",74.0,AMBER)
+                cell(mut v,"gas","${digits(n(p,"gas"))} gas",112.0,WHITE)
+                bar(mut v,"bar",std.num.max(2.0,150.0*n(p,"gas").to_f32()/std.num.max(1u64,n(d,"storage_gas")).to_f32()),9.0,RED)
+                mono(mut v,"pct",s(p,"pct_gas"),QUIET)
+            }
+            v.on_click(.Entry { id: i+1 })
+            if st.active==i+1 { paragraph(mut v,"details",p.encode()) }
+        }
+    }
+    h2(mut v,"packing","Packing estimates")
+    paragraph(mut v,"caution","Estimates assume a different layout is feasible. Review storage compatibility before changing a contract.")
+    for i in 0..count(advice) {
+        let a = item(advice,i)
+        mono(mut v,"contract${i}","${short(s(a,"address"))}    ·    ${n(a,"distinct_slots")} slots    ·    ${n(a,"distinct_pages")} pages → ${n(a,"min_pages")}    ·    ${digits(n(a,"est_saving_gas"))} gas possible",GREEN)
+    }
+}
+pub fn replay(mut v: ui.View<Msg>,st: State) {
+    source(mut v,st)
+    if st.tab == 3 { trace(mut v,st) } else if st.tab == 4 { block(mut v,st) } else { pages(mut v,st) }
+}

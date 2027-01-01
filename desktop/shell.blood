@@ -81,6 +81,7 @@ pub fn draw(st: State, mut v: ui.View<Msg>) {
                 v.col("content",ui.Box { gap: 15.0 }) { mut v =>
                     if st.palette { palette(mut v,st) }
                     else if st.tab < 2 { monitor(mut v,st) }
+                    else if st.tab >= 3 && st.tab <= 5 { replay(mut v,st) }
                     else { h2(mut v,"tab",title(st.tab)) }
                 }
             }

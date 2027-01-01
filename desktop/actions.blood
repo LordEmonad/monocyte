@@ -77,7 +77,7 @@ pub fn on(mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
             } else { st.mode = id; st.offset = 0; st.active = 0 }
         },
         .Entry { id } => { st.active = if id == st.active { 0 } else { id } },
-        .Frame { id } => { st.frame = id; index_rows(mut st) },
+        .Frame { id } => { st.mode = 0; st.frame = id; index_rows(mut st) },
         .Page { next } => {
             if next { st.offset += 12 } else if st.offset >= 12 { st.offset -= 12 }
             st.active = 0
