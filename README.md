@@ -6,7 +6,13 @@
 Written in <strong>Blood</strong> by the $EMO / Emonad Foundation.</p>
 
 <p align="center">
-  <a href="#run-it-locally">Quickstart</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/monocyte/releases/latest/download/Monocyte-Windows-x64.zip"><img src="docs/download-windows.svg" width="268" alt="Download for Windows x64 (ZIP)"></a>
+  <a href="https://github.com/LordEmonad/monocyte/releases/latest/download/Monocyte-macOS-arm64.zip"><img src="docs/download-mac.svg" width="268" alt="Download for Mac with Apple silicon, macOS 15 or later (ZIP)"></a>
+</p>
+
+<p align="center">
+  <a href="#run-it-locally">Install guide</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/monocyte/releases/latest">Release notes</a> &nbsp;·&nbsp;
   <a href="dashboard/README.md">Dashboard</a> &nbsp;·&nbsp;
   <a href="docs/reference.md">CLI &amp; engine</a> &nbsp;·&nbsp;
   <a href="docs/build.md">Build from source</a> &nbsp;·&nbsp;
@@ -24,12 +30,10 @@ The native dashboard, Lab and `cyte` CLI share one [Blood execution engine](evm.
 
 ## Run it locally
 
-Download the [Monocyte 0.4.0 release](https://github.com/LordEmonad/monocyte/releases/tag/v0.4.0). Both archives come from the same source revision.
+- **[Download for Windows x64](https://github.com/LordEmonad/monocyte/releases/latest/download/Monocyte-Windows-x64.zip)** — Extract the complete ZIP and start `Monocyte.exe`. Keep `cyte.exe` and `data` beside it.
+- **[Download for Mac](https://github.com/LordEmonad/monocyte/releases/latest/download/Monocyte-macOS-arm64.zip)** — Requires Apple silicon and macOS 15 or later. Extract `Monocyte.app` and put it in `~/Applications`. The app uses a local signature and has no Apple notarization. The [source installer](docs/build.md#mac-with-apple-silicon) builds a copy locally with Apple’s Command Line Tools.
 
-- **Windows x64** — Extract the complete ZIP and start `Monocyte.exe`. Keep `cyte.exe` and `data` beside it.
-- **Apple silicon, macOS 15 or later** — Extract `Monocyte.app` and put it in `~/Applications`. The app uses a local signature and has no Apple notarization. The [source installer](docs/build.md#mac-with-apple-silicon) builds a copy locally with Apple’s Command Line Tools.
-
-The Windows executable is unsigned. Compare your archive with the release checksums before use. Choose **Recorded** for the saved snapshot, or launch with `--offline` to skip live ingestion at startup. All saved examples and Lab presets run locally.
+The Windows executable is unsigned. Compare your archive with the [release checksums](https://github.com/LordEmonad/monocyte/releases/latest/download/SHA256SUMS.txt) before use. Choose **Recorded** for the saved snapshot, or launch with `--offline` to skip live ingestion at startup. All saved examples and Lab presets run locally.
 
 ## Follow one transfer
 
