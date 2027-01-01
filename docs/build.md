@@ -2,6 +2,14 @@
 
 The desktop and CLI use Blood 0.0.28. See the [dependency lock](../package.lock) and [two-platform build](../.github/workflows/offline.yml). Use a path without spaces for compiler outputs. Both desktop packages include the app, an independent CLI, the original artwork and saved data.
 
+## Verify the same release on both machines
+
+Start a separate branch per change from the same GitHub commit. Use a clean native checkout per machine and keep build outputs local. Before switching machines, push the branch and share the commit ID. Fast-forward a clean checkout on the second machine. Leave any uncommitted checkout alone.
+
+Both jobs use [distribution.blood](../tools/distribution.blood) to stage the public examples and compare the packaged bytes, check both gas schedules, replay the vectors and exercise the desktop. The Windows and Mac jobs then reopen their own ZIP in a path containing spaces and run the extracted binaries. Manual runs produce both ZIPs as separate Actions artifacts. Publishing is a separate step.
+
+From the repository root, use `blood run tools/distribution.blood -- verify <path>` on the host that built the package. Supply the extracted Windows folder or the Mac .app. Use a fresh staging directory for each build. Extra files under data fail verification.
+
 ## Mac with Apple silicon
 
 On macOS 15 or later install Apple’s Command Line Tools. In a clone of this repository, double-click **Install Monocyte.command** for a first install. It leaves an existing copy alone. The build script stages sources outside Spotlight search and verifies the compiler archive, package lock, local code signature, app metadata, example gas costs and the desktop self-test. No Apple distribution certificate is included.

@@ -13,6 +13,7 @@ Written in <strong>Blood</strong> by the $EMO / Emonad Foundation.</p>
 <p align="center">
   <a href="#run-it-locally">Install guide</a> &nbsp;·&nbsp;
   <a href="https://github.com/LordEmonad/monocyte/releases/latest">Release notes</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/monocyte/releases/latest/download/SHA256SUMS.txt">Checksums</a> &nbsp;·&nbsp;
   <a href="dashboard/README.md">Dashboard</a> &nbsp;·&nbsp;
   <a href="docs/reference.md">CLI &amp; engine</a> &nbsp;·&nbsp;
   <a href="docs/build.md">Build from source</a> &nbsp;·&nbsp;

@@ -1,0 +1,5 @@
+Package {
+    name: "distribution"
+    entry: "distribution.main"
+    caps: [.Stdio, .Env, .Fs, .Process]
+}

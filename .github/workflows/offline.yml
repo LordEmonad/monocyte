@@ -58,30 +58,23 @@ jobs:
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           blood --version || exit /b 1
           blood check --all-errors || exit /b 1
-          mkdir build.noindex\data
-          copy dashboard\data\*.json build.noindex\data\
-          copy desktop\presets.json build.noindex\data\
-          copy docs\screens\monocyte.svg build.noindex\data\
-          copy dashboard\emonad.svg build.noindex\data\
-          copy LICENSE-MIT build.noindex\
-          copy LICENSE-APACHE build.noindex\
+          blood run tools/distribution.blood -- stage build.noindex || exit /b 1
           pushd "%RUNNER_TEMP%\kit\desktop"
           blood build desktop.main --release --opt z -o "%GITHUB_WORKSPACE%\build.noindex\Monocyte.exe" || exit /b 1
           popd
           cd cli
           blood build cyte.main --release --opt z -o ..\build.noindex\cyte.exe || exit /b 1
           cd ..
-          build.noindex\cyte.exe verify-vectors vectors || exit /b 1
-          build.noindex\Monocyte.exe --self-test
-          if not "%errorlevel%"=="0" exit /b %errorlevel%
-          build.noindex\Monocyte.exe --smoke
-          if not "%errorlevel%"=="0" exit /b %errorlevel%
+          blood run tools/distribution.blood -- verify build.noindex || exit /b 1
       - name: Package Windows x64
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Rename-Item build.noindex Monocyte
           Compress-Archive -Path Monocyte -DestinationPath Monocyte-Windows-x64.zip
+          Expand-Archive Monocyte-Windows-x64.zip "$env:RUNNER_TEMP/ZIP check"
+          blood run tools/distribution.blood -- verify "$env:RUNNER_TEMP/ZIP check/Monocyte"
+          if ($LASTEXITCODE) { throw 'Windows archive failed verification' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
         with:
@@ -92,7 +85,17 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           tools/build_macos.sh
-          bin="$PWD/build.noindex/Monocyte.app/Contents/MacOS/Monocyte"
-          "$bin" --self-test
-          "$bin" --smoke
-          build.noindex/Monocyte.app/Contents/Helpers/cyte verify-vectors vectors
+          ditto -c -k --keepParent build.noindex/Monocyte.app Monocyte-macOS-arm64.zip
+          unpack="$RUNNER_TEMP/ZIP check.noindex"
+          ditto -x -k Monocyte-macOS-arm64.zip "$unpack"
+          app="$unpack/Monocyte.app"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/Monocyte" --self-test
+          "$app/Contents/MacOS/Monocyte" --smoke
+          "$app/Contents/Helpers/cyte" verify-vectors vectors
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch'
+        with:
+          name: Monocyte-macOS-arm64
+          path: Monocyte-macOS-arm64.zip
+          if-no-files-found: error
