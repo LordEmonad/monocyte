@@ -8,7 +8,7 @@ Start a separate branch per change from the same GitHub commit. Use a clean nati
 
 Both jobs use [distribution.blood](../tools/distribution.blood) to stage the public examples and compare the packaged bytes, check both gas schedules, replay the vectors and exercise the desktop. The Windows and Mac jobs then reopen their own ZIP in a path containing spaces and run the extracted binaries. Manual runs produce both ZIPs as separate Actions artifacts. Publishing is a separate step.
 
-From the repository root, use `blood run tools/distribution.blood -- verify <path>` on the host that built the package. Supply the extracted Windows folder or the Mac .app. Use a fresh staging directory for each build. Extra files under data fail verification.
+From the repository root, use `blood run tools/distribution.blood -- verify <path>` on the host that built the package. Supply the extracted Windows folder or the Mac .app. Use a fresh staging directory for each build. Extra files under data fail verification. Use the matching source revision for a package. The published Windows 0.4.0 ZIP used CRLF for text resources. New builds use LF on both systems. Verify older ZIPs with the checksums on their release page.
 
 ## Mac with Apple silicon
 

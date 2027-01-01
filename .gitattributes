@@ -5,6 +5,12 @@
 *.command text eol=lf
 *.exe binary
 *.png binary
-dashboard/data/*.json linguist-generated=true
+# Packaged text must be identical on macOS and a Windows autocrlf checkout.
+dashboard/data/*.json text eol=lf linguist-generated=true
+desktop/presets.json text eol=lf
+dashboard/emonad.svg text eol=lf
+docs/screens/monocyte.svg text eol=lf
+LICENSE-MIT text eol=lf
+LICENSE-APACHE text eol=lf
 cli/fixtures/*.json linguist-generated=true
 vectors/** linguist-vendored=true
