@@ -25,9 +25,10 @@ fi
 work=$(mktemp -d /private/tmp/monocyte.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 workdir="$work/build.noindex"
-mkdir -p "$workdir/source/desktop" "$workdir/source/cli" "$workdir/source/wasm"
+mkdir -p "$workdir/source/desktop" "$workdir/source/cli" "$workdir/source/wasm" "$workdir/source/tools"
 source_dir="$workdir/source"
 cp ./*.blood package.lock blood-lint.json "$source_dir/"
+cp tools/*.blood "$source_dir/tools/"
 cp cli/*.blood "$source_dir/cli/"
 cp wasm/*.blood "$source_dir/wasm/"
 cp desktop/*.blood "$source_dir/desktop/"
