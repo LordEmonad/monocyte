@@ -61,6 +61,10 @@ jobs:
           mkdir build.noindex\data
           copy dashboard\data\*.json build.noindex\data\
           copy desktop\presets.json build.noindex\data\
+          copy docs\screens\monocyte.svg build.noindex\data\
+          copy dashboard\emonad.svg build.noindex\data\
+          copy LICENSE-MIT build.noindex\
+          copy LICENSE-APACHE build.noindex\
           pushd "%RUNNER_TEMP%\kit\desktop"
           blood build desktop.main --release --opt z -o "%GITHUB_WORKSPACE%\build.noindex\Monocyte.exe" || exit /b 1
           popd
@@ -68,15 +72,27 @@ jobs:
           blood build cyte.main --release --opt z -o ..\build.noindex\cyte.exe || exit /b 1
           cd ..
           build.noindex\cyte.exe verify-vectors vectors || exit /b 1
-          dumpbin /dependents build.noindex\Monocyte.exe
           build.noindex\Monocyte.exe --self-test
           if not "%errorlevel%"=="0" exit /b %errorlevel%
           build.noindex\Monocyte.exe --smoke
           if not "%errorlevel%"=="0" exit /b %errorlevel%
+      - name: Package Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Rename-Item build.noindex Monocyte
+          Compress-Archive -Path Monocyte -DestinationPath Monocyte-Windows-x64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
+        with:
+          name: Monocyte-Windows-x64
+          path: Monocyte-Windows-x64.zip
+          if-no-files-found: error
       - name: Build and exercise the Mac executable
         if: runner.os == 'macOS'
         run: |
           tools/build_macos.sh
           bin="$PWD/build.noindex/Monocyte.app/Contents/MacOS/Monocyte"
           "$bin" --self-test
+          "$bin" --smoke
           build.noindex/Monocyte.app/Contents/Helpers/cyte verify-vectors vectors

@@ -14,8 +14,10 @@ trap 'rmdir "$stage/build.noindex" "$stage" 2>/dev/null || true' EXIT
 tools/build_macos.sh "$stage/build.noindex"
 app="$stage/build.noindex/Monocyte.app"
 codesign --verify --deep --strict "$app"
+"$app/Contents/MacOS/Monocyte" --smoke
 [[ ! -e "$destination" && ! -L "$destination" ]]
 mv -n "$app" "$destination"
 [[ ! -e "$app" ]]
 echo "Installed $destination"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$destination"
 open "$destination"

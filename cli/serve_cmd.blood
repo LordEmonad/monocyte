@@ -1363,6 +1363,9 @@ pub fn serve_dispatch_live(
     }
     let rid: u32 = req.route_id()
     if rid == SERVE_RID_ROOT {
+        if !serve_dir_has_index(dir) {
+            return serve_json_text(200u16, serve_health_json(dir, port, exe_path, exe_source))
+        }
         let path: str = std.bytes.to_str(req.path()) ?? ""
         return serve_static_from(dir, path)
     }
@@ -1411,6 +1414,7 @@ pub fn serve_dispatch_live(
         let p: str = rpc_json_escape(path)
         return serve_json_text(404u16, "{\"ok\":false,\"error\":\"unknown API route ${p}\"}")
     }
+    if !serve_dir_has_index(dir) { return serve_json_error(404u16, "unknown API route") }
     serve_static_from(dir, path)
 }
 
@@ -1466,7 +1470,7 @@ priv fn serve_usage() needs { std.sys.Stdio } {
     serve_write_line("  local dashboard server for Monocyte (binds 127.0.0.1 only)")
     serve_write_line("  --port N        port to listen on (default 8756, 1024-65535)")
     serve_write_line("  --no-open       do not open the default browser")
-    serve_write_line("  --dir PATH      dashboard directory containing index.html")
+    serve_write_line("  --dir PATH      directory containing data/receipts.json or a web dashboard")
     serve_write_line("  --live-dir PATH live feed directory (default <dir>/data/live)")
     serve_write_line("  --live          also start 'cyte live --out <live dir> --quiet' as a child process")
 }
@@ -1524,9 +1528,14 @@ pub fn serve_dir_has_index(dir: str) -> bool needs { std.sys.Fs } {
     serve_kind_is_file(st.kind)
 }
 
+priv fn serve_has_data(dir: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(dir, "data"), "receipts.json")
+    let info = std.sys.Fs.stat(path) ?? return false
+    serve_kind_is_file(info.kind)
+}
 pub fn serve_resolve_dir(override_dir: str, exe_path: str) -> Option<str> needs { std.sys.Fs } {
     if override_dir != "" {
-        if serve_dir_has_index(override_dir) {
+        if serve_dir_has_index(override_dir) || serve_has_data(override_dir) {
             return .Some(override_dir.clone())
         }
         return .None
@@ -1534,7 +1543,9 @@ pub fn serve_resolve_dir(override_dir: str, exe_path: str) -> Option<str> needs 
     let cands: Vec<str> = Vec.new<str>()
     cands.push("dashboard")
     if serve_parent_dir(exe_path) is .Some(exe_dir) {
+        if serve_has_data(exe_dir) { cands.push(exe_dir.clone()) }
         if serve_parent_dir(exe_dir) is .Some(base_dir) {
+            cands.push(std.path.join(base_dir, "Resources"))
             let monocyte_dash: str = std.path.join(std.path.join(base_dir, "monocyte"), "dashboard")
             cands.push(monocyte_dash)
             let sibling_dash: str = std.path.join(base_dir, "dashboard")
@@ -1542,7 +1553,7 @@ pub fn serve_resolve_dir(override_dir: str, exe_path: str) -> Option<str> needs 
         }
     }
     for i in 0..cands.len() {
-        if serve_dir_has_index(cands[i]) {
+        if serve_dir_has_index(cands[i]) || serve_has_data(cands[i]) {
             return .Some(cands[i].clone())
         }
     }
@@ -1643,9 +1654,9 @@ pub fn cmd_serve(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
         .Some(d) => d,
         .None => {
             if dir_override != "" {
-                std.sys.Stdio.eprintln("cyte serve: '${dir_override}' has no index.html (--dir must point at the dashboard directory)")
+                std.sys.Stdio.eprintln("cyte serve: '${dir_override}' has no data/receipts.json or index.html")
             } else {
-                std.sys.Stdio.eprintln("cyte serve: cannot find dashboard/index.html (looked in ./dashboard, ../monocyte/dashboard, ../dashboard; pass --dir PATH)")
+                std.sys.Stdio.eprintln("cyte serve: cannot find Monocyte data. Pass --dir PATH")
             }
             return 2u8
         },
@@ -1654,7 +1665,7 @@ pub fn cmd_serve(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
     let live_dir: str = if live_override != "" {
         live_override.clone()
     } else {
-        std.path.join(std.path.join(chosen_dir, "data"), "live")
+        feed_directory(chosen_dir)
     }
     let url: str = "http://127.0.0.1:${port}"
     serve_write_line("")

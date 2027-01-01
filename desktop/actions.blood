@@ -15,7 +15,7 @@ pub fn index_rows(mut st: State) {
         let frame = item(node(st.trace,"call_tree"),if st.frame == 0 { 0 } else { st.frame-1 })
         for i in 0..count(steps) {
             let step = item(steps,i)
-            if st.frame != 0 && (i < n(frame,"entry_step") || i >= n(frame,"exit_step") || n(step,"depth") != n(frame,"depth")) { continue }
+            if st.frame != 0 && (i < n(frame,"entry_step") || i > n(frame,"exit_step") || n(step,"depth") != n(frame,"depth")) { continue }
             if q == "" || contains(s(step,"op"),q) || q == "${n(step,"pc")}" { ids.push(i) }
         }
     } else if st.tab == 1 {

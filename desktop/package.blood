@@ -5,6 +5,7 @@ Package {
     caps: [.Stdio, .Fs, .Env, .Process, .Clock, .Random]
     test_caps: [.Fs, .Env]
     deps: [
+        Dep { name: "svg", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "monocyte_wasm", source: .Path { path: "../wasm" }, caps: [], allow_ffi: true }

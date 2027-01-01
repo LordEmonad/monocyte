@@ -1226,9 +1226,15 @@ priv fn live_usage() needs { std.sys.Stdio } {
 
 /// Default live dir: `<dashboard>/data/live` resolved like `cyte serve`, with a
 /// final fallback to `<exeDir>/../monocyte/dashboard/data/live`.
-pub fn live_default_out(exe_path: str) -> str needs { std.sys.Fs } {
+pub fn feed_directory(dir: str) -> str needs { std.sys.Env } {
+    if serve_contains_ci(dir, ".app/Contents/Resources") {
+        return std.path.join(std.sys.home_dir() ?? std.sys.temp_dir(), "Library/Caches/Monocyte.noindex/live")
+    }
+    std.path.join(std.path.join(dir, "data"), "live")
+}
+pub fn live_default_out(exe_path: str) -> str needs { std.sys.Fs,std.sys.Env } {
     match serve_resolve_dir("", exe_path) {
-        .Some(d) => std.path.join(std.path.join(d, "data"), "live"),
+        .Some(d) => feed_directory(d),
         .None => {
             if serve_parent_dir(exe_path) is .Some(exe_dir) {
                 if serve_parent_dir(exe_dir) is .Some(base_dir) {

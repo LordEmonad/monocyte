@@ -1,0 +1,181 @@
+namespace desktop
+
+priv fn scan_tools(mut v: ui.View<Msg>,st: State) {
+    let samples = node(st.samples,"samples")
+    v.row("source",line()) { mut v =>
+        action(mut v,"code","Bytecode",st.scan_mode==0,.Mode { id: 0 })
+        action(mut v,"tx","Transaction",st.scan_mode==1,.Mode { id: 1 })
+        action(mut v,"address","Address",st.scan_mode==2,.Mode { id: 2 })
+        action(mut v,"spec",if st.scan_spec == "monad" { "Monad Ten" } else { "Cancun" },false,.Mode { id: 3 })
+    }
+    v.row("request",line()) { mut v =>
+        field(mut v,"input",if st.scan_mode==0 { "Runtime bytecode" } else if st.scan_mode==1 { "Transaction hash" } else { "Contract address" },st.scan_input,2)
+        action(mut v,"run","Scan",true,.Run)
+    }
+    v.row("samples",line()) { mut v =>
+        for i in 0..7u64 {
+            let name = match i { 0 => "3 pages",1 => "EOA",2 => "CLZ · Ten",3 => "CLZ · Cancun",4 => "Empty",5 => "USDC tx",_ => "USDC" }
+            action(mut v,"ex${i}",name,st.scan_id==i,.Example { id: i })
+        }
+    }
+    if st.scan_id < 7 { label(mut v,"caption","Saved report    /    ${s(node(samples,sample_key(st.scan_id)),"label")}") }
+}
+priv fn severity_name(i: u64) -> str { match i { 0 => "All",1 => "bleed",2 => "warn",_ => "info" } }
+pub fn bloodwork(mut v: ui.View<Msg>,st: State) {
+    scan_tools(mut v,st)
+    let d = results(st)
+    if d.get_view("score") is .None { paragraph(mut v,"error",d.encode()); return }
+    let counts = node(d,"counts")
+    v.row("metrics",line()) { mut v =>
+        metric(mut v,"score","Score","${n(d,"score")} / 100",WHITE)
+        metric(mut v,"bleed","Bleed","${n(counts,"bleed")}",RED)
+        metric(mut v,"warn","Warnings","${n(counts,"warn")}",AMBER)
+        metric(mut v,"info","Info","${n(counts,"info")}",VIOLET)
+    }
+    v.row("filters",line()) { mut v =>
+        for i in 0..4u64 { action(mut v,"severity${i}",severity_name(i),st.severity==i,.Mode { id: i+4 }) }
+        v.spacer("grow",.Fill,.Hug)
+        action(mut v,"pin",if st.baseline.is_null() { "Pin baseline" } else { "Unpin" },false,.Pin)
+        action(mut v,"md","Markdown",false,.Markdown)
+    }
+    if !st.baseline.is_null() {
+        let old = n(st.baseline,"score")
+        let change = n(d,"score").to_i64()-old.to_i64()
+        let before = count(node(st.baseline,"findings"))
+        mono(mut v,"delta","Score    ${old} → ${n(d,"score")}    (${change})       Findings    ${before} → ${count(node(d,"findings"))}",if change>=0 { GREEN } else { RED })
+    }
+    let findings = node(d,"findings")
+    for i in 0..count(findings) {
+        let f = item(findings,i)
+        let level = s(f,"severity")
+        if st.severity != 0 && level != severity_name(st.severity) { continue }
+        let card = paper(mut v)
+        v.col_ix(i,card) { mut v =>
+            mono(mut v,"severity","${level}    /    ${s(f,"id")}",if level=="bleed" { RED } else if level=="warn" { AMBER } else { VIOLET })
+            h2(mut v,"title",s(f,"title"))
+            paragraph(mut v,"detail",s(f,"detail"))
+            paragraph(mut v,"evidence",s(f,"evidence"))
+            paragraph(mut v,"fix",s(f,"fix"))
+        }
+    }
+    paragraph(mut v,"limits","This report counts findings by severity. It cannot establish exploitability or rule out problems in runtime state.")
+}
+priv fn result_card(mut v: ui.View<Msg>, id: str,name: str,d: std.json.Value,color: u32) {
+    let card = paper(mut v)
+    v.col(id,card) { mut v =>
+        v.row("status",across()) { mut v =>
+            h2(mut v,"name",name)
+            mono(mut v,"state","${s(d,"status")} ${s(d,"halt_reason")}",if s(d,"status")=="success" { GREEN } else { RED })
+        }
+        if d.get_view("gas_used") is .Some(_) {
+            text(mut v,"gas","${digits(n(d,"gas_used"))} gas",23.0,color,ui.FACE_BOLD)
+            mono(mut v,"output","Output    ${short(s(d,"output"))}",QUIET)
+        } else { label(mut v,"error",clip(d.encode(),42)) }
+    }
+}
+pub fn divergence(a: std.json.Value,b: std.json.Value) -> str {
+    let x = node(a,"steps")
+    let y = node(b,"steps")
+    let len = std.num.min(count(x),count(y))
+    for i in 0..len {
+        let left = item(x,i)
+        let right = item(y,i)
+        if n(left,"pc")!=n(right,"pc") || s(left,"op")!=s(right,"op") || s(left,"top")!=s(right,"top") || n(left,"gas_remaining")!=n(right,"gas_remaining") {
+            return "First different recorded state at step ${i}    ·    ${s(left,"op")} / ${s(right,"op")}"
+        }
+    }
+    if count(x)!=count(y) { return "The execution paths split at step ${len}." }
+    if n(a,"gas_used")!=n(b,"gas_used") || s(a,"status")!=s(b,"status") || s(a,"output")!=s(b,"output") {
+        return "The final instruction produced different results."
+    }
+    "Same recorded steps, status, output and gas."
+}
+pub fn lab(mut v: ui.View<Msg>,st: State) {
+    for j in 0..2u64 {
+        v.row("presets${j}",line()) { mut v =>
+            for i in (j*5)..std.num.min(9u64,j*5+5) {
+                let p = item(st.presets,i)
+                action(mut v,"p${i}",s(p,"chip"),st.lab_id==i,.Example { id: i })
+            }
+        }
+    }
+    let p = item(st.presets,st.lab_id)
+    paragraph(mut v,"help",s(p,"note"))
+    let card = paper(mut v)
+    v.col("edit",card) { mut v =>
+        v.row("code",line()) { mut v =>
+            cell(mut v,"name","Bytecode",92.0,QUIET)
+            field(mut v,"code","0x…",st.code,3)
+        }
+        v.row("params",line()) { mut v =>
+            cell(mut v,"name","Calldata",92.0,QUIET)
+            field(mut v,"data","0x…",st.data,5)
+            label(mut v,"gas","Gas")
+            v.col("budget",ui.Box { w: .Fixed { pt: 125.0 } }) { mut v => field(mut v,"gas","Gas",st.gas,4) }
+        }
+        v.row("extra",line()) { mut v =>
+            cell(mut v,"name","State",92.0,QUIET)
+            field(mut v,"state","Optional JSON fields for tx, storage and accounts",st.extra,6)
+            action(mut v,"run","Run both",true,.Run)
+        }
+    }
+    v.row("compare",line()) { mut v =>
+        result_card(mut v,"ten","Monad Ten",st.monad,RED)
+        result_card(mut v,"cancun","Cancun",st.cancun,VIOLET)
+    }
+    if st.monad.get_view("gas_used") is .None || st.cancun.get_view("gas_used") is .None { return }
+    let delta = n(st.monad,"gas_used").to_i64()-n(st.cancun,"gas_used").to_i64()
+    mono(mut v,"diff","Gas delta    ${delta}     /     ${divergence(st.monad,st.cancun)}",QUIET)
+    v.row("trace",line()) { mut v =>
+        action(mut v,"a","Monad Ten steps",st.mode==0,.Mode { id: 0 })
+        action(mut v,"b","Cancun steps",st.mode==1,.Mode { id: 1 })
+        action(mut v,"copy","Copy output",false,.Copy { value: if st.mode==0 { s(st.monad,"output") } else { s(st.cancun,"output") } })
+    }
+    if st.mode == 0 { step_table(mut v,st,st.monad,true) } else { step_table(mut v,st,st.cancun,true) }
+}
+priv fn plain(t: str) -> str {
+    let a = std.text.replace(std.text.replace(t,"<b>",""),"</b>","")
+    std.text.replace(std.text.replace(a,"<code>",""),"</code>","")
+}
+pub fn receipts(mut v: ui.View<Msg>,st: State) {
+    let d = results(st)
+    let wall = node(d,"wall")
+    paragraph(mut v,"context","Recorded verification results from 31 December 2026. Timings and sizes refer to the original benchmark builds.")
+    v.row("sections",line()) { mut v =>
+        action(mut v,"wall","Measurements",st.mode==0,.Mode { id: 0 })
+        action(mut v,"gaps","Limitations",st.mode==1,.Mode { id: 1 })
+        action(mut v,"commands","Reproduce",st.mode==2,.Mode { id: 2 })
+    }
+    if st.mode == 0 {
+        for i in 0..count(wall) {
+            let r = item(wall,i)
+            let card = paper(mut v)
+            v.col_ix(i,card) { mut v =>
+                v.row("top",across()) { mut v =>
+                    mono(mut v,"label",s(r,"kicker"),QUIET)
+                    text(mut v,"big","${s(r,"big")} ${s(r,"sep")} ${s(r,"rest")}",20.0,if i%2 == 0 { GREEN } else { VIOLET },ui.FACE_BOLD)
+                }
+                paragraph(mut v,"detail",plain(s(r,"detail")))
+                mono(mut v,"source",s(r,"source"),QUIET)
+            }
+        }
+        paragraph(mut v,"note",plain(s(d,"snapshotNote")))
+    } else if st.mode == 1 {
+        let gaps = node(d,"gaps")
+        for i in 0..count(gaps) {
+            let row = item(gaps,i)
+            h2(mut v,"gap${i}",s(row,"title"))
+            paragraph(mut v,"text${i}",plain(s(row,"text")))
+        }
+        paragraph(mut v,"fine",plain(s(d,"finePrint")))
+    } else {
+        let commands = node(d,"reproduce")
+        for i in 0..count(commands) {
+            let t = item(commands,i).as_str() ?? ""
+            v.row_ix(i,across()) { mut v =>
+                mono(mut v,"command",clip(t,74),WHITE)
+                action(mut v,"copy","Copy",false,.Copy { value: t.clone() })
+            }
+        }
+    }
+}

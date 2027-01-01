@@ -114,11 +114,18 @@ priv fn save(mut st: State, markdown: bool) needs { std.sys.Fs,ui.desktop.Host }
         st.message = "Saved the export."
     }
 }
-pub fn run_window(mut st: State,exe: str,dir: str,offline: bool,smoke: bool) -> u8
-    needs { ui.WindowHost,ui.desktop.Host,std.sys.Fs,std.sys.Process } {
-    let win = ui.Window.open(1230.0,805.0,"Monocyte",.Dark,.Standard { min_w_pt: 1040.0,min_h_pt: 680.0,start_hidden: smoke })
+pub fn run_window(mut st: State,exe: str,dir: str,arg: str) -> u8
+    needs { ui.WindowHost,ui.desktop.Host,std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let smoke = arg == "--smoke"
+    let live_test = arg == "--check-live"
+    let offline = arg == "--offline" || smoke
+    let start_time = std.perf.now_ns()
+    let done = false
+    let err: u8 = 0
+    let win = ui.Window.open(1230.0,805.0,"Monocyte",.Dark,.Standard { min_w_pt: 1040.0,min_h_pt: 680.0,start_hidden: smoke || live_test })
     if !win.is_open() { return 2 }
     defer win.close()
+    if !brand(mut win,mut st) { return 8 }
     let scene = ui.Scene.new<Msg>(1230.0,805.0)
     defer scene.close()
     let feed: Option<std.sys.IoChild> = .None
@@ -138,6 +145,7 @@ pub fn run_window(mut st: State,exe: str,dir: str,offline: bool,smoke: bool) -> 
     scene.input_with(mut st,.Tick { now_ns: last_change },draw,on)
     while open {
         let now = std.perf.now_ns()
+        if (smoke || live_test) && now-start_time > 60000000000 { err = 4; break }
         let animate = st.tab == 1 && st.pulse && st.spin && !st.palette && !st.pause
         if animate && now-last_spin >= 32000000 {
             st.angle += 0.009
@@ -200,16 +208,47 @@ pub fn run_window(mut st: State,exe: str,dir: str,offline: bool,smoke: bool) -> 
         }
         let kind = scene.step_host_with(st,mut win,draw)
         if !(kind is ui.engine.FrameKind.Idle) {
-            if smoke { let _ = win.present_offscreen(mut scene,kind,false) }
+            if smoke || live_test { let _ = win.present_offscreen(mut scene,kind,false) }
             else { let _ = win.present(mut scene,kind,scene.wants_frame()) }
             frames += 1
         }
-        if smoke && frames >= 9 { break }
+        if live_test && st.live && st.tab == 0 {
+            std.sys.Stdio.eprintln("Live head ${n(st.feed,"head")}")
+            let id = s(st.trace,"tx")
+            switch_to(mut st,3)
+            st.input = move id
+            st.pending = .Run
+        } else if live_test && st.tab == 3 && !st.busy && st.pending is .None {
+            done = st.trace_id == 99 && yes(st.trace,"status_match") && yes(st.trace,"logs_match")
+            std.sys.Stdio.eprintln(st.message)
+            break
+        }
+        if smoke && frames >= 10 { done = true; break }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events,0u64,128u64)
         open = win.poll_inputs_with(if smoke { 1 } else if animate { 16 } else { 60 },mut into,mut scene,mut st,text_host,draw,on)
-        if smoke { switch_to(mut st,frames%8); st.pulse = frames == 1; scene.invalidate() }
+        if smoke {
+            if frames == 1 {
+                scene.input_with(mut st,.Down { x: 70.0,y: 180.0 },draw,on)
+                scene.input_with(mut st,.Up { x: 70.0,y: 180.0 },draw,on)
+                if st.tab != 1 { err = 5; break }
+                st.pulse = true
+            } else if frames < 8 {
+                scene.input_with(mut st,.Key { key: .Char { ch: 49u32+frames.to_u32() } },draw,on)
+                if st.tab != frames { err = 6; break }
+            } else if frames == 8 {
+                switch_to(mut st,4)
+                st.mode = 1
+            } else {
+                scene.input_with(mut st,.Key { key: .Char { ch: 107u32 },mods: ui.Mods { ctrl: true } },draw,on)
+                if !st.palette { err = 7; break }
+            }
+            scene.invalidate()
+        }
     }
     if move job is .Some(p) { p.abort() }
     if move feed is .Some(p) { p.abort() }
-    if smoke && frames < 9 { 3 } else { 0 }
+    if err != 0 { return err }
+    if (smoke || live_test) && !done { return 3 }
+    if smoke { std.sys.Stdio.eprintln("Rendered ${frames} frames and verified mouse and keyboard navigation.") }
+    0
 }

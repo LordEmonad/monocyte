@@ -82,6 +82,8 @@ pub enum Msg {
 }
 pub struct State {
     root: str
+    logo: ui.ImageId = ui.ImageId.none()
+    foundation: ui.ImageId = ui.ImageId.none()
     tab: u64 = 0
     feed: std.json.Value = .Null
     recorded: std.json.Value = .Null

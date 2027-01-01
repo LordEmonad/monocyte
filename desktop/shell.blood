@@ -4,14 +4,7 @@ priv fn sidebar(mut v: ui.View<Msg>,st: State) {
     let style = v.style(ui.Style { bg: .Some(ink(0x13151c)) })
     v.col("rail",ui.Box { w: .Fixed { pt: 202.0 },h: .Fill,style,pad: ui.Insets.xy(15.0,24.0),gap: 6.0 }) { mut v =>
         v.row("brand",line()) { mut v =>
-            v.canvas_static("symbol",ui.Size { w: 31.0,h: 32.0 }) { mut c =>
-                c.arc(pt(15.5,16.0),12.8,0.0,6.28318,stroke(RED,4.0))
-                segment(mut c,8.0,17.0,12.0,17.0,RED,2.5)
-                segment(mut c,12.0,17.0,15.0,10.0,RED,2.5)
-                segment(mut c,15.0,10.0,18.0,22.0,RED,2.5)
-                segment(mut c,18.0,22.0,21.0,15.0,RED,2.5)
-                segment(mut c,21.0,15.0,24.0,15.0,RED,2.5)
-            }
+            v.image("symbol",ui.Size { w: 30.0,h: 33.75 },st.logo)
             text(mut v,"name","Monocyte",21.5,WHITE,ui.FACE_BOLD)
         }
         v.spacer("top",.Fill,.Fixed { pt: 12.0 })
@@ -32,7 +25,13 @@ priv fn sidebar(mut v: ui.View<Msg>,st: State) {
         v.spacer("flex",.Fill,.Fill)
         action(mut v,"find","Quick jump   ⌘ / Ctrl K",false,.Palette)
         v.spacer("gap",.Fill,.Fixed { pt: 6.0 })
-        mono(mut v,"version","  0.4.0   /   Blood",QUIET)
+        v.row("maker",line()) { mut v =>
+            v.image("foundation",ui.Size { w: 23.4,h: 27.0 },st.foundation)
+            v.col("credit",ui.Box { gap: 3.0 }) { mut v =>
+                text(mut v,"version","0.4.0    /    Blood",11.0,QUIET,ui.FACE_MEDIUM)
+                text(mut v,"name","Emonad Foundation",12.5,WHITE,ui.FACE_SEMIBOLD)
+            }
+        }
     }
 }
 priv fn palette(mut v: ui.View<Msg>,st: State) {
@@ -82,7 +81,9 @@ pub fn draw(st: State, mut v: ui.View<Msg>) {
                     if st.palette { palette(mut v,st) }
                     else if st.tab < 2 { monitor(mut v,st) }
                     else if st.tab >= 3 && st.tab <= 5 { replay(mut v,st) }
-                    else { h2(mut v,"tab",title(st.tab)) }
+                    else if st.tab == 2 { bloodwork(mut v,st) }
+                    else if st.tab == 6 { lab(mut v,st) }
+                    else { receipts(mut v,st) }
                 }
             }
         }
