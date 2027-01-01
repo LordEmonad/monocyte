@@ -17,45 +17,31 @@ Written in <strong>Blood</strong> by the $EMO / Emonad Foundation.</p>
 
 A wallet shows **Success**. For one USDC transfer, that meant **1,674 instructions**, three call frames, two logs and six storage pages. Monocyte lets you follow the transaction through all of them, then replay the block around it.
 
-The local dashboard, `cyte` CLI and offline WebAssembly lab share one [Blood execution engine](evm.blood). The dashboard uses HTML, CSS and JavaScript. Live data comes from read-only Monad RPCs.
+The native dashboard, Lab and `cyte` CLI share one [Blood execution engine](evm.blood). All Monocyte application code is Blood. The UI toolkit uses each operating system’s native graphics and window libraries. Live mode uses system curl for read-only Monad RPC calls.
 
 > [!IMPORTANT]
 > Monocyte is pre-alpha research software. It has no independent security audit. Use it for simulation, debugging and education. Keep wallets, signing keys and custody decisions out of it.
 
 ## Run it locally
 
-```sh
-git clone https://github.com/LordEmonad/monocyte.git
-cd monocyte
-```
+Download the [Monocyte 0.4.0 release](https://github.com/LordEmonad/monocyte/releases/tag/v0.4.0). Both archives come from the same source revision.
 
-**Mac with Apple silicon and live data** · On macOS 15 or later with Apple’s Command Line Tools installed, double-click **Install Monocyte.command** in the cloned folder. The first build downloads the pinned Blood toolchain and dependencies, installs **Monocyte.app** in `~/Applications` and opens the dashboard. After that, open **Monocyte** from Spotlight. Close the window to stop the feed. See the [Mac build guide](docs/build.md#mac-with-apple-silicon) for details.
+- **Windows x64** — Extract the complete ZIP and start `Monocyte.exe`. Keep `cyte.exe` and `data` beside it.
+- **Apple silicon, macOS 15 or later** — Extract `Monocyte.app` and put it in `~/Applications`. The app uses a local signature and has no Apple notarization. The [source installer](docs/build.md#mac-with-apple-silicon) builds a copy locally with Apple’s Command Line Tools.
 
-**Windows x64 with live data** · Double-click **Open Monocyte Dashboard.bat** or run the bundled CLI directly from PowerShell. This starts the local server and its feed at [127.0.0.1:8756](http://127.0.0.1:8756). Close the console or press Ctrl+C to stop.
-
-```powershell
-.\dashboard\vendor\cyte.exe serve --live --dir dashboard
-```
-
-**Saved examples with Node.js 18+** · Run the following command from the same folder. No npm install or RPC key is needed. Choose **Demo snapshot** in Live to explore a recorded feed.
-
-```sh
-node dashboard/serve.mjs
-```
-
-**Offline in a browser** · Open [demo/index.html](demo/index.html) from disk to run bytecode, compare Monad with Cancun and scan contracts. The embedded Wasm module has zero imports.
+The Windows executable is unsigned. Compare your archive with the release checksums before use. Choose **Recorded** for the saved snapshot, or launch with `--offline` to skip live ingestion at startup. All saved examples and Lab presets run locally.
 
 ## Follow one transfer
 
-Open these examples with the local server running on port 8756. Each uses saved data, so you can reproduce the walkthrough without a live endpoint.
+Choose **USDC** in each of these views.
 
-| Open | Look for |
+| View | Look for |
 | --- | --- |
-| [Transaction trace](http://127.0.0.1:8756/?fixture=trace-usdc#trace) | Follow `transferWithAuthorization` into two delegated calls. Select a frame to isolate its instructions. |
-| [Storage pages](http://127.0.0.1:8756/?fixture=pages-usdc#pages) | Six pages account for 75,100 of 144,985 execution gas. Inspect the reads, writes and estimated packing savings. |
-| [Block replay](http://127.0.0.1:8756/?fixture=block-demo#block) | See how 46 user transactions fit into seven dependency waves. Pick a cell in the conflict matrix to inspect a dependency. |
+| [Trace](dashboard/README.md#trace) | Follow `transferWithAuthorization` into two delegated calls. Select a frame to isolate its instructions. |
+| [Storage pages](dashboard/README.md#storage-pages) | Six pages account for 75,100 of 144,985 execution gas. Inspect reads, writes and estimated packing savings. |
+| [Block replay](dashboard/README.md#block-replay) | See how 46 user transactions fit into seven waves. Select a pair in the conflict matrix. |
 
-[![Monocyte transaction trace with the USDC call tree, decoded events and execution gas](docs/screens/trace.png)](dashboard/README.md#trace)
+[![The USDC transfer in the native opcode explorer](docs/screens/trace.png)](dashboard/README.md#trace)
 
 ## Explore the rest
 
@@ -70,7 +56,7 @@ Open these examples with the local server running on port 8756. Each uses saved 
 A single cold storage read costs 8,103 gas on Monad Ten and 2,103 on Cancun in this raw-frame example.
 
 ```powershell
-$cyte = '.\dashboard\vendor\cyte.exe'
+$cyte = '.\cyte.exe'
 & $cyte run 600054 --spec monad
 & $cyte run 600054 --spec cancun
 ```
@@ -92,4 +78,4 @@ See the [command reference](docs/reference.md) for endpoint fallback, historical
 
 [Build and test](docs/build.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Known limitations](docs/verification.md#limitations)
 
-Monocyte extends [blood-finance/blood-evm v0.2.0](https://github.com/blood-finance/blood-evm) under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). The bundled Geist font uses the [SIL Open Font License](dashboard/fonts/geist-license.txt). Independent of Monad Labs and the Blood maintainers.
+Monocyte extends [blood-finance/blood-evm v0.2.0](https://github.com/blood-finance/blood-evm) under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

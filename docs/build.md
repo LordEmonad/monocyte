@@ -1,110 +1,57 @@
 # Build and test
 
-[Quickstart](../README.md#run-it-locally) · [CLI](reference.md) · [Results](verification.md)
+The desktop and CLI use Blood 0.0.28. See the [dependency lock](../package.lock) and [two-platform build](../.github/workflows/offline.yml). Use a path without spaces for compiler outputs. Both desktop packages include the app, an independent CLI, the original artwork and saved data.
 
 ## Mac with Apple silicon
 
-Use macOS 15 or later and Apple’s Command Line Tools with Swift 6. If needed, run `xcode-select --install` and finish the Apple installer first. From a fresh clone, double-click **Install Monocyte.command** or run the following from the repository root.
-
-```sh
-./Install\ Monocyte.command
-```
-
-The first install places a locally signed app at `~/Applications/Monocyte.app` and opens it. An existing installation is left untouched. The app contains the native Blood engine, dashboard, examples, fonts and offline Wasm module. It runs without a checkout, Node.js or an installed compiler. Live data needs an internet connection. The app is built locally and has no Developer ID notarization. Intel Macs can use the [offline browser lab](../demo/index.html).
-
-The build script uses Blood 0.0.28 when available. Otherwise it checks the SHA-256 of the pinned Apple silicon archive before using it in a temporary folder. Blood resolves public libraries using `package.lock`. The script checks that the lockfile stayed unchanged, verifies the signature and runs both gas examples.
+On macOS 15 or later install Apple’s Command Line Tools. In a clone of this repository, double-click **Install Monocyte.command** for a first install. It leaves an existing copy alone. The build script stages sources outside Spotlight search and verifies the compiler archive, package lock, local code signature, app metadata, example gas costs and the desktop self-test. No Apple distribution certificate is included.
 
 ### Build and test without installing
-
-Choose a fresh directory ending in `.noindex` for each build. The default is `build.noindex`. To update, quit the installed app, move the previous bundle to a separate backup folder ending in `.noindex` and move the verified new app to `~/Applications`.
 
 ```sh
 tools/build_macos.sh
 app="$PWD/build.noindex/Monocyte.app"
-export MONOCYTE_CYTE="$app/Contents/Helpers/cyte"
-"$MONOCYTE_CYTE" verify-vectors vectors
-node tools/test_macos.mjs "$MONOCYTE_CYTE"
-node dashboard/test_server.mjs --offline
-node dashboard/test_e2e.mjs --offline
-open "$app"
+"$app/Contents/MacOS/Monocyte" --smoke
+"$app/Contents/Helpers/cyte" verify-vectors vectors
+open "$app" --args --offline
 ```
 
-The test scripts use Node.js 22 and Chrome. The Mac test exercises single and batched requests against a loopback server with saved responses. In the app, confirm that the block height advances, **⌘K** opens search, the Lab runs the storage example and **Bloodwork → Export report** opens a save dialog. Close the window and check that the server and feed exit. The app uses port 8756 when available and picks another local port if needed. **File → Open in Browser** opens the active server.
+The output directory must end in `.noindex` and contain no existing Monocyte app. Supply an alternative output directory as the first argument to the build script.
 
 ## Windows x64
 
-The commands below run from the root of a fresh checkout in PowerShell on Windows x64. They use **[Blood 0.0.28](https://github.com/anomalyco/blood)**, Git, LLVM with `wasm-ld.exe` and Node.js 22. The dashboard server and offline scripts require no npm packages. The browser tests use Edge or Chrome.
+For the published ZIP, extract the full folder, then open Monocyte.exe. Keep the data directory and both executables together. Use Windows 10 or 11 x64 with Direct3D 12 support and the Visual C++ runtime.
 
-Put `blood.exe` and LLVM on `PATH`. Use a checkout on NTFS with no spaces in the path. This version of Blood can fail to lint or link on other paths. The first build needs network access to resolve the public dependencies in [package.lock](../package.lock).
+To reproduce the build on GitHub, run **Actions → Offline checks → Run workflow**. The Windows job checks the Blood archive, builds the CLI and native UI, tests the packaged data, renders the views, exercises pointer and keyboard controls and uploads a ZIP. The workflow’s two Windows steps contain the complete PowerShell and Developer Command Prompt commands.
 
-## CLI and native tests
-
-```powershell
-blood --version
-blood check --all-errors
-blood lint
-blood test --release --engine native
-
-New-Item -ItemType Directory -Path build -Force | Out-Null
-Push-Location cli
-try {
-    blood build cyte.main --release --opt z --lto full -o ..\build\cyte.exe
-    if ($LASTEXITCODE) { throw 'CLI build failed' }
-} finally {
-    Pop-Location
-}
-
-.\build\cyte.exe verify-vectors vectors
-.\build\cyte.exe run 600054 --spec monad
-.\build\cyte.exe run 600054 --spec cancun
-```
-
-The release-mode native test runner avoids the development engine's smaller stack. The two smoke tests should print `STATUS SUCCESS` with 8,103 and 2,103 gas, respectively.
-
-To launch the dashboard using this exact build, run the following command. The launcher can otherwise select a sibling `..\build` binary or the bundled fallback.
-
-```powershell
-.\build\cyte.exe serve --live --dir dashboard
-```
-
-## Wasm
-
-```powershell
-New-Item -ItemType Directory -Path build -Force | Out-Null
-$env:BLOOD_WASM_LD = (Get-Command wasm-ld.exe).Source
-blood build monocyte_wasm --target wasm32-unknown-unknown --emit cdylib --opt z --lto full -o build\monocyte.wasm
-if ($LASTEXITCODE) { throw 'Wasm build failed' }
-Get-FileHash build\monocyte.wasm -Algorithm SHA256
-```
-
-Compare the result with [the shipped module](verification.md#bundled-artifacts). To refresh the embedded copies intentionally, run the commands below. The dashboard builder also synchronizes Wasm metadata in `receipts.json` and can refresh the vendored CLI when regenerating fixtures from a sibling build. Review the diff before committing.
-
-```powershell
-node demo/build_demo.mjs build/monocyte.wasm
-node dashboard/build_assets.mjs --wasm build/monocyte.wasm --cyte dashboard/vendor/cyte.exe
-```
+For a local build, use a path without spaces on NTFS with Visual Studio C++ Build Tools, the Windows SDK, LLVM and Git installed. Run those two steps with `GITHUB_WORKSPACE` set to the repository, `RUNNER_TEMP` set to a new scratch directory, and the compiler variables from the first step exported to the second step. The Windows build uses the toolkit workspace at the exact commit in the lockfile. The standalone dependency check in Blood 0.0.28 rejects inline assembly in Windows SDK headers. Only the temporary dependency manifest changes. Both platforms compile the same desktop modules.
 
 ## Offline checks
 
-Run these independently of any public RPC. Use Node.js 22 for the headless browser runner.
+With Blood 0.0.28 installed, run from a space-free checkout.
 
-```powershell
-node tools/check_release.mjs
-node demo/test_wasm.mjs
-node dashboard/test_wasm.mjs
-node dashboard/test_logic.mjs
-node dashboard/test_server.mjs --offline
-node dashboard/test_e2e.mjs --offline
+```sh
+blood check --all-errors
+blood lint
+blood test --release --engine native
 ```
 
-The server and browser suites start their own loopback servers on free ports. Omitting `--offline` adds live checks and makes the result dependent on RPC availability.
+There are 308 native tests. The separate CLI command `cyte verify-vectors vectors` runs 61 official Ethereum VM tests. Pass these arguments directly to the packaged desktop executable.
 
-## Profile-guided build
+| Argument | What it checks |
+| --- | --- |
+| `--self-test` | Nine dual-spec simulations, seven saved reports, 14 fixtures and the USDC gas and receipt relationships |
+| `--smoke` | Ten offscreen frames using the native window host, including mouse input and keyboard navigation |
+| `--capture DIR` | Saves screenshots into an existing directory |
+| `--offline` | Opens the recorded snapshot without starting the feed |
+| `--check-live` | Opt-in online check of the live feed and a public transaction replay |
 
-The Windows CLI in `dashboard/vendor/` uses profile-guided optimization. The size-optimized build above will have a different hash. For the profile-guided path, install a matching `llvm-profdata` on `PATH`, then run the following from an isolated checkout. The script trains on one historical block and synthetic transactions. The training step needs a public RPC.
+## Wasm
 
-```powershell
-.\tools\build_pgo.ps1 -Blood (Get-Command blood.exe).Source
+The library remains independently buildable. From the root, create a build directory and run the following command.
+
+```sh
+blood build monocyte_wasm --target wasm32-unknown-unknown --emit cdylib --opt z --lto full -o build/monocyte.wasm
 ```
 
-This writes `..\build\cyte-pgo.exe` in the **parent** of the checkout, leaving the vendored executable in place. Use a disposable parent folder if you already have a build there. See [replay benchmarking](verification.md#parallel-replay) for timing and equivalence checks.
+See the [ABI and JSON schema](../demo/README.md). The desktop calls the same implementation inside its native process. The [0.3 archive](https://github.com/LordEmonad/monocyte/tree/ebef6cbb0cb815ce6323bfc2050c2f8d609218db) contains the former browser host, developer scripts and historical benchmark harness.

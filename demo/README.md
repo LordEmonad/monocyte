@@ -1,46 +1,6 @@
-# Monocyte offline demo
+# Monocyte Wasm interface
 
-**Open [`index.html`](index.html) directly in a browser (double-click).** No server, no network, no fetch —
-the compiled `monocyte.wasm` is embedded as base64 in `monocyte.wasm.js` and every script is a classic
-`<script src>` so the page works from `file://`.
-
-> Pre-alpha research software. Simulation only, not audited. Never use for consensus or production funds.
-
-## What it does
-
-- Runs the real `monocyte.wasm` (0 imports, Monad-exact `MONAD_TEN` EVM in pure Blood) in your browser.
-- Preset experiments with one click, editable fields for arbitrary bytecode / calldata / gas / storage /
-  accounts / tx, a `Monad ↔ Cancun` spec switch, a **Compare Monad vs Cancun** side-by-side mode with gas
-  delta, and an optional opcode step trace (first 500 rows shown + total count).
-- **Bloodwork panel** — runs Monocyte's pure-Blood contract scanner on the current bytecode via
-  `monad_bloodwork_json` (score 0–100, `BLEED` / `WARN` / `INFO` findings), fully offline in the tab.
-- Presets:
-  1. `SLOAD: one cold slot` — 8,103 vs 2,103
-  2. `SLOAD: same page vs new page` — 16,315 vs 6,315
-  3. `SSTORE: fresh slot, then next fresh slot in the same page (27,900 → 17,100)` — 45,012 vs 44,212
-  4. `SSTORE: overwrite preseeded slot (10,900)` — 10,906 vs 5,006 (slot 0 preseeded to `0x2a`)
-  5. `CLZ (0x1E)` — Monad success (20 gas), Cancun halt `InvalidOpcode`
-  6. `Memory: 256 words (linear) vs Ethereum` — 137 vs 905
-  7. `Keccak/arith sanity` — 63 vs 66, same digest
-  8. `Tx mode: two SSTOREs + 21,000 intrinsic gas` — 66,012 vs 65,212
-  9. `Tx mode: value transfer (21,000 gas)`
-
-## Files
-
-| File | Purpose |
-| --- | --- |
-| `index.html` | Page shell + styles (inline CSS, classic script tags). |
-| `app.js` | UI controller: presets, form validation, rendering result cards / compare bar / trace table. |
-| `presets.js` | Preset definitions, expected gas numbers, `buildRequest(preset, spec, trace)`. Shared with Node tests. |
-| `wasm_api.js` | Base64 → wasm instantiation, buffer management, `Runner.simulate(req)` / `Runner.bloodwork(req)`. Shared with Node tests. |
-| `monocyte.wasm.js` | **Generated** by `build_demo.mjs`: base64 wasm + byte size + sha256 + exports. |
-| `build_demo.mjs` | Node script: verifies the wasm (zero imports, `monad_simulate_json` + `monad_bloodwork_json` exports) and rewrites `monocyte.wasm.js`. |
-| `test_wasm.mjs` | Node test: loads the embedded wasm exactly like the page and asserts every preset, Bloodwork checks (`monad_bloodwork_json`) + API edge cases. |
-| `test_wasm.mjs` | Node test: loads the embedded wasm exactly like the page and asserts every preset + API edge case. |
-
-## Rebuilding
-
-Follow the [source build guide](../docs/build.md#wasm). The same decoded Wasm bytes supply this demo and the dashboard.
+The desktop Lab uses the same Blood simulation functions directly. Library users can [build the independent Wasm target](../docs/build.md#wasm). The [original standalone browser demo](https://github.com/LordEmonad/monocyte/tree/ebef6cbb0cb815ce6323bfc2050c2f8d609218db/demo) is archived with its JavaScript host.
 
 ## WASM exports (ABI)
 
@@ -63,8 +23,6 @@ Follow the [source build guide](../docs/build.md#wasm). The same decoded Wasm by
   larger buffer (or read a prefix).
 - Return code: `0` = a simulation result JSON was produced (inspect `status`; this includes reverts and
   halts), `3` = invalid request / unparseable JSON (`{"ok":false,"error":"…"}`).
-- `wasm_api.js` allocates 1 MiB request / 4 MiB response buffers once, reuses them, and grows + retries
-  transparently if a response does not fit.
 
 `monad_bloodwork_json(req_ptr, req_len, out_ptr, out_cap, out_len_ptr)`:
 
@@ -159,15 +117,3 @@ Notes:
   must be even-length hex, storage/tx numbers accept `0x…` hex or decimal.
 - Limits: no block-env overrides (default `BlockEnv`: gas limit 30M, basefee 0, chain id 1, coinbase 0),
   `storage` only seeds the target contract, unknown JSON fields are ignored.
-
-## Testing
-
-```powershell
-node demo/test_wasm.mjs        # imports [], presets (Monad + Cancun), trace, logs, errors, truncation, Bloodwork
-```
-
-The test loads `monocyte.wasm.js` + `presets.js` + `wasm_api.js` exactly like `index.html`, checks the
-embedded bytes against `../build/monocyte.wasm` when present (SHA-256), verifies the legacy exports are unchanged and the
-Bloodwork export (`monad_bloodwork_json`) is present, and asserts the exact expected gas numbers for every
-preset on both specs plus the Bloodwork checks (Bleed scan, CLZ on cancun, invalid requests, captured
-report parity).

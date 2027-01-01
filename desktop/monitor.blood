@@ -175,7 +175,36 @@ pub fn monitor(mut v: ui.View<Msg>,st: State) {
         metric(mut v,"height","Chain head","#${n(st.feed,"head")}",WHITE)
         metric(mut v,"parallel","Parallelism",if n(stats,"deep_count")==0 { "—" } else { "${decimal(n(stats,"deep_parallelism_avg_x100")/10)}×" },GREEN)
     }
-    if st.tab == 0 { timeline(mut v,st); recent(mut v,st) }
+    if st.tab == 0 {
+        timeline(mut v,st)
+        recent(mut v,st)
+        let calls = node(stats,"top_selectors")
+        let contracts = node(stats,"top_contracts")
+        let card = paper(mut v)
+        v.row("activity-lists",line()) { mut v =>
+            v.col("methods",card) { mut v =>
+                h2(mut v,"title","Top methods")
+                for i in 0..std.num.min(8u64,count(calls)) {
+                    let m = item(calls,i)
+                    v.row_ix(i,across()) { mut v =>
+                        mono(mut v,"name",if s(m,"name")=="" { s(m,"selector") } else { clip(s(m,"name"),24) },WHITE)
+                        mono(mut v,"count","${n(m,"count")}",RED)
+                    }
+                }
+            }
+            v.col("contracts",card) { mut v =>
+                h2(mut v,"title","Top contracts")
+                for i in 0..std.num.min(8u64,count(contracts)) {
+                    let c = item(contracts,i)
+                    v.row_ix(i,across()) { mut v =>
+                        mono(mut v,"name",short(s(c,"address")),WHITE)
+                        mono(mut v,"count","${n(c,"tx_count")} tx",VIOLET)
+                    }
+                    v.on_click(.Copy { value: s(c,"address") })
+                }
+            }
+        }
+    }
     else {
         v.row("mode",line()) { mut v =>
             action(mut v,"toggle",if st.pulse { "Block activity" } else { "Network pulse" },st.pulse,.Pulse)

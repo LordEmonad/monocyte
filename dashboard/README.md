@@ -1,77 +1,59 @@
-# Monocyte Dashboard
+# Monocyte dashboard
 
-[Monocyte](../README.md) · [Build guide](../docs/build.md) · [CLI reference](../docs/reference.md) · [Verification](../docs/verification.md)
+[Quickstart](../README.md) · [Build guide](../docs/build.md) · [CLI reference](../docs/reference.md) · [Verification](../docs/verification.md)
 
-The dashboard runs on your computer. For the live feed, open **Open Monocyte Dashboard.bat** on Windows x64 or [install Monocyte.app](../docs/build.md#mac-with-apple-silicon) on Apple silicon. On a Mac, use **File → Open in Browser** to view the same session in your browser. Closing the app window stops the server and feed. To browse saved examples alone, run `node dashboard/serve.mjs` from the repo root. The links below assume the default port, 8756.
+Use **1** through **8** to switch views, **Ctrl+K** or **⌘K** to search views and Lab examples, and **Esc** to dismiss quick jump or an open detail. Export JSON saves the current view’s document. Reports may contain the input you supplied. Review files before sharing.
 
-[![Network overview showing transactions per second, gas, event categories and block history](../docs/screens/overview.png)](http://127.0.0.1:8756/#overview)
+The desktop app opens one window and starts a private `cyte live` helper. It reads the helper’s feed directly. Closing the window stops the child processes. Choose **Recorded** to stop ingestion and browse the included snapshot. Use **Go live** to reconnect.
 
-Use **1** through **8** to switch views. Press **Ctrl+K** or **⌘K** to find an example or jump to a command. Press **Esc** to dismiss the palette or inspector.
+![Overview with recorded throughput, gas and recent blocks](../docs/screens/overview.png)
 
 ## Network pulse
 
-Open [Live](http://127.0.0.1:8756/#live) or the [recorded feed](http://127.0.0.1:8756/?demo=1#live), then select **Network pulse**. Drag to rotate the address map. Arcs connect senders to destinations. Positions come from addresses and carry no geographic meaning.
+Choose **Live → Network pulse** and drag to rotate. Paths represent sender and destination addresses. Positions have no geographic meaning. Up to 180 paths are sampled. Select **Stop rotation** for a still view.
 
-The activity strip shows recent blocks. Choose a block to inspect it, filter the transaction list or pause to hold the current view. Pulse samples up to 180 paths. The ingest feed keeps at most the first 64 transactions per block in its transaction list, while block totals include the full block.
+Select a block from Overview or the activity chart to pause the feed. Filter by method, address, status or hash. Open a row to copy a hash, trace the transaction or map its pages. The feed lists up to 64 transactions per block. Totals cover the whole block.
 
-![Live feed showing block activity, transaction flow and a parallelism index](../docs/screens/live.png)
+![Network pulse and block activity](../docs/screens/pulse.png)
 
 ## Bloodwork
 
-[Open a sample scan](http://127.0.0.1:8756/?auto=1#bloodwork). Choose the input mode before scanning.
+Choose bytecode, transaction or address input. Raw runtime code runs locally. Transaction and address lookups use the CLI. Saved reports open offline. Pin a report to compare the score and finding count, filter findings by severity and export Markdown or JSON. Findings require independent review.
 
-| Input | What happens |
-| --- | --- |
-| Bytecode | The local Wasm module disassembles runtime code. Paste the code itself, rather than a contract address. |
-| Transaction | The CLI fetches the transaction, receipt and prestate, then replays it. The report can include dynamic page-packing advice. |
-| Address | The CLI fetches deployed runtime bytecode with `eth_getCode` and scans it. |
-
-Start at the highest severity, read the evidence and review the suggested fix. Pin a baseline to compare a change, then export the findings. A shared link can include your input. Review it before sharing.
-
-![Bloodwork report with findings, evidence, suggested changes, comparison and export controls](../docs/screens/bloodwork.png)
-
-Bloodwork has 14 static rules and one dynamic rule. The score counts findings by severity. Exploitability requires a separate assessment. Unreachable code can produce warnings, and runtime state can escape a static scan. For a deeper review, see [Ultrafuzz](https://github.com/monad-developers/ultrafuzz) and arrange an independent audit.
+![Saved report with evidence and packing advice](../docs/screens/bloodwork.png)
 
 ## Trace
 
-[Open the USDC transfer](http://127.0.0.1:8756/?fixture=trace-usdc#trace). Compare the replayed status and logs against the receipt, select a call frame, then filter the opcode explorer for `SLOAD`. The gas remaining falls after a storage read. The difference between adjacent instructions shows the cost at that point.
+Choose **USDC → Call tree**, then select a frame. Filter its instructions by opcode or program counter. Select an instruction to inspect its stack top and gas difference to the next same-depth step. Check status and log agreement before interpreting the trace.
 
-![USDC transfer with three frames and two decoded events](../docs/screens/trace.png)
+![USDC call tree](../docs/screens/calls.png)
 
 ## Block replay
 
-[Replay the example block](http://127.0.0.1:8756/?fixture=block-demo#block). The wave chart groups transactions that could execute together under the observed dependencies. A transaction in a later wave depends on earlier work. Click a cell in the conflict matrix to inspect the pair.
+Choose a saved example or supply a block number, hash or `latest`. Select **Conflict matrix** to inspect transaction pairs. Rows in the transaction table include system entries. The matrix uses the parallel analyzer’s non-system indices. [Measured times](../docs/verification.md#parallel-replay) are separate from theoretical wave counts.
 
-[Open the launch-day example](http://127.0.0.1:8756/?fixture=block-emo-day1#block) to see historical replay under Monad Eight. Page analysis uses the Monad Ten model. The [timing table](../docs/verification.md#parallel-replay) reports measured runtimes separately from theoretical headroom.
-
-![Block replay metrics with a seven-wave chart](../docs/screens/block.png)
-
-<details>
-<summary>Inspect dependencies in the conflict matrix</summary>
-
-![Selected transaction and its conflicts in the matrix](../docs/screens/matrix.png)
-
-</details>
+![USDC wave chart](../docs/screens/block.png)
+![Transaction pair selected in the conflict matrix](../docs/screens/matrix.png)
 
 ## Storage pages
 
-[Map the transfer](http://127.0.0.1:8756/?fixture=pages-usdc#pages). Each Monad Ten page covers 128 slots for one address. Look for cold page loads, then inspect which pages account for the most gas. The packing estimate assumes a better layout is possible. Check whether a proposed change preserves your storage layout and contract behavior.
+Each Monad Ten page covers 128 slots within one address. Inspect cold loads, reads and writes before reviewing packing estimates. Earlier revisions use per-slot warmth, so their page maps are projections.
 
-![Storage pages and page-packing estimates for the USDC transfer](../docs/screens/pages.png)
+![USDC storage map](../docs/screens/pages.png)
 
 ## Lab
 
-[Run the CLZ preset](http://127.0.0.1:8756/?auto=1#lab) to compare Monad Ten and Cancun. Change the bytecode, gas budget or input data and inspect the first instruction where the results diverge. The embedded engine runs locally. The [standalone demo](../demo/README.md) documents the Wasm interface.
+Run one of nine examples under both Monad Ten and Cancun. Change bytecode, gas or calldata. The state field accepts optional comma-separated [JSON members](../demo/README.md) for accounts, storage and transaction inputs. Select **Run both** to refresh the comparison.
 
-![Bytecode lab comparing the same CLZ program on two specs](../docs/screens/lab.png)
+![Native Lab comparison](../docs/screens/lab.png)
 
 ## Receipts
 
-[View Receipts](http://127.0.0.1:8756/#receipts) to inspect the saved audit corpus, benchmarks and limitations. These are recorded results. A new install does not rerun the corpus. See [verification notes](../docs/verification.md) for build identities and scope.
+Review the historical audit, measured runtimes, limitations and reproduction commands. These are [recorded results](../docs/verification.md). Opening this view does not rerun the benchmarks.
 
 ## Local API
 
-`cyte serve` and `node dashboard/serve.mjs` listen on `127.0.0.1`. The Blood server can start the ingestor with `--live`. The Node server reads an existing feed file. Both accept `--port`, `--no-open` and `--live-dir`.
+Run `cyte serve --no-open` for the separate loopback API at `127.0.0.1:8756`. Add `--live` to start ingestion, or `--live-dir PATH` to point to a feed you already have. The desktop app does not require the API server.
 
 | GET route | Result |
 | --- | --- |
@@ -86,11 +68,3 @@ Bloodwork has 14 static rules and one dynamic rule. The score counts findings by
 | `/api/bloodwork?tx=<hash>` or `/api/bloodwork?address=<address>` | RPC-backed report |
 
 Use public RPC endpoints with these examples. Treat URLs, copied links and exported reports as potentially shareable data. Avoid putting credentials in them.
-
-To serve an existing feed on a separate port, run the following command from the repo root.
-
-```sh
-node dashboard/serve.mjs --port 8757 --live-dir dashboard/data/live --no-open
-```
-
-See [build and test](../docs/build.md) for offline checks, rebuilding Wasm and browser tests.

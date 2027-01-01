@@ -16,7 +16,7 @@ The saved audit covers **58 mainnet blocks and 1,304 non-system transactions** a
 2. In [pages-usdc.json](../dashboard/data/pages-usdc.json), sum the six page gas amounts to get **75,100**. The dashboard truncates the share of execution gas to **51.7%**. Packing advice is an upper bound.
 3. In [block-demo.json](../dashboard/data/block-demo.json), look up the same hash in `replay.txs`. The block has 47 entries and one skipped system transaction. All 46 user transactions matched.
 
-The [release check](../tools/check_release.mjs) verifies these relationships offline. To perform a fresh replay of specific blocks, use `cyte audit 135619956` and `cyte audit 37735613`. A provider must serve historical receipts and prestate traces.
+The [native self-test](../desktop/main.blood) verifies these relationships offline. To perform a fresh replay of specific blocks, use `cyte audit 135619956` and `cyte audit 37735613`. A provider must serve historical receipts and prestate traces.
 
 ## Parallel replay
 
@@ -39,14 +39,14 @@ node tools/bench_replay.mjs .\build\cyte.exe .\dashboard\vendor\cyte.exe --worke
 
 The dashboard also contains earlier build snapshots. In particular, the older 1.70 MiB CLI measurement and 1.39× parallel result describe earlier builds. These figures do not measure a speed advantage over another EVM.
 
-## Bundled artifacts
+## Historical artifacts
 
 | Artifact | Bytes | SHA-256 |
 | --- | ---: | --- |
-| [Windows x64 CLI](../dashboard/vendor/cyte.exe) | 2,587,648 | `6ac54641012dfddfc303a87aea0b6daca130f5f180883aca0cea283a27ad7862` |
-| [Wasm in the dashboard](../dashboard/wasm_embed.js) and [demo](../demo/monocyte.wasm.js) | 356,374 | `51806f5de2e6774901a84ce921c9bc9c10077cd92c639ef3b03f11f6e75e9d58` |
+| Windows x64 CLI 0.3 | 2,587,648 | `6ac54641012dfddfc303a87aea0b6daca130f5f180883aca0cea283a27ad7862` |
+| Wasm in the 0.3 browser demo | 356,374 | `51806f5de2e6774901a84ce921c9bc9c10077cd92c639ef3b03f11f6e75e9d58` |
 
-The Wasm hash covers the decoded bytes. The module has zero imports. The Windows executable ships for convenience and is unsigned. Build from source if you prefer to run a locally compiled binary.
+The Wasm hash covers the decoded bytes. The module has zero imports. The [0.3 source archive](https://github.com/LordEmonad/monocyte/tree/ebef6cbb0cb815ce6323bfc2050c2f8d609218db) preserves these measurements and benchmark tools. New desktop archives have their own SHA-256 file in the release. Build from source if you prefer to run a locally compiled binary.
 
 ## Limitations
 

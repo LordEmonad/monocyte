@@ -143,6 +143,8 @@ pub fn receipts(mut v: ui.View<Msg>,st: State) {
     paragraph(mut v,"context","Recorded verification results from 31 December 2026. Timings and sizes refer to the original benchmark builds.")
     v.row("sections",line()) { mut v =>
         action(mut v,"wall","Measurements",st.mode==0,.Mode { id: 0 })
+        action(mut v,"audit","Audit",st.mode==3,.Mode { id: 3 })
+        action(mut v,"timing","Performance",st.mode==4,.Mode { id: 4 })
         action(mut v,"gaps","Limitations",st.mode==1,.Mode { id: 1 })
         action(mut v,"commands","Reproduce",st.mode==2,.Mode { id: 2 })
     }
@@ -160,6 +162,45 @@ pub fn receipts(mut v: ui.View<Msg>,st: State) {
             }
         }
         paragraph(mut v,"note",plain(s(d,"snapshotNote")))
+    } else if st.mode == 3 {
+        let audit = node(d,"audit")
+        let eras = node(audit,"eras")
+        h2(mut v,"headline","${s(audit,"headline")} blocks    /    1,304 matching transactions")
+        for i in 0..count(eras) {
+            let e = item(eras,i)
+            let card = paper(mut v)
+            v.col_ix(i,card) { mut v =>
+                v.row("top",across()) { mut v =>
+                    h2(mut v,"era",s(e,"era"))
+                    mono(mut v,"matches","${n(e,"matched")} / ${n(e,"checked")} matched",GREEN)
+                }
+                label(mut v,"range",s(e,"range"))
+                paragraph(mut v,"note",s(e,"note"))
+            }
+        }
+        paragraph(mut v,"info",plain(s(audit,"text")))
+    } else if st.mode == 4 {
+        let timing = node(node(d,"parallel"),"buildComparison")
+        let blocks = node(timing,"blocks")
+        h2(mut v,"headline","Serial and parallel replay    /    Windows 11")
+        label(mut v,"runs","${n(timing,"workers")} workers    ·    ${n(timing,"pairs")} pairs    ·    ${n(timing,"runs")} runs per batch    ·    median time in milliseconds")
+        for i in 0..count(blocks) {
+            let b = item(blocks,i)
+            let card = paper(mut v)
+            v.col_ix(i,card) { mut v =>
+                h2(mut v,"title","Block #${n(b,"block")}    /    ${n(b,"txs")} transactions")
+                for j in 0..2u64 {
+                    let times = node(b,if j==0 { "before" } else { "after" })
+                    v.row_ix(j,line()) { mut v =>
+                        cell(mut v,"revision",if j==0 { "Baseline" } else { "Optimized" },120.0,QUIET)
+                        cell(mut v,"serial","Serial    ${item(times,0).encode()} ms",180.0,WHITE)
+                        cell(mut v,"par","Parallel    ${item(times,1).encode()} ms",190.0,VIOLET)
+                    }
+                }
+                label(mut v,"reruns","${n(b,"reruns")} transactions re-executed")
+            }
+        }
+        paragraph(mut v,"limits",plain(s(node(d,"parallel"),"caveat")))
     } else if st.mode == 1 {
         let gaps = node(d,"gaps")
         for i in 0..count(gaps) {

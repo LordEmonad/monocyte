@@ -1,0 +1,40 @@
+namespace desktop
+
+test "format_values_at_thousands_and_unicode_boundaries" {
+    assert digits(0) == "0"
+    assert digits(1000) == "1,000"
+    assert digits(10203040) == "10,203,040"
+    assert clip("A×B",2) == "A…"
+    assert decimal(465) == "46.5"
+}
+test "matrix_reports_symmetric_conflicts" {
+    let list = std.json.Value.parse("[{}, {}, {\"conflict_with\":[0]}]") ?? .Null
+    assert conflict(list,0,2)
+    assert conflict(list,2,0)
+    assert !conflict(list,1,2)
+}
+test "trace_frames_use_inclusive_exit_step_and_exclude_child_depth" {
+    let doc = std.json.Value.parse("{\"steps\":[{\"op\":\"PUSH1\",\"depth\":0},{\"op\":\"CALL\",\"depth\":1},{\"op\":\"SLOAD\",\"depth\":0}],\"call_tree\":[{\"entry_step\":0,\"exit_step\":2,\"depth\":0}]}") ?? .Null
+    let st = State { root: "",tab: 3,trace: move doc,frame: 1 }
+    index_rows(mut st)
+    assert st.matches.len()==2 && st.matches[1]==2
+    st.query = "sload"
+    index_rows(mut st)
+    assert st.matches.len()==1 && st.matches[0]==2
+}
+test "lab_runs_both_schedules_natively" {
+    let st = State { root: "", code: "0x600054",gas: "100000" }
+    run_lab(mut st)
+    assert n(st.monad,"gas_used")==8103 && n(st.cancun,"gas_used")==2103
+    assert count(node(st.monad,"steps"))==2
+}
+test "snapshot_filters_and_pause" {
+    let doc = std.json.Value.parse("{\"blocks\":[{\"number\":6,\"txs\":[{\"status\":\"ok\"},{\"status\":\"revert\"}]}]}") ?? .Null
+    let st = State { root: "",feed: move doc }
+    let _ = on(mut st,.Select { id: 0 },ui.Cmds.new<Msg>())
+    assert st.tab == 1 && st.pause && st.matches.len()==2
+    let _ = on(mut st,.Edit { field: 1,value: "REVERT" },ui.Cmds.new<Msg>())
+    assert st.matches.len()==1 && st.matches[0]==1
+    let _ = on(mut st,.Pause,ui.Cmds.new<Msg>())
+    assert !st.pause
+}

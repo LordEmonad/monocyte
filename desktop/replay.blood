@@ -23,7 +23,11 @@ priv fn source(mut v: ui.View<Msg>,st: State) {
         mono(mut v,"key","Block #${n(d,"block")}   ·   ${s(d,"spec")}   ·   ${short(id)}",VIOLET)
         action(mut v,"copy","Copy ID",false,.Copy { value: id.clone() })
         if st.tab != 4 {
-            action(mut v,"jump",if st.tab == 3 { "Map pages" } else { "Trace" },false,.Jump { tab: if st.tab == 3 { 5 } else { 3 },value: id.clone() })
+            let target: u64 = if st.tab == 3 { 5 } else { 3 }
+            let msg: Msg = if chosen<3 { .Open { tab: target,id: chosen } } else { .Jump { tab: target,value: id.clone() } }
+            action(mut v,"jump",if st.tab == 3 { "Map pages" } else { "Trace" },false,move msg)
+            action(mut v,"block","Block",false,.Jump { tab: 4,value: "${n(d,"block")}" })
+            action(mut v,"report","Bloodwork",false,if chosen==0 { .Open { tab: 2,id: 5 } } else { .Jump { tab: 2,value: id.clone() } })
         }
     }
 }
@@ -70,6 +74,9 @@ pub fn step_table(mut v: ui.View<Msg>,st: State,doc: std.json.Value,lab: bool) {
 }
 priv fn trace(mut v: ui.View<Msg>,st: State) {
     let d = results(st)
+    if !yes(d,"status_match") || !yes(d,"logs_match") {
+        text(mut v,"warning","Replay mismatch. Check the status and event logs.",14.0,RED,ui.FACE_SEMIBOLD)
+    }
     v.row("summary",line()) { mut v =>
         metric(mut v,"status","Receipt status",s(d,"status"),if yes(d,"status_match") { GREEN } else { RED })
         metric(mut v,"logs","Replayed logs","${n(d,"logs_replayed")} / ${n(d,"logs_expected")}",if yes(d,"logs_match") { GREEN } else { RED })
@@ -146,7 +153,7 @@ pub fn conflict(d: std.json.Value, a: u64, b: u64) -> bool {
 priv fn matrix(mut v: ui.View<Msg>,d: std.json.Value,st: State) {
     let txs = node(d,"txs")
     let len = count(txs)
-    let size = std.num.min(len,80u64)
+    let size = std.num.min(len,100u64)
     if size == 0 { label(mut v,"missing","No parallel trace for this block."); return }
     let card = paper(mut v)
     let pitch = std.num.min(24.0,412.0/size.to_f32())

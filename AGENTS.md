@@ -1,18 +1,18 @@
 # Monocyte — Agent & Contributor Guide
 
 Pure-Blood Monad EVM (historical `MonadEight` / `MonadNine` + `MONAD_TEN` / MIP-8), forked from `blood-finance/blood-evm` v0.2.0 (MIT OR Apache-2.0).
-Core `caps: []`, zero C, zero FFI, zero floats, 0-import Wasm. CLI `cyte` (run/trace/block/pages/par/audit/live/bloodwork/serve), Wasm `monocyte_wasm` (incl. `monad_bloodwork_json`), offline demo, local 8-tab dashboard with Network pulse.
+Core `caps: []`, zero C, zero FFI, zero floats, 0-import Wasm. CLI `cyte` (run/trace/block/pages/par/audit/live/bloodwork/serve), Wasm `monocyte_wasm` (incl. `monad_bloodwork_json`), native Lab, local 8-tab dashboard with Network pulse.
 
 ## 1. Fast Orientation & Gates
 
 ```sh
-blood check --all-errors                 # must be `ok: check` (root, cli, wasm)
-blood test --release --engine native     # 303 / 303 (dev engine has a 1 MiB stack limit: use --release --engine native)
+blood check --all-errors                 # must be `ok: check` (root, cli, wasm, desktop)
+blood test --release --engine native     # 308 / 308 (dev engine has a 1 MiB stack limit: use --release --engine native)
 blood lint                               # 0 findings — run from a path WITHOUT spaces (tool refuses blood-lint.json under spaces)
 ```
 
 Use a no-space NTFS checkout and link native outputs to a no-space folder on Windows.
-See [Build and test](docs/build.md) for CLI and Wasm builds, profile-guided optimization and the offline test suite.
+See [Build and test](docs/build.md) for desktop and Wasm builds and the offline test suite.
 See [Dashboard](dashboard/README.md) for local and live operation.
 
 ## 2. File Map
@@ -179,15 +179,12 @@ See [Dashboard](dashboard/README.md) for local and live operation.
 - `wasm/wasm_tests.blood` (1 inherited), `wasm/json_tests.blood` (16: 10 simulate + 6 Bloodwork).
 - `wasm/package.blood` — `caps: []`; its `ffi:` block only declares Blood export symbols.
 
-### Dashboard, examples and tools
-- `dashboard/` contains Overview, Live, Bloodwork, Trace, Block replay, Storage pages, Lab and Receipts.
-- `dashboard/pulse.js` draws Network pulse from sampled transactions. Positions represent addresses.
-- `dashboard/vendor/cyte.exe` is the Windows x64 profile-guided build. Check the exact hash in `docs/verification.md`.
-- `macos/` hosts the dashboard in AppKit and WebKit on Apple silicon. Use `tools/build_macos.sh` to build a self-contained app and [verify it](docs/build.md#build-and-test-without-installing). The app owns separate `cyte serve` and `cyte live` processes and stores session data outside the signed bundle.
-- `demo/` provides the offline lab. The two embedded Wasm copies use the same zero-import module.
-- `tools/check_release.mjs` verifies the release fixtures and artifact hashes. `tools/build_pgo.ps1` and `tools/bench_replay.mjs` build and benchmark the native CLI.
-- `vectors/` contains 61 Ethereum VMTests. The inherited comparison harness is in `bench/compare/`.
-- `dashboard/data/receipts.json` preserves recorded benchmark results. External research logs and development dumps are outside this checkout.
+### Native desktop and release files
+- `desktop/` contains all eight views and the native event loop. Use `--self-test`, `--smoke` and `--capture DIR` as described in the build guide.
+- `dashboard/data/` holds saved inputs and recorded measurements. Keep historical values tied to their recorded builds.
+- The desktop uses the Blood UI toolkit with native system libraries. CLI HTTPS uses system curl. Keep application logic in Blood.
+- The macOS installer and the Windows workflow package the same sources. Use a space-free link path.
+- `desktop/tests.blood` adds five tests to the 303 engine, CLI and Wasm tests below.
 
 ### Test suite composition (303 total = 63 inherited + 240 new; 26 test files)
 
@@ -304,6 +301,4 @@ See [Dashboard](dashboard/README.md) for local and live operation.
 - EEST fixtures not bundled (16,847/16,847 Cancun inherited); VMTests 61/61 run in-tree.
 - There is no head-to-head runtime benchmark against monad-revm or revm. The in-process CLI benchmark uses Cancun.
 - Website / public hosting is not included yet (local dashboard + local Blood API only, 127.0.0.1).
-- "All Blood" exceptions include CLI HTTPS via system curl and the Swift Mac window. `cyte serve` uses the pure-Blood `http` package.
-  The demo and dashboard use HTML, CSS and JavaScript. Windows: native link output and `blood lint` fail under paths containing spaces.
   Unaudited pre-alpha Blood — simulation/education/tooling only, never custody.

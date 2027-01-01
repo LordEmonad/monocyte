@@ -4,10 +4,10 @@
 
 ## Try a replay
 
-Run from PowerShell in the repository root. The first two commands execute bytecode locally. The trace, pages, block, parallel and audit commands below use public Monad endpoints.
+Run from PowerShell in the extracted Windows release folder. The first two commands execute bytecode locally. The trace, pages, block, parallel and audit commands below use public Monad endpoints.
 
 ```powershell
-$cyte = '.\dashboard\vendor\cyte.exe'
+$cyte = '.\cyte.exe'
 & $cyte run 600054 --spec monad
 & $cyte run 600054 --spec cancun
 
@@ -50,7 +50,7 @@ cyte version
 
 - `trace` and `pages` compare status and logs. `block` also checks serial equivalence unless `--no-parallel` is supplied. `audit` reports mismatches and fetch failures separately.
 - `par` runs the parallel executor and compares final state and transaction outcomes to serial execution. Compare wall-clock timings with the [benchmark method](verification.md#parallel-replay).
-- `live` polls the chain in batches, writes a rolling feed and periodically runs deeper replay. `serve --live` starts the feed alongside the dashboard.
+- `live` polls the chain in batches, writes a rolling feed and periodically runs deeper replay. `serve --live` starts the feed alongside the local API.
 - `bloodwork` accepts raw runtime bytecode or an explicit `--address` or `--tx` mode. Review the evidence and limitations in [Bloodwork](../dashboard/README.md#bloodwork).
 - For replay and audit, exit code 0 means the checks passed. Code 1 indicates a mismatch or fetch error and 2 indicates invalid usage. Bloodwork also exits with 1 for a Bleed finding.
 

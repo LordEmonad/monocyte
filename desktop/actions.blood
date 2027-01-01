@@ -91,7 +91,8 @@ pub fn on(mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         },
         .Jump { tab,value } => {
             switch_to(mut st,tab)
-            st.input = move value
+            if tab==2 { st.scan_mode = 1; st.scan_input = move value }
+            else { st.input = move value }
             st.pending = .Run
         },
         .Pulse => st.pulse = !st.pulse,
@@ -105,11 +106,19 @@ pub fn on(mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
             if st.palette {
                 let q = std.text.ascii_lower_str(st.command)
                 for i in 0..8u64 {
-                    if contains(title(i),q) { switch_to(mut st,i); break }
+                    if contains(title(i),q) { switch_to(mut st,i); return move cmds }
+                }
+                for i in 0..9u64 {
+                    if contains(s(item(st.presets,i),"title"),q) {
+                        switch_to(mut st,6)
+                        st.pending = .Example { id: i }
+                        break
+                    }
                 }
             } else if st.tab >= 2 && st.tab <= 6 { st.pending = .Run }
         },
         .Example { id } => { st.pending = .Example { id } },
+        .Open { tab,id } => { switch_to(mut st,tab); st.pending = .Example { id } },
         .Copy { value } => st.pending = .Copy { value: move value },
         .Run => st.pending = .Run,
         .Export => st.pending = .Export,

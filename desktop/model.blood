@@ -78,7 +78,7 @@ pub enum Msg {
     Edit { field: u64, value: str }, Page { next: bool }, Frame { id: u64 },
     Jump { tab: u64, value: str }, Rotate { angle: f32 }, Copy { value: str },
     Pause, Demo, Palette, Escape, Run, Pin, Export, Markdown, Cancel, Back, Pulse, Spin,
-    Entry { id: u64 }, Accept, None,
+    Entry { id: u64 }, Open { tab: u64, id: u64 }, Accept, None,
 }
 pub struct State {
     root: str
@@ -139,13 +139,20 @@ pub fn saved(root: str, id: str) -> std.json.Value needs { std.sys.Fs } {
     read_doc(std.path.join(root,"${id}.json"))
 }
 pub fn execute(req: str, scan: bool) -> std.json.Value {
-    let buf_out = std.buf.filled<u8>(2097152u64, 0u8)
-    let out: [u8] = std.buf.slice_mut<u8>(mut buf_out, 0u64, 2097152u64)
+    execute_sized(req,scan,262144u64)
+}
+priv fn execute_sized(req: str, scan: bool, capacity: u64) -> std.json.Value {
+    let buf_out = std.buf.filled<u8>(capacity, 0u8)
+    let out: [u8] = std.buf.slice_mut<u8>(mut buf_out, 0u64, capacity)
     let len: u32 = 0
     let bytes: [u8] = req
     let _ = if scan { monocyte_wasm.bloodwork_json_impl(bytes, mut out, mut len) }
         else { monocyte_wasm.simulate_json_impl(bytes, mut out, mut len) }
-    if len == 0 || len > 2097152 { return .Null }
+    if len == 0 { return .Null }
+    if len.to_u64() > capacity {
+        if len > 67108864 || capacity > 262144 { return .Str { value: "Result too large. Reduce the execution budget." } }
+        return execute_sized(req,scan,len.to_u64())
+    }
     let json = std.buf.slice<u8>(buf_out,0u64,len.to_u64())
     std.json.Value.parse_bytes(json) ?? .Null
 }

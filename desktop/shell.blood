@@ -35,7 +35,7 @@ priv fn sidebar(mut v: ui.View<Msg>,st: State) {
     }
 }
 priv fn palette(mut v: ui.View<Msg>,st: State) {
-    field(mut v,"search","Find a view",st.command,7)
+    field(mut v,"search","Find a view or Lab example",st.command,7)
     let q = std.text.ascii_lower_str(st.command)
     for i in 0..8u64 {
         if contains(title(i),q) {
@@ -45,6 +45,17 @@ priv fn palette(mut v: ui.View<Msg>,st: State) {
                 h2(mut v,"title",title(i))
             }
             v.on_click(.Tab { id: i })
+        }
+    }
+    for i in 0..9u64 {
+        let name = s(item(st.presets,i),"title")
+        if contains(name,q) {
+            let row = row_style(mut v,false)
+            v.row("lab${i}",row) { mut v =>
+                mono(mut v,"tag","LAB",VIOLET)
+                h2(mut v,"title",name)
+            }
+            v.on_click(.Open { tab: 6,id: i })
         }
     }
     label(mut v,"esc","Enter opens the first match. Escape closes quick jump.")

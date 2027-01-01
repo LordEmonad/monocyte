@@ -10,11 +10,9 @@ scratch/
 *.tmp
 *.pdb
 *.exe
-!dashboard/vendor/cyte.exe
 blood-evm
 dashboard/data/live/
 dashboard/screens/
-node_modules/
 .env
 .env.*
 !.env.example
