@@ -2,7 +2,7 @@
 
 [Monocyte](../README.md) · [Build guide](../docs/build.md) · [CLI reference](../docs/reference.md) · [Verification](../docs/verification.md)
 
-The dashboard runs on your computer. Open **Open Monocyte Dashboard.bat** on Windows x64 for the live feed, or run `node dashboard/serve.mjs` from the repo root to browse saved examples. The links below assume the default port, 8756.
+The dashboard runs on your computer. For the live feed, open **Open Monocyte Dashboard.bat** on Windows x64 or [install Monocyte.app](../docs/build.md#mac-with-apple-silicon) on Apple silicon. On a Mac, use **File → Open in Browser** to view the same session in your browser. Closing the app window stops the server and feed. To browse saved examples alone, run `node dashboard/serve.mjs` from the repo root. The links below assume the default port, 8756.
 
 [![Network overview showing transactions per second, gas, event categories and block history](../docs/screens/overview.png)](http://127.0.0.1:8756/#overview)
 

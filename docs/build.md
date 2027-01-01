@@ -2,6 +2,37 @@
 
 [Quickstart](../README.md#run-it-locally) · [CLI](reference.md) · [Results](verification.md)
 
+## Mac with Apple silicon
+
+Use macOS 15 or later and Apple’s Command Line Tools with Swift 6. If needed, run `xcode-select --install` and finish the Apple installer first. From a fresh clone, double-click **Install Monocyte.command** or run the following from the repository root.
+
+```sh
+./Install\ Monocyte.command
+```
+
+The first install places a locally signed app at `~/Applications/Monocyte.app` and opens it. An existing installation is left untouched. The app contains the native Blood engine, dashboard, examples, fonts and offline Wasm module. It runs without a checkout, Node.js or an installed compiler. Live data needs an internet connection. The app is built locally and has no Developer ID notarization. Intel Macs can use the [offline browser lab](../demo/index.html).
+
+The build script uses Blood 0.0.28 when available. Otherwise it checks the SHA-256 of the pinned Apple silicon archive before using it in a temporary folder. Blood resolves public libraries using `package.lock`. The script checks that the lockfile stayed unchanged, verifies the signature and runs both gas examples.
+
+### Build and test without installing
+
+Choose a fresh directory ending in `.noindex` for each build. The default is `build.noindex`. To update, quit the installed app, move the previous bundle to a separate backup folder ending in `.noindex` and move the verified new app to `~/Applications`.
+
+```sh
+tools/build_macos.sh
+app="$PWD/build.noindex/Monocyte.app"
+export MONOCYTE_CYTE="$app/Contents/Helpers/cyte"
+"$MONOCYTE_CYTE" verify-vectors vectors
+node tools/test_macos.mjs "$MONOCYTE_CYTE"
+node dashboard/test_server.mjs --offline
+node dashboard/test_e2e.mjs --offline
+open "$app"
+```
+
+The test scripts use Node.js 22 and Chrome. The Mac test exercises single and batched requests against a loopback server with saved responses. In the app, confirm that the block height advances, **⌘K** opens search, the Lab runs the storage example and **Bloodwork → Export report** opens a save dialog. Close the window and check that the server and feed exit. The app uses port 8756 when available and picks another local port if needed. **File → Open in Browser** opens the active server.
+
+## Windows x64
+
 The commands below run from the root of a fresh checkout in PowerShell on Windows x64. They use **[Blood 0.0.28](https://github.com/anomalyco/blood)**, Git, LLVM with `wasm-ld.exe` and Node.js 22. The dashboard server and offline scripts require no npm packages. The browser tests use Edge or Chrome.
 
 Put `blood.exe` and LLVM on `PATH`. Use a checkout on NTFS with no spaces in the path. This version of Blood can fail to lint or link on other paths. The first build needs network access to resolve the public dependencies in [package.lock](../package.lock).

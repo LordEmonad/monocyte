@@ -29,6 +29,8 @@ git clone https://github.com/LordEmonad/monocyte.git
 cd monocyte
 ```
 
+**Mac with Apple silicon and live data** · On macOS 15 or later with Apple’s Command Line Tools installed, double-click **Install Monocyte.command** in the cloned folder. The first build downloads the pinned Blood toolchain and dependencies, installs **Monocyte.app** in `~/Applications` and opens the dashboard. After that, open **Monocyte** from Spotlight. Close the window to stop the feed. See the [Mac build guide](docs/build.md#mac-with-apple-silicon) for details.
+
 **Windows x64 with live data** · Double-click **Open Monocyte Dashboard.bat** or run the bundled CLI directly from PowerShell. This starts the local server and its feed at [127.0.0.1:8756](http://127.0.0.1:8756). Close the console or press Ctrl+C to stop.
 
 ```powershell

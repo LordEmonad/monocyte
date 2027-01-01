@@ -5,11 +5,9 @@ namespace cyte
 // =============================================================================
 //
 // TRANSPORT
-//   HTTPS JSON-RPC is performed by shelling out to `curl.exe` through
-//   `std.sys.Process` (package cap `.Process`, plus `.Env` for %TEMP% and `.Fs`
-//   for the request/response scratch files). Each call writes a JSON-RPC body to
-//   `%TEMP%\cyte-rpc-<ns>-req.json`, runs
-//       curl.exe -sS --max-time <T> -X POST -H "Content-Type: application/json"
+//   HTTPS JSON-RPC uses system curl through std.sys.Process. Each call writes
+//   a JSON-RPC body to a temporary file, then runs
+//       curl -q -sS --max-time <T> -X POST -H "Content-Type: application/json"
 //                --data-binary @req.json <url> -o resp.json -w "%{http_code}"
 //   and parses `resp.json` with `std.json.Value.parse`. A JSON-RPC request body
 //   is written to a file instead of passed on the command line so Windows
@@ -167,7 +165,11 @@ pub fn RpcContext.new(rpc_override: str) -> RpcContext needs { std.sys.Env } {
             endpoints.push(defs[i].clone())
         }
     }
-    let tmp: str = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "."
+    let tmp: str = if std.os.target() is .MacOs {
+        std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TMP") ?? "."
+    } else {
+        std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "."
+    }
     let stamp: u64 = std.perf.now_ns()
     let req_path: str = std.path.join(tmp, "cyte-rpc-${stamp}-req.json")
     let resp_path: str = std.path.join(tmp, "cyte-rpc-${stamp}-resp.json")
@@ -644,7 +646,7 @@ pub fn rpc_build_replay(
 }
 
 // =============================================================================
-// Transport: curl.exe via std.sys.Process
+// Transport: system curl via std.sys.Process
 // =============================================================================
 
 priv fn rpc_attempt_err(
@@ -665,6 +667,35 @@ priv fn rpc_attempt_err(
     }
 }
 
+priv fn curl_command(ctx: RpcContext, endpoint: str, timeout_s: u64) -> std.sys.Command {
+    let exe: str = if std.os.target() is .MacOs { "/usr/bin/curl" } else { "curl.exe" }
+    let cmd: std.sys.Command = std.sys.command(exe)
+    // Keep user curl config out of a background process. Pass the URL as data.
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "${timeout_s}")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@${ctx.req_path}")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, ctx.resp_path)
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{http_code}")
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, endpoint)
+    std.sys.timeout(mut cmd, (timeout_s + 15u64) * 1_000_000_000u64)
+    cmd
+}
+
+priv fn remove_scratch(path: str) needs { std.sys.Fs } {
+    // A failed connection may never have created the response.
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}
+
 priv fn rpc_curl(
     ctx: RpcContext,
     endpoint: str,
@@ -678,29 +709,16 @@ priv fn rpc_curl(
         }
     }
 
-    let cmd: std.sys.Command = std.sys.command("curl.exe")
-    std.sys.arg(mut cmd, "-sS")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "${ctx.timeout_s}")
-    std.sys.arg(mut cmd, "-X")
-    std.sys.arg(mut cmd, "POST")
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Content-Type: application/json")
-    std.sys.arg(mut cmd, "--data-binary")
-    std.sys.arg(mut cmd, "@${ctx.req_path}")
-    std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, ctx.resp_path)
-    std.sys.arg(mut cmd, "-w")
-    std.sys.arg(mut cmd, "%{http_code}")
-    std.sys.arg(mut cmd, endpoint)
-    std.sys.timeout(mut cmd, (ctx.timeout_s + 15u64) * 1_000_000_000u64)
+    defer remove_scratch(ctx.req_path)
+    defer remove_scratch(ctx.resp_path)
+    let cmd: std.sys.Command = curl_command(ctx, endpoint, ctx.timeout_s)
 
     let out: std.sys.Output = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => {
-            return rpc_attempt_err(endpoint, "curl.exe could not start or timed out", 0, 0, false)
+            return rpc_attempt_err(endpoint, "curl could not start or timed out", 0, 0, false)
         }
         std.sys.Nonzero { .. } => {
-            return rpc_attempt_err(endpoint, "curl.exe failed (network/DNS error or timeout)", 0, 0, false)
+            return rpc_attempt_err(endpoint, "curl failed (network/DNS error or timeout)", 0, 0, false)
         }
     }
     let http_status: u64 = std.num.parse_u64(out.stdout.trim()) ?? 0
@@ -944,28 +962,15 @@ priv fn rpc_curl_batch(
             return rpc_batch_err(endpoint, "cannot write request scratch file ${ctx.req_path}", 0, 0, false)
         }
     }
-    let cmd: std.sys.Command = std.sys.command("curl.exe")
-    std.sys.arg(mut cmd, "-sS")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "${timeout_s}")
-    std.sys.arg(mut cmd, "-X")
-    std.sys.arg(mut cmd, "POST")
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Content-Type: application/json")
-    std.sys.arg(mut cmd, "--data-binary")
-    std.sys.arg(mut cmd, "@${ctx.req_path}")
-    std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, ctx.resp_path)
-    std.sys.arg(mut cmd, "-w")
-    std.sys.arg(mut cmd, "%{http_code}")
-    std.sys.arg(mut cmd, endpoint)
-    std.sys.timeout(mut cmd, (timeout_s + 15u64) * 1_000_000_000u64)
+    defer remove_scratch(ctx.req_path)
+    defer remove_scratch(ctx.resp_path)
+    let cmd: std.sys.Command = curl_command(ctx, endpoint, timeout_s)
     let out: std.sys.Output = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => {
-            return rpc_batch_err(endpoint, "curl.exe could not start or timed out", 0, 0, false)
+            return rpc_batch_err(endpoint, "curl could not start or timed out", 0, 0, false)
         }
         std.sys.Nonzero { .. } => {
-            return rpc_batch_err(endpoint, "curl.exe failed (network/DNS error or timeout)", 0, 0, false)
+            return rpc_batch_err(endpoint, "curl failed (network/DNS error or timeout)", 0, 0, false)
         }
     }
     let http_status: u64 = std.num.parse_u64(out.stdout.trim()) ?? 0

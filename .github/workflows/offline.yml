@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   fixtures-and-ui:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -18,6 +22,14 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+      - name: Build and verify the Apple silicon app
+        if: runner.os == 'macOS'
+        run: |
+          tools/build_macos.sh
+          cyte="$PWD/build.noindex/Monocyte.app/Contents/Helpers/cyte"
+          echo "MONOCYTE_CYTE=$cyte" >> "$GITHUB_ENV"
+          "$cyte" verify-vectors vectors
+          node tools/test_macos.mjs "$cyte"
       - name: Verify CLI, Wasm and saved walkthrough
         run: node tools/check_release.mjs
       - name: Test standalone Wasm

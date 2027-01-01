@@ -1550,8 +1550,11 @@ pub fn serve_resolve_dir(override_dir: str, exe_path: str) -> Option<str> needs 
 }
 
 priv fn serve_open_browser(url: str) needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command("rundll32.exe")
-    std.sys.arg(mut cmd, "url.dll,FileProtocolHandler")
+    let mac: bool = std.os.target() is .MacOs
+    let cmd: std.sys.Command = std.sys.command(if mac { "/usr/bin/open" } else { "rundll32.exe" })
+    if !mac {
+        std.sys.arg(mut cmd, "url.dll,FileProtocolHandler")
+    }
     std.sys.arg(mut cmd, url)
     let _out: std.sys.Output = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => return,

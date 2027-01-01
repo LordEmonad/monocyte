@@ -19,7 +19,15 @@ $tx = '0xc69f0b7f0537140ba19944a169b115634f9b52cd3ba29d28c7095b3663bc781a'
 & $cyte audit 37735613
 ```
 
-The Windows CLI uses `curl.exe` for read-only JSON-RPC on chain 143. The default [RPC client](../cli/rpc.blood) tries `rpc.monad.xyz`, `rpc2.monad.xyz`, `rpc-mainnet.monadinfra.com` and `rpc1.monad.xyz` in order on eligible failures. Use `--rpc URL` on supported commands to pin one provider. Replay requires the appropriate `debug_trace*` method with `prestateTracer`.
+On an Apple silicon Mac, the [installed app](build.md#mac-with-apple-silicon) includes the same CLI.
+
+```sh
+cyte="$HOME/Applications/Monocyte.app/Contents/Helpers/cyte"
+"$cyte" run 600054 --spec monad
+"$cyte" block 135619956
+```
+
+The CLI uses `/usr/bin/curl` on macOS and `curl.exe` on Windows for read-only JSON-RPC on chain 143. The default [RPC client](../cli/rpc.blood) tries `rpc.monad.xyz`, `rpc2.monad.xyz`, `rpc-mainnet.monadinfra.com` and `rpc1.monad.xyz` in order on eligible failures. Use `--rpc URL` on supported commands to pin one provider. Replay requires the appropriate `debug_trace*` method with `prestateTracer`.
 
 ## Commands
 

@@ -2271,7 +2271,8 @@
           <div class="term-bar"><span class="dot r"></span><span class="dot"></span><span class="dot"></span><span class="term-ttl mono">two terminals — or one double-click</span></div>
           <div class="term-body mono"><span class="g">$</span> <span class="w">cyte live</span> --interval 400 --deep-every 16
 <span class="g">$</span> <span class="w">cyte serve</span> --dir dashboard
-<span class="g">#</span> or double-click <span class="w">Open Monocyte Dashboard.bat</span></div>
+<span class="g">#</span> Mac · <span class="w">Monocyte.app</span>
+<span class="g">#</span> Windows · <span class="w">Open Monocyte Dashboard.bat</span></div>
         </div>
         <div class="lp-facts">
           <div class="lp-fact"><span class="lf-n mono">01</span><div><b>THE TAPE</b><span>every block, newest first — tx mix, gas, events, selectors, contracts, deep parallelism.</span></div></div>
@@ -3940,6 +3941,9 @@
   }
 
   function init() {
+    if (/^Mac/.test(navigator.platform)) {
+      $$("#palette-open kbd, #shortcuts [data-palette-key]").forEach(key => { key.textContent = "⌘ K"; });
+    }
     renderTraceFixtures();
     renderBlockPresets();
     renderPagesFixtures();

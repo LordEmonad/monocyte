@@ -32,6 +32,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.join(HERE, "data");
 const VENDOR_DIR = path.join(HERE, "vendor");
 const DEFAULT_PORT = 8756;
+const CYTE_NAME = process.platform === "win32" ? "cyte.exe" : "cyte";
 const CYTE_TIMEOUT_MS = 180_000;
 
 // ---------------------------------------------------------------------------------------------
@@ -61,7 +62,7 @@ function parseArgs(argv) {
       opts.port = parsePort(v);
     } else if (a.startsWith("--port=")) opts.port = parsePort(a.slice(7));
     else if (a === "--help" || a === "-h") {
-      console.log("usage: node dashboard/serve.mjs [--port 8756] [--no-open] [--live-dir <dir>] [--cyte <cyte.exe>]");
+      console.log("usage: node dashboard/serve.mjs [--port 8756] [--no-open] [--live-dir <dir>] [--cyte <path>]");
       process.exit(0);
     } else fail(`unknown option '${a}' (try --help)`);
   }
@@ -85,7 +86,7 @@ const OPTIONS = parseArgs(process.argv.slice(2));
 // cyte binary discovery
 // ---------------------------------------------------------------------------------------------
 function findCyte() {
-  const exe = process.platform === "win32" ? "cyte.exe" : "cyte";
+  const exe = CYTE_NAME;
   // Explicit override (--cyte or MONOCYTE_CYTE) wins — used by tests with a freshly built binary.
   const explicit = OPTIONS.cyte || process.env.MONOCYTE_CYTE || null;
   if (explicit) {
@@ -124,7 +125,7 @@ function runCyte(args, { timeoutMs = CYTE_TIMEOUT_MS, binary = null } = {}) {
     if (!found) {
       resolve({
         code: null, timedOut: false, elapsedMs: 0, stdout: "", stderr: "",
-        spawnError: "cyte.exe not found (looked for ../../build/cyte.exe, ../build/cyte.exe, vendor/cyte.exe)",
+        spawnError: `${CYTE_NAME} not found (../../build, ../build, vendor/)`,
       });
       return;
     }
@@ -311,7 +312,7 @@ function tail(s, n) {
 async function handleHealth(res) {
   const found = findCyte();
   if (!found) {
-    return sendJson(res, 503, { ok: false, error: "cyte.exe not found (../../build, ../build, vendor/)", cyte: null });
+    return sendJson(res, 503, { ok: false, error: `${CYTE_NAME} not found (../../build, ../build, vendor/)`, cyte: null });
   }
   const run = await runCyte(["version"], { timeoutMs: 15_000, binary: found });
   const versionLine = (run.stdout.trim().split(/\r?\n/)[0] || "").slice(0, 160);

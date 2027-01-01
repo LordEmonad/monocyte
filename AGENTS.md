@@ -104,7 +104,7 @@ See [Dashboard](dashboard/README.md) for local and live operation.
   `trace`, `block`, `pages`, `serve`, `audit`, `par`, `live`, `bloodwork` (`provide { std.tasks.PoolTasks }`).
   `parse_spec_strict` accepts `frontier | constantinople | cancun | monad` (aliases monad-ten/monad_ten/monadten);
   historical replays select their spec from the block timestamp. `--spec monad` selects Monad Ten.
-- `cli/rpc.blood` — JSON-RPC client shelling out to Windows' `curl.exe`; endpoint fallback
+- `cli/rpc.blood` — JSON-RPC client using system curl on Windows and macOS with endpoint fallback
   `rpc.monad.xyz → rpc2.monad.xyz → rpc-mainnet.monadinfra.com → rpc1.monad.xyz` (`--rpc URL` pins;
   `rpc3.monad.xyz` lacks `debug_*`); parses tx/receipt/header/prestate (`authorizationList`, `prestateTracer`);
   `fetch_block_replay` (sequential) + batch helpers `rpc_batch_item`, `rpc_call_batch` (each fallback endpoint tried
@@ -183,6 +183,7 @@ See [Dashboard](dashboard/README.md) for local and live operation.
 - `dashboard/` contains Overview, Live, Bloodwork, Trace, Block replay, Storage pages, Lab and Receipts.
 - `dashboard/pulse.js` draws Network pulse from sampled transactions. Positions represent addresses.
 - `dashboard/vendor/cyte.exe` is the Windows x64 profile-guided build. Check the exact hash in `docs/verification.md`.
+- `macos/` hosts the dashboard in AppKit and WebKit on Apple silicon. Use `tools/build_macos.sh` to build a self-contained app and [verify it](docs/build.md#build-and-test-without-installing). The app owns separate `cyte serve` and `cyte live` processes and stores session data outside the signed bundle.
 - `demo/` provides the offline lab. The two embedded Wasm copies use the same zero-import module.
 - `tools/check_release.mjs` verifies the release fixtures and artifact hashes. `tools/build_pgo.ps1` and `tools/bench_replay.mjs` build and benchmark the native CLI.
 - `vectors/` contains 61 Ethereum VMTests. The inherited comparison harness is in `bench/compare/`.
@@ -233,7 +234,7 @@ See [Dashboard](dashboard/README.md) for local and live operation.
 - EIP-7702: delegated calls to Ethereum precompiles = empty success (all child gas returned); delegated calls to Monad
   native precompiles `0x1000`/`0x1001` = rejected (flag 0, forwarded gas consumed). Anvil is the divergent oracle here.
 - `SELFDESTRUCT` cold beneficiary on Monad costs `MONAD_GAS_COLD_ACCOUNT_ACCESS` (10,100), not 2,600.
-- CLI network access only through `curl.exe` in `cli/rpc.blood` (core has no net capability); `trace`/`block`/`pages`/
+- CLI RPC access only through system curl in `cli/rpc.blood` (`curl.exe` on Windows, `/usr/bin/curl` on Mac). The core has no net capability. `trace`/`block`/`pages`/
   `audit`/`bloodwork` compare status + logs against receipts (Monad receipt `gasUsed == gasLimit`), and report mismatches —
   never hide them. `serve` binds 127.0.0.1 only; its live JSON must equal CLI `--json` + `_meta`.
 - **Bloodwork core `caps: []` pure**: 14 static + 1 dynamic (trace) rule; severities Bleed/Warn/Info; score
@@ -303,6 +304,6 @@ See [Dashboard](dashboard/README.md) for local and live operation.
 - EEST fixtures not bundled (16,847/16,847 Cancun inherited); VMTests 61/61 run in-tree.
 - There is no head-to-head runtime benchmark against monad-revm or revm. The in-process CLI benchmark uses Cancun.
 - Website / public hosting is not included yet (local dashboard + local Blood API only, 127.0.0.1).
-- "All Blood" exceptions: CLI HTTPS via `curl.exe` subprocess; `cyte serve` uses the pure-Blood `http` package;
-  demo/dashboard front end is HTML/CSS/JS. Windows: native link output and `blood lint` fail under paths containing spaces.
+- "All Blood" exceptions include CLI HTTPS via system curl and the Swift Mac window. `cyte serve` uses the pure-Blood `http` package.
+  The demo and dashboard use HTML, CSS and JavaScript. Windows: native link output and `blood lint` fail under paths containing spaces.
   Unaudited pre-alpha Blood — simulation/education/tooling only, never custody.

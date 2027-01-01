@@ -1,6 +1,7 @@
 .blood/
 target/
 build/
+build.noindex/
 scratch/
 *.wasm
 *.profraw

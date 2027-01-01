@@ -2,7 +2,7 @@
 // API + static-server contract tests for dashboard/serve.mjs (zero deps, Node >= 18).
 // Spawns its own servers on free localhost ports:
 //   1) the real dashboard (live cyte from ../../build or vendor fallback)
-//   2) an isolated copy with only vendor/cyte.exe  → proves the vendored fallback
+//   2) an isolated copy with only a vendored cyte binary  → proves the vendored fallback
 //   3) an isolated copy with no cyte binary at all → proves fixtures + Lab still work offline
 //
 //   node dashboard/test_server.mjs [--offline]   (--offline skips the live-RPC assertions)
@@ -14,6 +14,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CYTE_NAME = process.platform === "win32" ? "cyte.exe" : "cyte";
+const CYTE_NAMES = [CYTE_NAME, process.platform === "win32" ? "cyte-pgo.exe" : "cyte-pgo"];
 const OFFLINE = process.argv.includes("--offline");
 const USDC = "0xc69f0b7f0537140ba19944a169b115634f9b52cd3ba29d28c7095b3663bc781a";
 const UNKNOWN_TX = "0x" + "ab".repeat(32);
@@ -28,7 +30,9 @@ function check(name, cond, detail) {
 
 const cleanup = [];
 async function startServer(dir, port, extraArgs = []) {
-  const proc = spawn(process.execPath, [path.join(dir, "serve.mjs"), "--no-open", "--port", String(port), ...extraArgs], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const env = { ...process.env };
+  if (dir !== HERE) delete env.MONOCYTE_CYTE; // Isolated copies exercise binary discovery.
+  const proc = spawn(process.execPath, [path.join(dir, "serve.mjs"), "--no-open", "--port", String(port), ...extraArgs], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   let err = "";
   proc.stderr.on("data", (c) => { err += c.toString(); });
   const base = `http://127.0.0.1:${port}`;
@@ -95,7 +99,7 @@ async function main() {
 
   // health
   const health = await get(B, "/api/health");
-  check("GET /api/health → 200 ok, cyte version, source, wasm meta, node, local_only", health.status === 200 && health.json.ok === true && /^cyte \d+\.\d+\.\d+/.test(health.json.version) && !!health.json.source && /cyte(?:-pgo)?\.exe$/.test(health.json.cyte) && health.json.wasm && health.json.wasm.bytes > 1000 && health.json.wasm.sha256 && health.json.local_only === true && typeof health.json.node === "string", health.text.slice(0, 220));
+  check("GET /api/health → 200 ok, cyte version, source, wasm meta, node, local_only", health.status === 200 && health.json.ok === true && /^cyte \d+\.\d+\.\d+/.test(health.json.version) && !!health.json.source && CYTE_NAMES.includes(path.basename(health.json.cyte)) && health.json.wasm && health.json.wasm.bytes > 1000 && health.json.wasm.sha256 && health.json.local_only === true && typeof health.json.node === "string", health.text.slice(0, 220));
   const embed = readFileSync(path.join(HERE, "wasm_embed.js"), "utf8");
   const embedBytes = Number((/bytes:\s*(\d+)/.exec(embed) || [])[1]);
   const embedSha = (/sha256:\s*"([0-9a-f]{64})"/.exec(embed) || [])[1];
@@ -188,19 +192,19 @@ async function main() {
   }
 
   // ==========================================================================================
-  console.log("\n== 3) isolated copy with only vendor/cyte.exe (fallback path) ==");
+  console.log("\n== 3) isolated copy with only a vendored binary (fallback path) ==");
   const isoA = path.join(tmpRoot, "iso-vendor", "monocyte", "dashboard");
   mkdirSync(path.join(isoA, "vendor"), { recursive: true });
   mkdirSync(path.join(isoA, "data"), { recursive: true });
   cpSync(path.join(HERE, "serve.mjs"), path.join(isoA, "serve.mjs"));
   cpSync(path.join(HERE, "wasm_embed.js"), path.join(isoA, "wasm_embed.js"));
   cpSync(path.join(HERE, "data", "receipts.json"), path.join(isoA, "data", "receipts.json"));
-  const vendorExe = path.join(HERE, "vendor", process.platform === "win32" ? "cyte.exe" : "cyte");
-  cpSync(vendorExe, path.join(isoA, "vendor", path.basename(vendorExe)));
+  const vendorExe = process.platform === "win32" ? path.join(HERE, "vendor", CYTE_NAME) : health.json.cytePath;
+  cpSync(vendorExe, path.join(isoA, "vendor", CYTE_NAME));
   const s2 = await startServer(isoA, 8850 + pid);
   cleanup.push(() => stop(s2.proc));
   const h2 = await get(s2.base, "/api/health");
-  check("fallback: /api/health → 200 ok, source 'vendored snapshot', vendor/cyte.exe", h2.status === 200 && h2.json.ok === true && h2.json.source === "vendored snapshot" && /vendor\/cyte\.exe$/.test(h2.json.cyte) && /^cyte \d/.test(h2.json.version), h2.text.slice(0, 200));
+  check("fallback: /api/health → 200 ok, source 'vendored snapshot', platform binary", h2.status === 200 && h2.json.ok === true && h2.json.source === "vendored snapshot" && h2.json.cyte === "vendor/" + CYTE_NAME && /^cyte \d/.test(h2.json.version), h2.text.slice(0, 200));
   const fx2 = await get(s2.base, "/api/fixtures/receipts");
   check("fallback: fixtures served without build/", fx2.status === 200 && fx2.json.schema >= 2 && Array.isArray(fx2.json.verification));
   await stop(s2.proc);
@@ -303,7 +307,7 @@ async function main() {
   const s3 = await startServer(isoB, 8900 + pid);
   cleanup.push(() => stop(s3.proc));
   const h3 = await get(s3.base, "/api/health");
-  check("no binary: /api/health → 503 {ok:false,error:'cyte.exe not found…'}", h3.status === 503 && h3.json.ok === false && /cyte\.exe not found/.test(h3.json.error), h3.text.slice(0, 160));
+  check("no binary: /api/health → 503 {ok:false,error:'binary not found…'}", h3.status === 503 && h3.json.ok === false && h3.json.error.startsWith(CYTE_NAME + " not found"), h3.text.slice(0, 160));
   const fx3 = await get(s3.base, "/api/fixtures/receipts");
   check("no binary: saved fixtures still served (200)", fx3.status === 200 && fx3.json.schema >= 2 && Array.isArray(fx3.json.verification));
   const tr3 = await get(s3.base, "/api/trace?tx=" + USDC);
