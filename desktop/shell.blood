@@ -1,0 +1,89 @@
+namespace desktop
+
+priv fn sidebar(mut v: ui.View<Msg>,st: State) {
+    let style = v.style(ui.Style { bg: .Some(ink(0x13151c)) })
+    v.col("rail",ui.Box { w: .Fixed { pt: 202.0 },h: .Fill,style,pad: ui.Insets.xy(15.0,24.0),gap: 6.0 }) { mut v =>
+        v.row("brand",line()) { mut v =>
+            v.canvas_static("symbol",ui.Size { w: 31.0,h: 32.0 }) { mut c =>
+                c.arc(pt(15.5,16.0),12.8,0.0,6.28318,stroke(RED,4.0))
+                segment(mut c,8.0,17.0,12.0,17.0,RED,2.5)
+                segment(mut c,12.0,17.0,15.0,10.0,RED,2.5)
+                segment(mut c,15.0,10.0,18.0,22.0,RED,2.5)
+                segment(mut c,18.0,22.0,21.0,15.0,RED,2.5)
+                segment(mut c,21.0,15.0,24.0,15.0,RED,2.5)
+            }
+            text(mut v,"name","Monocyte",21.5,WHITE,ui.FACE_BOLD)
+        }
+        v.spacer("top",.Fill,.Fixed { pt: 12.0 })
+        for i in 0..8u64 {
+            if i == 0 || i == 2 || i == 6 {
+                v.spacer("gap${i}",.Fill,.Fixed { pt: 10.0 })
+                text(mut v,"group${i}",if i == 0 { "    MONITOR" } else if i == 2 { "    ANALYSIS" } else { "    DEVELOPER" },10.5,QUIET,ui.FACE_SEMIBOLD)
+            }
+            let active = st.tab == i && !st.palette
+            let tone = if active { RED } else { 0xc3c6d5 }
+            let tile = v.style(ui.Style { bg: .Some(ink(if active { 0x39202c } else { 0x13151c })),hover_bg: .Some(ink(0x272934)),radius: 8.0 })
+            v.row_ix(i,ui.Box { style: tile,pad: ui.Insets.xy(12.0,11.0),justify: .SpaceBetween,align: .Center }) { mut v =>
+                text(mut v,"title",title(i),14.0,tone,ui.FACE_SEMIBOLD)
+                mono(mut v,"num","${i+1}",if active { RED } else { 0x7f8396 })
+            }
+            v.on_click(.Tab { id: i })
+        }
+        v.spacer("flex",.Fill,.Fill)
+        action(mut v,"find","Quick jump   ⌘ / Ctrl K",false,.Palette)
+        v.spacer("gap",.Fill,.Fixed { pt: 6.0 })
+        mono(mut v,"version","  0.4.0   /   Blood",QUIET)
+    }
+}
+priv fn palette(mut v: ui.View<Msg>,st: State) {
+    field(mut v,"search","Find a view",st.command,7)
+    let q = std.text.ascii_lower_str(st.command)
+    for i in 0..8u64 {
+        if contains(title(i),q) {
+            let row = row_style(mut v,false)
+            v.row_ix(i,row) { mut v =>
+                mono(mut v,"num","0${i+1}",RED)
+                h2(mut v,"title",title(i))
+            }
+            v.on_click(.Tab { id: i })
+        }
+    }
+    label(mut v,"esc","Enter opens the first match. Escape closes quick jump.")
+}
+pub fn draw(st: State, mut v: ui.View<Msg>) {
+    v.key(.Char { ch: 107u32 },ui.Mods { cmd: true },.Palette)
+    v.key(.Char { ch: 107u32 },ui.Mods { ctrl: true },.Palette)
+    v.key(.Escape,ui.Mods {},.Escape)
+    v.key(.Enter,ui.Mods {},.Accept)
+    for i in 0..8u64 {
+        v.key(.Char { ch: 49u32+i.to_u32() },ui.Mods {},.Tab { id: i })
+    }
+    let bg = v.style(ui.Style { bg: .Some(ink(BG)) })
+    v.row("root",ui.Box { h: .Fill,style: bg }) { mut v =>
+        sidebar(mut v,st)
+        v.col("body",ui.Box { h: .Fill,pad: ui.Insets.xy(26.0,23.0),gap: 17.0 }) { mut v =>
+            v.row("title",line()) { mut v =>
+                text(mut v,"name",if st.palette { "Quick jump" } else { title(st.tab) },28.0,WHITE,ui.FACE_BOLD)
+                v.spacer("grow",.Fill,.Hug)
+                if st.tab < 2 {
+                    let tone = if st.live && !st.pause { GREEN } else { AMBER }
+                    bar(mut v,"dot",8.0,8.0,tone)
+                    label(mut v,"network",if st.demo { "Recorded feed" } else if st.pause { "Paused" } else if st.live { "Monad mainnet" } else { "Connecting · saved data" })
+                    action(mut v,"demo",if st.demo { "Go live" } else { "Recorded" },false,.Demo)
+                    action(mut v,"pause",if st.pause { "Resume" } else { "Pause" },false,.Pause)
+                }
+                if st.busy { action(mut v,"cancel","Cancel request",true,.Cancel) }
+                if st.palette { action(mut v,"close","Close",false,.Escape) }
+                else { action(mut v,"json","Export JSON",false,.Export) }
+            }
+            if st.message != "" { text(mut v,"message",clip(st.message,95),13.0,AMBER,ui.FACE_MEDIUM) }
+            v.scroll("view${st.tab}${st.palette}",ui.Box { h: .Fill }) { mut v =>
+                v.col("content",ui.Box { gap: 15.0 }) { mut v =>
+                    if st.palette { palette(mut v,st) }
+                    else if st.tab < 2 { monitor(mut v,st) }
+                    else { h2(mut v,"tab",title(st.tab)) }
+                }
+            }
+        }
+    }
+}

@@ -32,7 +32,7 @@ pub fn action(mut v: ui.View<Msg>, id: str, caption: str, active: bool, move msg
         bg: .Some(ink(if active { 0x49212f } else { 0x242632 })), radius: 7.0,
         hover_bg: .Some(ink(if active { 0x62283c } else { 0x343747 })),
         color: .Some(ink(if active { 0xff8a9b } else { 0xd7d9e7 })),
-        font: ui.Font.sized(12.5,ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0,0.0),
+        font: ui.Font.sized(12.5,ui.FACE_SEMIBOLD), pad: ui.Insets.xy(11.0,8.0),
     })
     v.button_box(id,caption,.Hug,.Fixed { pt: 32.0 },style,move msg)
 }

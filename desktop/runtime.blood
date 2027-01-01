@@ -1,0 +1,215 @@
+namespace desktop
+
+priv fn start(exe: str, args: Vec<str>, file: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    for i in 0..args.len() { std.sys.arg(mut cmd,args[i]) }
+    let out: std.sys.Stream = if file == "" { .Null } else { .File { path: file.clone() } }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: move out, stderr: .Null, own_group: true, reset_sigpipe: false }
+    let child = std.sys.spawn_io(cmd,opts) ?? return .None
+    .Some(move child)
+}
+priv fn stop(mut slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let opt = std.mem.replace<Option<std.sys.IoChild>>(mut slot,.None)
+    if move opt is .Some(proc) { proc.abort() }
+}
+priv fn finished(mut slot: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    let opt = std.mem.replace<Option<std.sys.IoChild>>(mut slot,.None)
+    let .Some(proc) = move opt else { return false }
+    if (try proc.try_wait()) is .Ok(.None) {
+        let old = std.mem.replace<Option<std.sys.IoChild>>(mut slot,.Some(move proc))
+        if move old is .Some(previous) { previous.abort() }
+        return false
+    }
+    proc.abort()
+    true
+}
+priv fn start_feed(mut slot: Option<std.sys.IoChild>, exe: str, dir: str) -> bool needs { std.sys.Process } {
+    stop(mut slot)
+    let args: Vec<str> = ["live","--quiet","--out",dir.clone()]
+    let .Some(p) = start(exe,args,"") else { return false }
+    let old = std.mem.replace<Option<std.sys.IoChild>>(mut slot,.Some(move p))
+    if move old is .Some(previous) { previous.abort() }
+    true
+}
+priv fn valid_id(t: str, tab: u64, mode: u64) -> bool {
+    if tab == 4 && (t == "latest" || (std.text.parse_u64(t) ?? 0u64) > 0) { return true }
+    let hex = std.text.strip_prefix(t,"0x") ?? return false
+    if tab == 4 && hex.len() > 0 && hex.len() <= 16 {
+        let bytes: [u8] = hex
+        for i in 0..bytes.len() { if !std.text.is_ascii_hexdigit(bytes[i]) { return false } }
+        return true
+    }
+    if hex.len() != (if tab == 2 && mode == 2 { 40u64 } else { 64u64 }) { return false }
+    (try std.text.from_hex(hex)) is .Ok(_)
+}
+priv fn request(mut st: State, mut slot: Option<std.sys.IoChild>,exe: str,file: str) needs { std.sys.Process } {
+    if st.tab == 6 { run_lab(mut st); st.offset = 0; return }
+    if st.tab == 2 && st.scan_mode == 0 {
+        let req = "{\"spec\":${quote(st.scan_spec)},\"code\":${quote(std.text.trim(st.scan_input))}}"
+        st.report = execute(req,true)
+        st.severity = 0
+        st.scan_id = 99
+        return
+    }
+    if st.busy { st.message = "A replay is already running."; return }
+    let t = std.text.trim(if st.tab == 2 { st.scan_input } else { st.input })
+    if !valid_id(t,st.tab,st.scan_mode) {
+        st.message = if st.tab == 4 { "Enter a block number, block hash or latest." }
+            else if st.tab == 2 && st.scan_mode == 2 { "Enter a 20-byte address beginning with 0x." }
+            else { "Enter a 32-byte transaction hash beginning with 0x." }
+        return
+    }
+    let args: Vec<str> = match st.tab {
+        2 => ["bloodwork",if st.scan_mode == 1 { "--tx" } else { "--address" },t,"--json","--spec",st.scan_spec.clone()],
+        3 => ["trace",t,"--json","--opcodes","--limit","200000"],
+        4 => ["block",t,"--json"], 5 => ["pages",t,"--json","--advice","--pages"], _ => return,
+    }
+    stop(mut slot)
+    let .Some(p) = start(exe,args,file) else { st.message = "Could not start cyte."; return }
+    let old = std.mem.replace<Option<std.sys.IoChild>>(mut slot,.Some(move p))
+    if move old is .Some(previous) { previous.abort() }
+    st.busy = true
+}
+priv fn complete(mut st: State, tab: u64,file: str) needs { std.sys.Fs } {
+    st.busy = false
+    let doc = read_doc(file)
+    if doc.is_null() || (tab == 2 && !doc.is_object()) || (tab != 2 && !yes(doc,"ok")) {
+        st.message = "Could not complete the request. Check the identifier and RPC connection."
+        return
+    }
+    match tab {
+        2 => { st.report = move doc; st.scan_id = 99; st.severity = 0 },
+        3 => { st.trace = move doc; st.trace_id = 99 },
+        4 => { st.block = move doc; st.block_id = 99 },
+        5 => { st.pages = move doc; st.pages_id = 99 },
+        _ => {},
+    }
+    if st.tab == tab { st.query = ""; st.frame = 0; st.active = 0; st.mode = 0; index_rows(mut st) }
+    st.message = "${title(tab)} results loaded."
+}
+priv fn export_doc(st: State, markdown: bool) -> str {
+    let d = results(st)
+    if markdown {
+        let b = std.text.Builder.new()
+        b.push_str("# Monocyte Bloodwork\n\n${s(d,"summary")}\n")
+        let list = node(d,"findings")
+        for i in 0..count(list) {
+            let f = item(list,i)
+            b.push_str("\n## ${s(f,"severity")} · ${s(f,"title")}\n\n${s(f,"detail")}\n\n${s(f,"evidence")}\n\n${s(f,"fix")}\n")
+        }
+        return b.to_str()
+    }
+    if st.tab == 6 { return "{\"monad\":${st.monad.encode()},\"cancun\":${st.cancun.encode()}}" }
+    d.encode()
+}
+priv fn save(mut st: State, markdown: bool) needs { std.sys.Fs,ui.desktop.Host } {
+    let ext = if markdown { "md" } else { "json" }
+    let name = "Monocyte ${title(st.tab)}.${ext}"
+    let opts = ui.desktop.SaveFileOptions { default_name: .Some(name) }
+    let dest = ui.desktop.save_file(opts) ?? { st.message = "Unable to open the save dialog."; return }
+    if dest is .Some(path) {
+        let doc = export_doc(st,markdown)
+        let bytes: [u8] = doc
+        std.sys.Fs.write_atomic(path,bytes) ?? { st.message = "Could not save the export."; return }
+        st.message = "Saved the export."
+    }
+}
+pub fn run_window(mut st: State,exe: str,dir: str,offline: bool,smoke: bool) -> u8
+    needs { ui.WindowHost,ui.desktop.Host,std.sys.Fs,std.sys.Process } {
+    let win = ui.Window.open(1230.0,805.0,"Monocyte",.Dark,.Standard { min_w_pt: 1040.0,min_h_pt: 680.0,start_hidden: smoke })
+    if !win.is_open() { return 2 }
+    defer win.close()
+    let scene = ui.Scene.new<Msg>(1230.0,805.0)
+    defer scene.close()
+    let feed: Option<std.sys.IoChild> = .None
+    let job: Option<std.sys.IoChild> = .None
+    let file = std.path.join(dir,"result.json")
+    let stream = std.path.join(dir,"feed.json")
+    let job_tab: u64 = 0
+    if !offline { st.demo = !start_feed(mut feed,exe,dir) }
+    let events = std.buf.filled<ui.engine.HostEvent>(128u64,ui.engine.HostEvent { kind: 0u32,mods: 0u32,a: 0,b: 0,t_ns: 0u64 })
+    let text_host = ui.OutlineText { advance: 8.5 }
+    let open = true
+    let last_read: u64 = 0
+    let last_change = std.perf.now_ns()
+    let last_spin = last_change
+    let modified: i64 = 0
+    let frames: u64 = 0
+    scene.input_with(mut st,.Tick { now_ns: last_change },draw,on)
+    while open {
+        let now = std.perf.now_ns()
+        let animate = st.tab == 1 && st.pulse && st.spin && !st.palette && !st.pause
+        if animate && now-last_spin >= 32000000 {
+            st.angle += 0.009
+            last_spin = now
+            scene.invalidate()
+        }
+        if !(st.pending is .None) {
+            let work = std.mem.replace<Msg>(mut st.pending,.None)
+            match move work {
+                .Run => {
+                    if !st.busy { job_tab = st.tab }
+                    request(mut st,mut job,exe,file)
+                },
+                .Demo => {
+                    st.pause = false
+                    st.selected = 0
+                    st.live = false
+                    if st.demo {
+                        st.demo = !start_feed(mut feed,exe,dir)
+                        if st.demo { st.message = "Could not start the live feed." }
+                        last_change = now
+                    } else { stop(mut feed); st.demo = true; st.feed = st.recorded.clone() }
+                    index_rows(mut st)
+                },
+                .Cancel => { stop(mut job); st.busy = false },
+                .Copy { value } => { st.message = if win.clipboard_write(value) { "Copied." } else { "Clipboard unavailable." } },
+                .Example { id } => example(mut st,id),
+                .Export => save(mut st,false),
+                .Markdown => save(mut st,true),
+                _ => {},
+            }
+            scene.invalidate()
+        }
+        if st.busy && finished(mut job) { complete(mut st,job_tab,file); scene.invalidate() }
+        if !st.demo && now-last_read > 500000000 {
+            last_read = now
+            if finished(mut feed) {
+                st.live = false
+                st.demo = true
+                st.feed = st.recorded.clone()
+                st.selected = 0
+                index_rows(mut st)
+                st.message = "Ingest stopped. Showing the saved feed."
+                scene.invalidate()
+            } else if !st.pause {
+                if (try std.sys.Fs.stat(stream)) is .Ok(info) && info.modified.ns != modified {
+                    let doc = read_doc(stream)
+                    if n(doc,"head") > 0 && count(node(doc,"blocks")) > 0 {
+                        modified = info.modified.ns
+                        last_change = now
+                        st.live = true
+                        st.feed = move doc
+                        st.selected = 0
+                        if st.tab == 1 { index_rows(mut st) }
+                        if st.tab < 2 { scene.invalidate() }
+                    }
+                }
+                if now-last_change > 25000000000 && st.live { st.live = false; scene.invalidate() }
+            }
+        }
+        let kind = scene.step_host_with(st,mut win,draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            if smoke { let _ = win.present_offscreen(mut scene,kind,false) }
+            else { let _ = win.present(mut scene,kind,scene.wants_frame()) }
+            frames += 1
+        }
+        if smoke && frames >= 9 { break }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events,0u64,128u64)
+        open = win.poll_inputs_with(if smoke { 1 } else if animate { 16 } else { 60 },mut into,mut scene,mut st,text_host,draw,on)
+        if smoke { switch_to(mut st,frames%8); st.pulse = frames == 1; scene.invalidate() }
+    }
+    if move job is .Some(p) { p.abort() }
+    if move feed is .Some(p) { p.abort() }
+    if smoke && frames < 9 { 3 } else { 0 }
+}

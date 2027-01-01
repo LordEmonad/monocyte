@@ -1,6 +1,9 @@
 namespace desktop
 pub fn verify(mut st: State) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    if count(st.presets) != 9 || n(st.feed,"head") == 0 || count(node(st.receipts,"wall")) == 0 { return false }
+    if count(st.presets) != 9 || n(st.feed,"head") == 0 || count(node(st.receipts,"wall")) == 0 {
+        std.sys.Stdio.eprintln("Data missing from ${st.root}")
+        return false
+    }
     for i in 0..9u64 {
         preset(mut st, i)
         let exp = node(item(st.presets,i),"expect")
@@ -27,9 +30,34 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let local = std.path.join(home,"data")
         let bundled = !(std.sys.Fs.exists(local) ?? false)
         let root = if bundled { std.path.join(home,"../Resources/data") } else { local }
-        let st = initialize(root)
         let arg = std.sys.Env.arg(0) ?? ""
+        if arg == "--self-test" { std.sys.Stdio.eprintln("Reading ${root}") }
+        let st = initialize(root)
+        if arg == "--capture" { return if capture(mut st,std.sys.Env.arg(1) ?? ".") { 0 } else { 2 } }
         if arg == "--self-test" { return if verify(mut st) { 0 } else { 1 } }
-        0
+        let exe = std.path.join(home,if bundled { "../Helpers/cyte" } else if std.os.target() is .MacOs { "cyte" } else { "cyte.exe" })
+        let dir = std.path.join(std.sys.temp_dir(),"Monocyte-${std.sys.Process.pid()}-${std.perf.now_ns()}.noindex")
+        std.sys.Fs.create_dir_mode(dir,448u32)?
+        let rc = run_window(mut st,exe,dir,arg == "--offline" || arg == "--smoke",arg == "--smoke")
+        std.sys.Fs.remove_tree(dir)?
+        rc
     }
+}
+
+pub fn capture(mut st: State, folder: str) -> bool needs { ui.WindowHost } {
+    let win = ui.Window.open(1230.0,805.0,"Monocyte",.Dark,.Standard { start_hidden: true })
+    if !win.is_open() { return false }
+    defer win.close()
+    let scene = ui.Scene.new<Msg>(1230.0,805.0)
+    defer scene.close()
+    for i in 0..9u64 {
+        switch_to(mut st,if i == 8 { 1 } else { i })
+        st.pulse = i == 8
+        scene.invalidate()
+        scene.input_with(mut st,.Tick { now_ns: 100000000u64*(i+1) },draw,on)
+        let kind = scene.step_host_with(st,mut win,draw)
+        let _ = win.present_offscreen(mut scene,kind,false)
+        if !win.screenshot(std.path.join(folder,"monocyte-${i}.png")) { return false }
+    }
+    true
 }

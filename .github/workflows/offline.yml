@@ -68,7 +68,11 @@ jobs:
           blood build cyte.main --release --opt z -o ..\build.noindex\cyte.exe || exit /b 1
           cd ..
           build.noindex\cyte.exe verify-vectors vectors || exit /b 1
-          build.noindex\Monocyte.exe --self-test || exit /b 1
+          dumpbin /dependents build.noindex\Monocyte.exe
+          build.noindex\Monocyte.exe --self-test
+          if not "%errorlevel%"=="0" exit /b %errorlevel%
+          build.noindex\Monocyte.exe --smoke
+          if not "%errorlevel%"=="0" exit /b %errorlevel%
       - name: Build and exercise the Mac executable
         if: runner.os == 'macOS'
         run: |
