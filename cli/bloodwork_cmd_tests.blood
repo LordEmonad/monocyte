@@ -1,0 +1,565 @@
+namespace cyte
+
+// =============================================================================
+// Network-free tests for cli/bloodwork_cmd.blood: --spec parsing, hex arg decode,
+// address validation, word wrapping, terminal report rendering, exit codes and the
+// pure --tx core (synthetic tx + saved USDC fixture from cli/fixtures/).
+// =============================================================================
+
+priv fn bt_code(hex: str) -> Vec<u8> {
+    bloodwork_decode_hex_arg(hex) ?? Vec.new<u8>()
+}
+
+priv fn bt_scan(spec: monocyte.SpecId, hex: str) -> monocyte.BloodworkReport {
+    let code: Vec<u8> = bt_code(hex)
+    monocyte.analyze_bytecode(spec, code.view_of())
+}
+
+priv fn bt_find(haystack: str, needle: str) -> u64 {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 {
+        return 0u64
+    }
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return std.u64.MAX
+    }
+    let limit: u64 = hlen - nlen
+    for i in 0..(limit + 1u64) {
+        let matched: bool = for j in 0..nlen {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+priv fn bt_contains(haystack: str, needle: str) -> bool {
+    bt_find(haystack, needle) != std.u64.MAX
+}
+
+priv fn bt_before(haystack: str, first: str, second: str) -> bool {
+    let a: u64 = bt_find(haystack, first)
+    let b: u64 = bt_find(haystack, second)
+    a != std.u64.MAX && b != std.u64.MAX && a < b
+}
+
+priv fn bt_max_line_len(text: str) -> u64 {
+    let b: [u8] = text
+    let max_len: u64 = 0u64
+    let cur: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == '\n' {
+            if cur > max_len {
+                max_len = cur
+            }
+            cur = 0u64
+        } else {
+            cur += 1u64
+        }
+    }
+    if cur > max_len {
+        max_len = cur
+    }
+    max_len
+}
+
+priv fn bt_decode_ok(s: str) -> bool {
+    match bloodwork_decode_hex_arg(s) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn bt_decode_none(s: str) -> bool {
+    match bloodwork_decode_hex_arg(s) {
+        .Some(_) => false
+        .None => true
+    }
+}
+
+// =============================================================================
+// Pure helpers
+// =============================================================================
+
+test "cli_bloodwork_parse_spec_and_labels" {
+    assert bloodwork_parse_spec("monad") == .Some(monocyte.SpecId.MonadTen)
+    assert bloodwork_parse_spec("monad-ten") == .Some(monocyte.SpecId.MonadTen)
+    assert bloodwork_parse_spec("monad_ten") == .Some(monocyte.SpecId.MonadTen)
+    assert bloodwork_parse_spec("monadten") == .Some(monocyte.SpecId.MonadTen)
+    assert bloodwork_parse_spec("  cancun  ") == .Some(monocyte.SpecId.Cancun)
+    assert bloodwork_parse_spec("constantinople") == .Some(monocyte.SpecId.Constantinople)
+    assert bloodwork_parse_spec("frontier") == .Some(monocyte.SpecId.Frontier)
+    assert bloodwork_parse_spec("berlin") == .None
+    assert bloodwork_parse_spec("") == .None
+    assert bloodwork_parse_spec("MONAD") == .None
+    assert bloodwork_spec_label(monocyte.SpecId.MonadTen) == "monad"
+    assert bloodwork_spec_label(monocyte.SpecId.Cancun) == "cancun"
+    assert bloodwork_spec_label(monocyte.SpecId.Constantinople) == "constantinople"
+    assert bloodwork_spec_label(monocyte.SpecId.Frontier) == "frontier"
+    assert bloodwork_severity_upper(monocyte.BloodworkSeverity.Bleed) == "BLEED"
+    assert bloodwork_severity_upper(monocyte.BloodworkSeverity.Warn) == "WARN"
+    assert bloodwork_severity_upper(monocyte.BloodworkSeverity.Info) == "INFO"
+}
+
+test "cli_bloodwork_decode_hex_arg" {
+    match bloodwork_decode_hex_arg("0x3200") {
+        .Some(a) => {
+            assert a.len() == 2u64
+            assert a[0] == 0x32u8
+            assert a[1] == 0x00u8
+        }
+        .None => assert false
+    }
+    match bloodwork_decode_hex_arg(" 3200\n") {
+        .Some(b) => {
+            assert b.len() == 2u64
+            assert b[0] == 0x32u8
+            assert b[1] == 0x00u8
+        }
+        .None => assert false
+    }
+    match bloodwork_decode_hex_arg("0X3a00") {
+        .Some(c) => {
+            assert c.len() == 2u64
+            assert c[0] == 0x3au8
+            assert c[1] == 0x00u8
+        }
+        .None => assert false
+    }
+    match bloodwork_decode_hex_arg("0x") {
+        .Some(e) => assert e.len() == 0u64
+        .None => assert false
+    }
+    match bloodwork_decode_hex_arg("") {
+        .Some(e) => assert e.len() == 0u64
+        .None => assert false
+    }
+    assert bt_decode_ok("0x00")
+    assert bt_decode_none("0x123")
+    assert bt_decode_none("0xzz")
+    assert bt_decode_none("xyz")
+    assert bt_decode_none("0x 00")
+}
+
+test "cli_bloodwork_is_address" {
+    assert bloodwork_is_address("0x0000000000000000000000000000000000000042")
+    assert bloodwork_is_address("0x754704bc059f8c67012fed69bc8a327a5aafb603")
+    assert bloodwork_is_address("0xAbCdEf0123456789abcdef0123456789ABCDEF01")
+    assert bloodwork_is_address("  0x0000000000000000000000000000000000000042  ")
+    assert !bloodwork_is_address("0000000000000000000000000000000000000042")
+    assert !bloodwork_is_address("0x42")
+    assert !bloodwork_is_address("0x000000000000000000000000000000000000004g")
+    assert !bloodwork_is_address("0x000000000000000000000000000000000000004200")
+    assert !bloodwork_is_address("")
+}
+
+test "cli_bloodwork_wrap" {
+    let l1: Vec<str> = bloodwork_wrap("aaa bbb ccc", 7u64)
+    assert l1.len() == 2u64
+    assert l1[0] == "aaa bbb"
+    assert l1[1] == "ccc"
+
+    // A word longer than width is hard-broken.
+    let l2: Vec<str> = bloodwork_wrap("abcdefgh ij", 4u64)
+    assert l2.len() == 3u64
+    assert l2[0] == "abcd"
+    assert l2[1] == "efgh"
+    assert l2[2] == "ij"
+
+    // Empty text -> no lines; whitespace runs + newlines collapse to single spaces.
+    let l3: Vec<str> = bloodwork_wrap("", 10u64)
+    assert l3.len() == 0u64
+    let l4: Vec<str> = bloodwork_wrap("  a   b  \n c  ", 20u64)
+    assert l4.len() == 1u64
+    assert l4[0] == "a b c"
+
+    // width 0 is clamped to 1 (never loops forever).
+    let l5: Vec<str> = bloodwork_wrap("ab", 0u64)
+    assert l5.len() == 2u64
+    assert l5[0] == "a"
+    assert l5[1] == "b"
+
+    let l6: Vec<str> = bloodwork_wrap("the quick brown fox jumps over the lazy dog again and again", 16u64)
+    assert l6.len() > 1u64
+    for i in 0..l6.len() {
+        assert l6[i].len() <= 16u64
+    }
+}
+
+// =============================================================================
+// Terminal report rendering + exit codes
+// =============================================================================
+
+test "cli_bloodwork_text_bleed_and_warns" {
+    // Research §7 sample: block.number - 1 (Bleed), SLOAD 0 / SLOAD 128 (Warn),
+    // ORIGIN (Warn), tiny-gas CALL 2300 (Warn) — 33 bytes, 1 bleed + 3 warn, score 70.
+    let rep: monocyte.BloodworkReport = bt_scan(
+        monocyte.SpecId.MonadTen,
+        "4360010350600054506080545032506000600060006000600160026108fcf15000",
+    )
+    assert rep.bleed_count == 1u64
+    assert rep.warn_count == 3u64
+    assert rep.info_count == 0u64
+    assert rep.score == 70u64
+    let txt: str = bloodwork_render_text(rep)
+    assert bt_contains(txt, "BLOODWORK · monad · score 70/100 · 1 bleed · 3 warn · 0 info")
+    assert bt_contains(txt, "summary: 1 bleed, 3 warn, 0 info; score 70/100 (monad)")
+    assert bt_contains(txt, "BLEED (1)")
+    assert bt_contains(txt, "  [BLEED] block-number-time — Block-number time math")
+    assert bt_contains(txt, "WARN (3)")
+    assert bt_contains(txt, "  [WARN] origin-auth — tx.origin authentication (ORIGIN)")
+    assert bt_contains(txt, "  [WARN] page-hostile-static-storage — Page-hostile static storage layout (MIP-8)")
+    assert bt_contains(txt, "  [WARN] stipend-call-storage — Tiny-gas CALL/CALLCODE (2,300 stipend) cannot cold-SLOAD on Monad")
+    assert bt_contains(txt, "fix: ")
+    assert bt_contains(txt, "evidence: NUMBER x1 at pc 0; arithmetic SUB at pc 3")
+    assert bt_contains(txt, "evidence: slots=2 pages=2 min_pages=1 surplus_pages=1 est_saving_gas=8100")
+    assert bt_contains(txt, "stats: bytes=33 metadata=0 opcodes=22 push0=0 jumpdests=0 invalid_opcodes=0 truncated_push=false")
+    assert bt_contains(txt, "static storage: slots=2 pages=2 min_pages=1 surplus_pages=1 est_saving_gas=8100")
+    assert !bt_contains(txt, "INFO (")
+    assert bt_before(txt, "BLEED (1)", "WARN (3)")
+    assert bt_before(txt, "  [BLEED] block-number-time", "  [WARN] origin-auth")
+    assert !bt_contains(txt, "\n\n")
+    assert bt_max_line_len(txt) <= 100u64
+    // Bleed present -> exit 1 regardless of replay status.
+    assert bloodwork_exit_code(rep, true) == 1u8
+    assert bloodwork_exit_code(rep, false) == 1u8
+}
+
+test "cli_bloodwork_text_groups_and_specs" {
+    // NUMBER plain read + GAS + ORIGIN (3 warn) and CLZ (1 info): no Bleed -> exit 0.
+    let rep: monocyte.BloodworkReport = bt_scan(monocyte.SpecId.MonadTen, "435a321e00")
+    assert rep.bleed_count == 0u64
+    assert rep.warn_count == 3u64
+    assert rep.info_count == 1u64
+    assert rep.score == 84u64
+    let txt: str = bloodwork_render_text(rep)
+    assert bt_contains(txt, "BLOODWORK · monad · score 84/100 · 0 bleed · 3 warn · 1 info")
+    assert !bt_contains(txt, "BLEED (")
+    assert bt_contains(txt, "WARN (3)")
+    assert bt_contains(txt, "INFO (1)")
+    assert bt_before(txt, "WARN (3)", "INFO (1)")
+    assert bt_contains(txt, "  [INFO] clz-non-portable — CLZ (0x1e) works on Monad, not portable to Cancun/older EVM")
+    assert bt_max_line_len(txt) <= 100u64
+    assert bloodwork_exit_code(rep, true) == 0u8
+    assert bloodwork_exit_code(rep, false) == 1u8
+
+    // --spec cancun: CLZ is valid Info + invalid-opcode Info (score 98).
+    let repc: monocyte.BloodworkReport = bt_scan(monocyte.SpecId.Cancun, "60011e00")
+    assert repc.info_count == 2u64
+    let txtc: str = bloodwork_render_text(repc)
+    assert bt_contains(txtc, "BLOODWORK · cancun · score 98/100 · 0 bleed · 0 warn · 2 info")
+    assert bt_contains(txtc, "summary: 0 bleed, 0 warn, 2 info; score 98/100 (cancun)")
+    assert bt_contains(txtc, "  [INFO] clz-non-portable —")
+    assert bt_contains(txtc, "  [INFO] invalid-opcode — Invalid opcode bytes on the target spec")
+    assert bt_before(txtc, "clz-non-portable", "invalid-opcode")
+    assert bt_max_line_len(txtc) <= 100u64
+
+    // Frontier label + clean zero-finding report.
+    let repf: monocyte.BloodworkReport = bt_scan(monocyte.SpecId.Frontier, "00")
+    let txtf: str = bloodwork_render_text(repf)
+    assert bt_contains(txtf, "BLOODWORK · frontier · score 100/100 · 0 bleed · 0 warn · 0 info")
+    assert bt_contains(txtf, "summary: 0 bleed, 0 warn, 0 info; score 100/100 (frontier)")
+    assert bloodwork_exit_code(repf, true) == 0u8
+}
+
+test "cli_bloodwork_text_pages_bleed_and_empty" {
+    // Slots 0, 128, 256 -> 3 pages, 2 surplus -> page-hostile-static-storage Bleed.
+    let rep: monocyte.BloodworkReport = bt_scan(monocyte.SpecId.MonadTen, "60005450608054506101005450")
+    assert rep.bleed_count == 1u64
+    assert rep.warn_count == 0u64
+    assert rep.score == 85u64
+    let txt: str = bloodwork_render_text(rep)
+    assert bt_contains(txt, "BLOODWORK · monad · score 85/100 · 1 bleed · 0 warn · 0 info")
+    assert bt_contains(txt, "  [BLEED] page-hostile-static-storage — Page-hostile static storage layout (MIP-8)")
+    assert bt_contains(txt, "static storage: slots=3 pages=3 min_pages=1 surplus_pages=2 est_saving_gas=16200")
+    assert !bt_contains(txt, "WARN (")
+    assert !bt_contains(txt, "INFO (")
+    assert bloodwork_exit_code(rep, true) == 1u8
+    assert bt_max_line_len(txt) <= 100u64
+    // JSON document agrees with the text header.
+    let j: str = monocyte.bloodwork_json(rep)
+    assert bt_contains(j, "\"schema\":1,\"tool\":\"bloodwork\",\"spec\":\"monad\"")
+    assert bt_contains(j, "\"score\":85,")
+
+    // Clean bytecode -> score 100, no findings.
+    let clean: monocyte.BloodworkReport = bt_scan(monocyte.SpecId.MonadTen, "600100")
+    assert clean.score == 100u64
+    assert clean.findings.len() == 0u64
+    let txt0: str = bloodwork_render_text(clean)
+    assert bt_contains(txt0, "BLOODWORK · monad · score 100/100 · 0 bleed · 0 warn · 0 info")
+    assert bt_contains(txt0, "summary: 0 bleed, 0 warn, 0 info; score 100/100 (monad)")
+    assert bt_contains(txt0, "findings: none — clean bill of health")
+    assert bt_contains(txt0, "stats: bytes=3 metadata=0 opcodes=2 push0=0 jumpdests=0 invalid_opcodes=0 truncated_push=false")
+    assert bt_contains(txt0, "static storage: slots=0 pages=0 min_pages=0 surplus_pages=0 est_saving_gas=0")
+    assert bloodwork_exit_code(clean, true) == 0u8
+    assert bt_max_line_len(txt0) <= 100u64
+
+    // Empty bytecode ("0x") is valid: score 100.
+    let empty: monocyte.BloodworkReport = bt_scan(monocyte.SpecId.MonadTen, "0x")
+    assert empty.score == 100u64
+    assert bt_contains(bloodwork_render_text(empty), "BLOODWORK · monad · score 100/100 · 0 bleed · 0 warn · 0 info")
+    assert bt_contains(bloodwork_render_text(empty), "stats: bytes=0 metadata=0 opcodes=0")
+}
+
+// =============================================================================
+// Pure --tx core: synthetic transactions (deterministic, no network)
+// =============================================================================
+
+priv fn bt_synth_tx(code_hex: str, to: Option<monocyte.Address>, receipt_ok: bool) -> ReplayTxData {
+    let target: monocyte.Address = monocyte.Address.from_u64(0x42)
+    let sender: monocyte.Address = monocyte.Address.from_u64(0xaa)
+    let state: monocyte.WorldState = monocyte.WorldState.new()
+    if to is .Some(_) {
+        let code: Vec<u8> = bt_code(code_hex)
+        state.set_account(target, blood_u256.ZERO, 0, code.view_of())
+    }
+    state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let block: monocyte.BlockEnv = monocyte.BlockEnv.default()
+    block.chain_id = blood_u256.U256.from_u64(MONAD_CHAIN_ID)
+    block.number = blood_u256.ZERO
+    block.timestamp = blood_u256.U256.from_u64(monocyte.MONAD_TEN_MAINNET_TIMESTAMP)
+    let init_data: Vec<u8> = if to is .Some(_) { Vec.new<u8>() } else { bt_code(code_hex) }
+    let tx: monocyte.TxEnv = monocyte.TxEnv {
+        origin: sender,
+        caller: sender,
+        to,
+        value: blood_u256.ZERO,
+        data: move init_data,
+        gas_limit: 100_000u64,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0u64,
+        access_list: Vec.new<monocyte.AccessListItem>(),
+        blob_hashes: Vec.new<monocyte.B256>(),
+        auth_list: Vec.new<monocyte.Authorization>(),
+    }
+    let hash: str = "0x0000000000000000000000000000000000000000000000000000000000000042"
+    ReplayTxData {
+        tx: move tx,
+        block: move block,
+        state: move state,
+        prestate_accounts: 2u64,
+        prestate_slots: 0u64,
+        hash,
+        receipt_status_ok: receipt_ok,
+        receipt_gas_used: 100_000u64,
+        receipt_logs: Vec.new<monocyte.Log>(),
+        tx_type: 2u8,
+    }
+}
+
+test "cli_bloodwork_analyze_tx_synthetic_merge" {
+    // Target runs PUSH1 0 SLOAD POP PUSH1 1 SLOAD POP PUSH1 200 SLOAD POP:
+    // static scan warns about slots 0 and 200 (2 pages, surplus 1);
+    // traced replay (slots 0,1 -> page 0; 200 -> page 1) yields a dynamic Bleed.
+    let to_opt: Option<monocyte.Address> = .Some(monocyte.Address.from_u64(0x42))
+    let data: ReplayTxData = bt_synth_tx("600054506001545060c85450", to_opt, true)
+    let tr: BloodworkTxReport = bloodwork_analyze_tx(monocyte.SpecId.MonadTen, data)
+    assert tr.hash == "0x0000000000000000000000000000000000000000000000000000000000000042"
+    assert tr.tx_type == 2u8
+    assert tr.block_number == blood_u256.ZERO
+    assert tr.to_hex == "0x0000000000000000000000000000000000000042"
+    assert tr.static_kind == "contract"
+    assert tr.target_code_bytes == 12u64
+    assert tr.replayed_ok
+    assert tr.status_match
+    assert tr.logs_match
+    assert !tr.tx_invalid
+    assert tr.replay_spec == monocyte.SpecId.MonadTen
+    assert tr.gas_used == 37_315u64
+    // Identical accesses under slot warming cost one more cold slot.
+    data.block.timestamp = blood_u256.U256.from_u64(monocyte.MONAD_TEN_MAINNET_TIMESTAMP - 1u64)
+    let prev: BloodworkTxReport = bloodwork_analyze_tx(monocyte.SpecId.MonadTen, data)
+    assert prev.replay_spec == monocyte.SpecId.MonadNine
+    assert prev.gas_used == 45_315u64
+    assert tr.steps > 0u64
+    assert tr.logs_replayed == 0u64
+    assert tr.logs_expected == 0u64
+    assert tr.report.bleed_count == 1u64
+    assert tr.report.warn_count == 1u64
+    assert tr.report.info_count == 0u64
+    assert tr.report.score == 80u64
+    assert tr.report.summary == "1 bleed, 1 warn, 0 info; score 80/100 (monad)"
+    assert tr.report.findings.len() == 2u64
+    assert tr.report.findings[0].id == "page-hostile-traced-storage"
+    assert tr.report.findings[0].severity == monocyte.BloodworkSeverity.Bleed
+    assert tr.report.findings[1].id == "page-hostile-static-storage"
+    assert tr.report.findings[1].severity == monocyte.BloodworkSeverity.Warn
+    assert tr.report.bytecode_len == 12u64
+
+    let txt: str = bloodwork_render_text(tr.report)
+    assert bt_contains(txt, "BLOODWORK · monad · score 80/100 · 1 bleed · 1 warn · 0 info")
+    assert bt_contains(txt, "  [BLEED] page-hostile-traced-storage — Page-hostile storage layout (traced execution)")
+    assert bt_contains(txt, "  [WARN] page-hostile-static-storage — Page-hostile static storage layout (MIP-8)")
+    assert bt_max_line_len(txt) <= 100u64
+    assert bloodwork_exit_code(tr.report, true) == 1u8
+
+    let ctx: Vec<str> = bloodwork_tx_context_lines(tr, monocyte.SpecId.MonadTen)
+    assert ctx.len() == 3u64
+    assert bt_contains(ctx[0], "tx: 0x0000000000000000000000000000000000000000000000000000000000000042")
+    assert bt_contains(ctx[0], "type: 2  block: 0 (0x0)")
+    assert bt_contains(ctx[0], "to: 0x0000000000000000000000000000000000000042")
+    assert bt_contains(ctx[1], "replay: SUCCESS")
+    assert bt_contains(ctx[1], "gas_used=37315")
+    assert bt_contains(ctx[1], "receipt_gas_used=100000")
+    assert bt_contains(ctx[1], "static scan: contract (12 bytes, monad)")
+    assert bt_contains(ctx[2], "match: status=OK")
+    assert bt_contains(ctx[2], "vs receipt 1 (ok)")
+    assert bt_contains(ctx[2], "logs=OK (expected=0 replayed=0)")
+}
+
+test "cli_bloodwork_analyze_tx_clean_and_mismatch" {
+    // PUSH1 1 STOP: no findings, replay matches receipt -> exit 0.
+    let to_opt: Option<monocyte.Address> = .Some(monocyte.Address.from_u64(0x42))
+    let data_ok: ReplayTxData = bt_synth_tx("600100", to_opt, true)
+    let tr: BloodworkTxReport = bloodwork_analyze_tx(monocyte.SpecId.MonadTen, data_ok)
+    assert tr.static_kind == "contract"
+    assert tr.target_code_bytes == 3u64
+    assert tr.replayed_ok && tr.status_match && tr.logs_match
+    assert tr.report.findings.len() == 0u64
+    assert tr.report.score == 100u64
+    assert bloodwork_exit_code(tr.report, true) == 0u8
+    let ctx: Vec<str> = bloodwork_tx_context_lines(tr, monocyte.SpecId.MonadTen)
+    assert ctx.len() == 3u64
+    assert bt_contains(ctx[2], "match: status=OK")
+
+    // Same bytecode but the receipt says failed -> status mismatch: report still produced,
+    // replay_ok false, note added, exit code forced to 1.
+    let data_bad: ReplayTxData = bt_synth_tx("600100", to_opt, false)
+    let tr2: BloodworkTxReport = bloodwork_analyze_tx(monocyte.SpecId.MonadTen, data_bad)
+    assert tr2.replayed_ok
+    assert !tr2.status_match
+    assert tr2.logs_match
+    assert tr2.report.score == 100u64
+    assert bloodwork_exit_code(tr2.report, false) == 1u8
+    let ctx2: Vec<str> = bloodwork_tx_context_lines(tr2, monocyte.SpecId.MonadTen)
+    assert ctx2.len() == 4u64
+    assert bt_contains(ctx2[2], "match: status=MISMATCH")
+    assert bt_contains(ctx2[3], "note: replay did not match the on-chain receipt")
+
+    // Create transaction (to = None): no target code in prestate -> static scan skipped.
+    let data_create: ReplayTxData = bt_synth_tx("600100", .None, true)
+    let tr3: BloodworkTxReport = bloodwork_analyze_tx(monocyte.SpecId.MonadTen, data_create)
+    assert tr3.static_kind == "create"
+    assert tr3.target_code_bytes == 0u64
+    assert tr3.to_hex == "(create)"
+    assert tr3.replayed_ok && tr3.status_match && tr3.logs_match
+    assert tr3.report.bytecode_len == 0u64
+    assert tr3.report.score == 100u64
+    let ctx3: Vec<str> = bloodwork_tx_context_lines(tr3, monocyte.SpecId.MonadTen)
+    assert ctx3.len() == 4u64
+    assert bt_contains(ctx3[1], "static scan: create (0 bytes, monad)")
+    assert bt_contains(ctx3[2], "note: create transaction")
+}
+
+// =============================================================================
+// Offline --tx core on the saved USDC mainnet fixture (cli/fixtures/)
+// =============================================================================
+
+priv fn bt_fixture_path(name: str) -> str needs { std.sys.Fs } {
+    let cands: Vec<str> = Vec.new<str>()
+    cands.push("cli/fixtures/${name}")
+    cands.push("fixtures/${name}")
+    cands.push("../cli/fixtures/${name}")
+    cands.push("../research/samples/${name}")
+    for i in 0..cands.len() {
+        let present: bool = std.sys.Fs.exists(cands[i]) catch {
+            std.sys.IoError { .. } => false
+        }
+        if present {
+            return cands[i].clone()
+        }
+    }
+    "cli/fixtures/${name}"
+}
+
+priv fn bt_load(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    let path: str = bt_fixture_path(name)
+    let text: str = std.sys.Fs.read_text(path)?
+    std.json.Value.parse(text)?
+}
+
+priv fn bt_result(doc: std.json.Value) -> std.json.Value {
+    doc.get("result") ?? std.json.Value.Null
+}
+
+priv fn bt_replay_fixture(
+    tx_file: str,
+    rcpt_file: str,
+    pre_file: str,
+    blk_file: str,
+    hash: str,
+) -> ReplayTxData needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    let tx_doc: std.json.Value = bt_load(tx_file)?
+    let rcpt_doc: std.json.Value = bt_load(rcpt_file)?
+    let pre_doc: std.json.Value = bt_load(pre_file)?
+    let blk_doc: std.json.Value = bt_load(blk_file)?
+    rpc_build_replay(bt_result(tx_doc), bt_result(rcpt_doc), bt_result(pre_doc), bt_result(blk_doc), hash)
+}
+
+test "cli_bloodwork_analyze_tx_usdc_fixture" {
+    provide { std.sys.SystemFs } {
+        let data: ReplayTxData = bt_replay_fixture(
+            "tx_usdc_auth.json",
+            "receipt_usdc_auth.json",
+            "prestate_usdc_auth.json",
+            "block_8156574_with_txs.json",
+            "0xc69f0b7f0537140ba19944a169b115634f9b52cd3ba29d28c7095b3663bc781a",
+        )?
+        let tr: BloodworkTxReport = bloodwork_analyze_tx(monocyte.SpecId.MonadTen, data)
+        assert tr.hash == "0xc69f0b7f0537140ba19944a169b115634f9b52cd3ba29d28c7095b3663bc781a"
+        assert tr.tx_type == 2u8
+        assert tr.block_number.to_hex() == "0x8156574"
+        assert tr.to_hex == "0x754704bc059f8c67012fed69bc8a327a5aafb603"
+        assert tr.static_kind == "contract"
+        assert tr.target_code_bytes == 1798u64
+        assert tr.replayed_ok
+        assert tr.status_match
+        assert tr.logs_match
+        assert !tr.tx_invalid
+        assert tr.logs_replayed == 2u64
+        assert tr.logs_expected == 2u64
+        assert tr.gas_used <= 147303u64
+        assert tr.prestate_accounts == 7u64
+        assert tr.prestate_slots == 7u64
+        // Merged static + dynamic report stays internally consistent.
+        let (bleed, warn, info) = monocyte.bloodwork_count_findings(tr.report.findings.view_of())
+        assert tr.report.bleed_count == bleed
+        assert tr.report.warn_count == warn
+        assert tr.report.info_count == info
+        assert tr.report.score == monocyte.bloodwork_score(bleed, warn, info)
+        assert tr.report.bytecode_len == 1798u64
+        let txt: str = bloodwork_render_text(tr.report)
+        assert bt_contains(txt, "BLOODWORK · monad · score ")
+        assert bt_contains(txt, "summary: ")
+        assert bt_contains(txt, "stats: bytes=1798 ")
+        assert bt_contains(txt, "static storage: slots=")
+        assert bt_max_line_len(txt) <= 100u64
+        let want_exit: u8 = if bleed > 0u64 { 1u8 } else { 0u8 }
+        assert bloodwork_exit_code(tr.report, true) == want_exit
+        let ctx: Vec<str> = bloodwork_tx_context_lines(tr, monocyte.SpecId.MonadTen)
+        assert bt_contains(ctx[0], "tx: 0xc69f0b7f0537140ba19944a169b115634f9b52cd3ba29d28c7095b3663bc781a")
+        assert bt_contains(ctx[0], "to: 0x754704bc059f8c67012fed69bc8a327a5aafb603")
+        assert bt_contains(ctx[1], "replay: SUCCESS")
+        assert bt_contains(ctx[1], "receipt_gas_used=147303")
+        assert bt_contains(ctx[1], "static scan: contract (1798 bytes, monad)")
+        assert bt_contains(ctx[2], "match: status=OK")
+        assert bt_contains(ctx[2], "vs receipt 1 (ok)")
+        assert bt_contains(ctx[2], "logs=OK (expected=2 replayed=2)")
+        // JSON document is parseable and carries the merged findings.
+        let j: str = monocyte.bloodwork_json(tr.report)
+        assert bt_contains(j, "\"schema\":1,\"tool\":\"bloodwork\",\"spec\":\"monad\"")
+        assert bt_contains(j, "\"bytes\":1798,")
+    }
+}

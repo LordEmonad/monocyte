@@ -1,0 +1,108 @@
+namespace monocyte
+
+// Regression tests for engine bugs found by the extended differential fuzzer
+// (`scratch/fuzz/fuzz.mjs` vs Monad anvil MonadTen):
+//   * SELFDESTRUCT cold-beneficiary surcharge on Monad is 10,100 (not Ethereum's 2,600).
+//   * Canonical EIP-7702 delegated-precompile semantics: Ethereum precompiles (incl. 0x0100)
+//     execute as empty-code success (flag 1, all child gas returned); Monad-native precompiles
+//     (0x1000 staking / 0x1001 reserve) stay rejected (flag 0, all forwarded gas consumed),
+//     per canonical monad-revm `delegated_native_precompiles_keep_their_restrictions`.
+//     (anvil v1.11.0 diverges on the Monad-native case; that is a known oracle divergence.)
+
+priv fn fz_exec_one_extra(
+    target: Address,
+    code: Vec<u8>,
+    extra_addr: Address,
+    extra_bal: blood_u256.U256,
+    extra_code: Vec<u8>,
+    gas_limit: u64,
+) -> ExecutionResult {
+    let evm: Evm = Evm.new(SpecId.MonadTen)
+    let tcode: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    tcode.push_bytes(code)
+    let ecode: Vec<u8> = Vec.with_capacity<u8>(extra_code.len())
+    ecode.push_bytes(extra_code)
+    evm.state.set_account(target, blood_u256.ZERO, 0, tcode.view_of())
+    evm.state.set_account(extra_addr, extra_bal, 0, ecode.view_of())
+    let jd: Vec<u8> = analyze_jumpdests(code)
+    let caller: Address = Address.from_u64(1)
+    let frame: CallFrame = CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: Vec.new<u8>(),
+        code: move tcode,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<B256>(),
+        gas_limit,
+        is_static: false,
+        depth: 0,
+    }
+    evm.execute_frame(move frame)
+}
+
+priv fn fz_success_out_hex(res: ExecutionResult) -> str {
+    match res.outcome {
+        .Success { output, .. } => hex_encode_prefixed(output)
+        _ => "0x"
+    }
+}
+
+const FZ_WORD_ONE_HEX: str = "0x0000000000000000000000000000000000000000000000000000000000000001"
+const FZ_WORD_ZERO_HEX: str = "0x0000000000000000000000000000000000000000000000000000000000000000"
+
+test "fuzz_fix_eip7702_delegated_precompile_semantics" {
+    let target: Address = Address.from_u64(0x42)
+    let authority: Address = Address.from_u64(0x7001)
+    // STATICCALL/CALL(authority, gas=100000) then MSTORE flag @0; RETURN 32 @0.
+    let static_code: Vec<u8> = hex_decode("6000600060006000730000000000000000000000000000000000007001620186a0fa60005260206000f3")?
+    let call_code: Vec<u8> = hex_decode("60006000600060006000730000000000000000000000000000000000007001620186a0f160005260206000f3")?
+    // Ethereum precompiles (incl. P256 0x0100): empty-code success, flag 1, all child gas returned.
+    let eth_dels: [u64; 3] = [1u64, 4u64, 0x100u64]
+    for i in 0..eth_dels.len() {
+        let del_code: Vec<u8> = delegation_code(Address.from_u64(eth_dels[i]))
+        let r: ExecutionResult = fz_exec_one_extra(target, static_code, authority, blood_u256.ZERO, del_code, 200_000)
+        assert r.gas_used == 10_230
+        assert fz_success_out_hex(r) == FZ_WORD_ONE_HEX
+        let r2: ExecutionResult = fz_exec_one_extra(target, call_code, authority, blood_u256.ZERO, del_code, 200_000)
+        assert r2.gas_used == 10_233
+        assert fz_success_out_hex(r2) == FZ_WORD_ONE_HEX
+    }
+    // Canonical monad-revm: Monad-native precompiles stay rejected: flag 0, all forwarded gas consumed.
+    let native_dels: [u64; 2] = [0x1000u64, 0x1001u64]
+    for i in 0..native_dels.len() {
+        let del_code: Vec<u8> = delegation_code(Address.from_u64(native_dels[i]))
+        let r: ExecutionResult = fz_exec_one_extra(target, static_code, authority, blood_u256.ZERO, del_code, 200_000)
+        assert r.gas_used == 110_230
+        assert fz_success_out_hex(r) == FZ_WORD_ZERO_HEX
+        let r2: ExecutionResult = fz_exec_one_extra(target, call_code, authority, blood_u256.ZERO, del_code, 200_000)
+        assert r2.gas_used == 110_233
+        assert fz_success_out_hex(r2) == FZ_WORD_ZERO_HEX
+    }
+    // Direct STATICCALL to 0x1001 with empty input reverts (flag 0) burning forwarded gas.
+    let direct_code: Vec<u8> = hex_decode("6000600060006000730000000000000000000000000000000000001001620186a0fa60005260206000f3")?
+    let r3: ExecutionResult = fz_exec_one_extra(target, direct_code, Address.from_u64(0x7001), blood_u256.ZERO, Vec.new<u8>(), 200_000)
+    assert fz_success_out_hex(r3) == FZ_WORD_ZERO_HEX
+    assert r3.gas_used >= 100_000
+}
+
+test "fuzz_fix_selfdestruct_cold_beneficiary_surcharge_monad" {
+    let target: Address = Address.from_u64(0x42)
+    let helper: Address = Address.from_u64(0x6001)
+    // main: CALL(helper, gas=100000, value=0) then MSTORE flag @0; RETURN 32 @0.
+    let main_code: Vec<u8> = hex_decode("60006000600060006000730000000000000000000000000000000000006001620186a0f160005260206000f3")?
+    // helper: PUSH20(beneficiary 0x6009) SELFDESTRUCT.
+    let helper_code: Vec<u8> = hex_decode("730000000000000000000000000000000000006009ff")?
+    // Monad: helper cold 10100 + child (PUSH20 3 + 5000 + 10100 cold beneficiary) + 12 action gas.
+    let r: ExecutionResult = fz_exec_one_extra(target, main_code, helper, blood_u256.ZERO, helper_code, 300_000)
+    assert r.gas_used == 25_236
+    assert fz_success_out_hex(r) == FZ_WORD_ONE_HEX
+
+    // With value in helper (balance 1) and empty beneficiary: +25,000 new-account charge.
+    let r2: ExecutionResult = fz_exec_one_extra(target, main_code, helper, blood_u256.U256.from_u64(1), helper_code, 300_000)
+    assert r2.gas_used == 50_236
+    assert fz_success_out_hex(r2) == FZ_WORD_ONE_HEX
+}

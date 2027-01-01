@@ -1,0 +1,290 @@
+namespace monocyte
+
+// EIP-7951 P256VERIFY (`0x0100`) test suite for pure-Blood secp256r1 (`p256.blood`).
+// Official vectors: ethereum/EIPs `assets/eip-7951/test-vectors.json` (wycheproof-derived,
+// indices noted below); upstream JSON lists legacy RIP-7212 gas 3450, EIP-7951 charges 6900.
+
+// Official EIP-7951 valid vectors.
+const P256_T_VALID_1: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050232ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e184cd60b855d442f5b3c7b11eb6c4e0ae7525fe710fab9aa7c77a67f79e6fadd762927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+const P256_T_VALID_2: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050237ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd7fffffffaaaaaaaaffffffffffffffffe9a2538f37b28a2c513dee40fecbb71a67e6f659cdde869a2f65f094e94e5b4dfad636bbf95192feeed01b0f3deb7460a37e0a51f258b7aeb51dfe592f5cfd5685bbe58712c8d9233c62886437c38ba0"
+const P256_T_VALID_3: str = "67ab1900000000784769c4ecb9e164d6642b8499588b89855be1ec355d0841a0bfab3098252847b328fadf2f89b95c851a7f0eb390763378f37e90119d5ba3ddbdd64e234e832b1067c2d058ccb44d978195ccebb65c2aaf1e2da9b8b4987e3b2927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+const P256_T_VALID_4: str = "a2bf09460000000076d7dbeffe125eaf02095dff252ee905e296b6350fc311cf204a9784074b246d8bf8bf04a4ceb1c1f1c9aaab168b1596d17093c5cd21d2cd51cce41670636783dc06a759c8847868a406c2506fe17975582fe648d1d88b522927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+const P256_T_VALID_5: str = "2f77668a9dfbf8d5848b9eeb4a7145ca94c6ed9236e4a773f6dcafa5132b2f916b01332ddb6edfa9a30a1321d5858e1ee3cf97e263e669f8de5e9652e76ff3f75939545fced457309a6a04ace2bd0f70139c8f7d86b02cb1cc58f9e69e96cd5a00000003fa15f963949d5f03a6f5c7f86f9e0015eeb23aebbff1173937ba748e1099872070e8e87c555fa13659cca5d7fadcfcb0023ea889548ca48af2ba7e71"
+const P256_T_VALID_6: str = "2f77668a9dfbf8d5848b9eeb4a7145ca94c6ed9236e4a773f6dcafa5132b2f9170bebe684cdcb5ca72a42f0d873879359bd1781a591809947628d313a3814f67aec03aca8f5587a4d535fa31027bbe9cc0e464b1c3577f4c2dcde6b2094798a9bcbb2914c79f045eaa6ecbbc612816b3be5d2d6796707d8125e9f851c18af015fffffffeecad44b6f05d15b33146549c2297b522a5eed8430cff596758e6c43d"
+// Crafted EIP-7951 modular-comparison vector: valid signature whose R.x is in [n, p),
+// with R.x mod n == r (raw R.x != r; the RIP-7212 raw comparison would reject it).
+const P256_T_VALID_MOD_N: str = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef0000000000000000000000000000000004991374af785cfcbef4c63c9d12525c1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef36ddbbbb347bdbd1bad772eb12762f8bc2ffed5c4a9e344dad4bc1ebc984d325655ddbd01b8406a792df9be69b7e20800f1afcd212a86c02d79c75ec988887d1"
+
+// Official EIP-7951 invalid vectors.
+// #3   Modified r or s
+const P256_T_INV_1: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023d45c5740946b2a147f59262ee6f5bc90bd01ed280528b62b3aed5fc93f06f739b329f479a2bbd0a5c384ee1493b1f5186a87139cac5df4087c134b49156847db2927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+// #9   r=0, s=0
+const P256_T_INV_2: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+// #10  r=0, s=1
+const P256_T_INV_3: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000012927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+// #11  r=0, s=sig_n
+const P256_T_INV_4: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050230000000000000000000000000000000000000000000000000000000000000000ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc6325512927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+// #16  r=1, s=0
+const P256_T_INV_5: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000002927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+// #23  r=sig_n, s=0
+const P256_T_INV_6: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63255100000000000000000000000000000000000000000000000000000000000000002927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+// #25  r=sig_n, s=sig_n
+const P256_T_INV_7: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc6325512927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+// #114 r too large
+const P256_T_INV_8: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023ffffffff00000001000000000000000000000000fffffffffffffffffffffffcffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254e0ad99500288d466940031d72a9f5445a4d43784640855bf0a69874d2de5fe103c5011e6ef2c42dcd50d5d3d29f99ae6eba2c80c9244f4c5422f0979ff0c3ba5e"
+// #126 r is larger than n
+const P256_T_INV_9: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc6325560000000000000000000000000000000000000000000000000000000000000006cbe0c29132cd738364fedd603152990c048e5e2fff996d883fa6caca7978c73770af6a8ce44cb41224b2603606f4c04d188e80bff7cc31ad5189d4ab0d70e8c1"
+// #127 s is larger than n
+const P256_T_INV_10: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050230000000000000000000000000000000000000000000000000000000000000005ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc75fbd84be4178097002f0deab68f0d9a130e0ed33a6795d02a20796db83444b037e13920f13051e0eecdcfce4dacea0f50d1f247caa669f193c1b4075b51ae296d2d56"
+// #135 s == 0
+const P256_T_INV_11: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023555555550000000055555555555555553ef7a8e48d07df81a693439654210c7000000000000000000000000000000000000000000000000000000000000000008aeb368a7027a4d64abdea37390c0c1d6a26f399e2d9734de1eb3d0e1937387405bd13834715e1dbae9b875cf07bd55e1b6691c7f7536aef3b19bf7a4adf576d"
+// #136 point at infinity during verify
+const P256_T_INV_12: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050237fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8555555550000000055555555555555553ef7a8e48d07df81a693439654210c70b533d4695dd5b8c5e07757e55e6e516f7e2c88fa0239e23f60e8ec07dd70f2871b134ee58cc583278456863f33c3a85d881f7d4a39850143e29d4eaf009afe47"
+// #173 point with x-coordinate 0
+const P256_T_INV_13: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050230000000000000000000000000000000000000000000000000000000000000001555555550000000055555555555555553ef7a8e48d07df81a693439654210c706adda82b90261b0f319faa0d878665a6b6da497f09c903176222c34acfef72a647e6f50dcc40ad5d9b59f7602bb222fad71a41bf5e1f9df4959a364c62e488d9"
+// #175 comparison with point at infinity
+const P256_T_INV_14: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023555555550000000055555555555555553ef7a8e48d07df81a693439654210c703333333300000000333333333333333325c7cbbc549e52e763f1f55a327a3aa9dd86d3b5f4a13e8511083b78002081c53ff467f11ebd98a51a633db76665d25045d5c8200c89f2fa10d849349226d21d8dfaed6ff8d5cb3e1b7e17474ebc18f7"
+// invalid public key x param errors
+const P256_T_INV_15: str = "2f77668a9dfbf8d5848b9eeb4a7145ca94c6ed9236e4a773f6dcafa5132b2f9170bebe684cdcb5ca72a42f0d873879359bd1781a591809947628d313a3814f67aec03aca8f5587a4d535fa31027bbe9cc0e464b1c3577f4c2dcde6b2094798a90000000000000000000000000000000000000000000000000000000000000000fffffffeecad44b6f05d15b33146549c2297b522a5eed8430cff596758e6c43d"
+// invalid public key y param errors
+const P256_T_INV_16: str = "2f77668a9dfbf8d5848b9eeb4a7145ca94c6ed9236e4a773f6dcafa5132b2f9170bebe684cdcb5ca72a42f0d873879359bd1781a591809947628d313a3814f67aec03aca8f5587a4d535fa31027bbe9cc0e464b1c3577f4c2dcde6b2094798a9bcbb2914c79f045eaa6ecbbc612816b3be5d2d6796707d8125e9f851c18af0150000000000000000000000000000000000000000000000000000000000000000"
+// reference point errors
+const P256_T_INV_17: str = "2f77668a9dfbf8d5848b9eeb4a7145ca94c6ed9236e4a773f6dcafa5132b2f9170bebe684cdcb5ca72a42f0d873879359bd1781a591809947628d313a3814f67aec03aca8f5587a4d535fa31027bbe9cc0e464b1c3577f4c2dcde6b2094798a900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+// Crafted invalid-input vectors derived from official valid vector #1.
+// Off-curve public key: qy flipped by 1 bit.
+const P256_T_INV_OFF_CURVE: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050232ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e184cd60b855d442f5b3c7b11eb6c4e0ae7525fe710fab9aa7c77a67f79e6fadd762927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513f"
+// Public key is the point at infinity (0, 0).
+const P256_T_INV_INF_PUBKEY: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050232ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e184cd60b855d442f5b3c7b11eb6c4e0ae7525fe710fab9aa7c77a67f79e6fadd7600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+// Public key coordinates equal to the field prime p (must be < p).
+const P256_T_INV_QX_EQ_P: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050232ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e184cd60b855d442f5b3c7b11eb6c4e0ae7525fe710fab9aa7c77a67f79e6fadd76ffffffff00000001000000000000000000000000ffffffffffffffffffffffffc7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+const P256_T_INV_QY_EQ_P: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050232ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e184cd60b855d442f5b3c7b11eb6c4e0ae7525fe710fab9aa7c77a67f79e6fadd762927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+// r = 0, s = 0, r = n, s = n.
+const P256_T_INV_R_ZERO: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca60502300000000000000000000000000000000000000000000000000000000000000004cd60b855d442f5b3c7b11eb6c4e0ae7525fe710fab9aa7c77a67f79e6fadd762927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+const P256_T_INV_S_ZERO: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050232ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e1800000000000000000000000000000000000000000000000000000000000000002927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+const P256_T_INV_R_EQ_N: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc6325514cd60b855d442f5b3c7b11eb6c4e0ae7525fe710fab9aa7c77a67f79e6fadd762927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+const P256_T_INV_S_EQ_N: str = "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca6050232ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e18ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc6325512927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e"
+// All-zero 160-byte input.
+const P256_T_INV_ALL_ZERO: str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+priv fn p256_t_run(input_hex: str, gas_limit: u64) -> PrecompileOutcome {
+    let input: Vec<u8> = hex_decode(input_hex) ?? Vec.new<u8>()
+    execute_precompile(SpecId.MonadTen, Address.from_u64(0x100), input, gas_limit)
+}
+
+priv fn p256_t_assert_valid(input_hex: str) {
+    match p256_t_run(input_hex, 6900) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 6900
+            assert output.len() == 32
+            for i in 0..31 {
+                assert output[i] == 0u8
+            }
+            assert output[31] == 1u8
+        }
+        _ => { assert false }
+    }
+}
+
+priv fn p256_t_assert_invalid(input_hex: str) {
+    match p256_t_run(input_hex, 6900) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 6900
+            assert output.len() == 0
+        }
+        _ => { assert false }
+    }
+}
+
+priv fn p256_t_assert_invalid_bytes(input: [u8]) {
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(0x100), input, 6900) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 6900
+            assert output.len() == 0
+        }
+        _ => { assert false }
+    }
+}
+
+// =============================================================================
+// 1. Official EIP-7951 Valid Vectors
+// =============================================================================
+
+test "p256_verify_eip7951_valid_vectors" {
+    p256_t_assert_valid(P256_T_VALID_1)
+    p256_t_assert_valid(P256_T_VALID_2)
+    p256_t_assert_valid(P256_T_VALID_3)
+    p256_t_assert_valid(P256_T_VALID_4)
+    p256_t_assert_valid(P256_T_VALID_5)
+    p256_t_assert_valid(P256_T_VALID_6)
+    p256_t_assert_valid(P256_T_VALID_MOD_N)
+    // Direct verifier entry points agree.
+    let v1: Vec<u8> = hex_decode(P256_T_VALID_1)?
+    assert p256_verify(v1)
+    let bad_len: Vec<u8> = Vec.with_capacity<u8>(161)
+    bad_len.push_bytes(v1)
+    bad_len.push(0u8)
+    assert !p256_verify(bad_len)
+}
+
+// =============================================================================
+// 2. Official EIP-7951 Invalid Vectors + Input Validation Edge Cases
+// =============================================================================
+
+test "p256_verify_eip7951_invalid_vectors" {
+    p256_t_assert_invalid(P256_T_INV_1)
+    p256_t_assert_invalid(P256_T_INV_2)
+    p256_t_assert_invalid(P256_T_INV_3)
+    p256_t_assert_invalid(P256_T_INV_4)
+    p256_t_assert_invalid(P256_T_INV_5)
+    p256_t_assert_invalid(P256_T_INV_6)
+    p256_t_assert_invalid(P256_T_INV_7)
+    p256_t_assert_invalid(P256_T_INV_8)
+    p256_t_assert_invalid(P256_T_INV_9)
+    p256_t_assert_invalid(P256_T_INV_10)
+    p256_t_assert_invalid(P256_T_INV_11)
+    p256_t_assert_invalid(P256_T_INV_12)
+    p256_t_assert_invalid(P256_T_INV_13)
+    p256_t_assert_invalid(P256_T_INV_14)
+    p256_t_assert_invalid(P256_T_INV_15)
+    p256_t_assert_invalid(P256_T_INV_16)
+    p256_t_assert_invalid(P256_T_INV_17)
+}
+
+test "p256_verify_input_validation_edges" {
+    p256_t_assert_invalid(P256_T_INV_OFF_CURVE)
+    p256_t_assert_invalid(P256_T_INV_INF_PUBKEY)
+    p256_t_assert_invalid(P256_T_INV_QX_EQ_P)
+    p256_t_assert_invalid(P256_T_INV_QY_EQ_P)
+    p256_t_assert_invalid(P256_T_INV_R_ZERO)
+    p256_t_assert_invalid(P256_T_INV_S_ZERO)
+    p256_t_assert_invalid(P256_T_INV_R_EQ_N)
+    p256_t_assert_invalid(P256_T_INV_S_EQ_N)
+    p256_t_assert_invalid(P256_T_INV_ALL_ZERO)
+
+    // Wrong input lengths must return empty output (not an error) and still charge 6900.
+    let v1: Vec<u8> = hex_decode(P256_T_VALID_1)?
+    let truncated: Vec<u8> = Vec.with_capacity<u8>(159)
+    for i in 0..159 {
+        truncated.push(v1[i])
+    }
+    p256_t_assert_invalid_bytes(truncated)
+    p256_t_assert_invalid_bytes([])
+    p256_t_assert_invalid_bytes([0u8; 160])
+    p256_t_assert_invalid_bytes([0u8; 161])
+    p256_t_assert_invalid_bytes([0u8; 128])
+    p256_t_assert_invalid_bytes([0u8; 320])
+    // Valid 160-byte vector with one trailing byte appended (161 bytes).
+    let extended: Vec<u8> = Vec.with_capacity<u8>(161)
+    extended.push_bytes(v1)
+    extended.push(0u8)
+    p256_t_assert_invalid_bytes(extended)
+}
+
+// =============================================================================
+// 3. Gas Schedule, OutOfGas Boundary, and Spec Dispatch
+// =============================================================================
+
+test "p256_verify_gas_and_spec_dispatch" {
+    let valid_in: Vec<u8> = hex_decode(P256_T_VALID_1)?
+    let addr: Address = Address.from_u64(0x100)
+    assert is_precompile(SpecId.MonadTen, addr)
+    assert !is_precompile(SpecId.Cancun, addr)
+    assert !is_precompile(SpecId.MonadTen, Address.from_u64(0x00FF))
+
+    // Exact 6900 gas boundary on valid input.
+    match execute_precompile(SpecId.MonadTen, addr, valid_in, 6899) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, addr, valid_in, 6900) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 6900
+            assert output.len() == 32 && output[31] == 1u8
+        }
+        _ => { assert false }
+    }
+    // Insufficient gas is OutOfGas even for invalid inputs; invalid inputs still charge 6900.
+    let empty: Vec<u8> = Vec.new<u8>()
+    match execute_precompile(SpecId.MonadTen, addr, empty, 6899) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, addr, empty, 6900) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 6900
+            assert output.len() == 0
+        }
+        _ => { assert false }
+    }
+    // Outside Monad (Cancun), 0x0100 is not an active precompile -> Error.
+    match execute_precompile(SpecId.Cancun, addr, valid_in, 100_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+}
+
+// =============================================================================
+// 4. Bytecode STATICCALL to 0x0100 on SpecId.MonadTen
+// =============================================================================
+
+test "p256_verify_bytecode_staticcall_monad" {
+    // Contract: CALLDATACOPY(0, 0, 160); STATICCALL(gas, target, 0, 160, 0xa0, 32);
+    // MSTORE(0xc0, success_flag); RETURN(0xa0, 64).
+    let code_id_fixed: Vec<u8> = hex_decode("60a05f5f37602060a060a05f6004611af4fa60c052604060a0f3")?
+    let code_p256_fixed: Vec<u8> = hex_decode("60a05f5f37602060a060a05f610100611af4fa60c052604060a0f3")?
+    let code_p256_6899: Vec<u8> = hex_decode("60a05f5f37602060a060a05f610100611af3fa60c052604060a0f3")?
+    let code_p256_gas: Vec<u8> = hex_decode("60a05f5f37602060a060a05f6101005afa60c052604060a0f3")?
+
+    let valid_in: Vec<u8> = hex_decode(P256_T_VALID_1)?
+    let zero_in: Vec<u8> = Vec.filled<u8>(160, 0u8)
+
+    // Measure call overhead with the Identity precompile (0x04, 15 + 3*5 = 30 gas).
+    let res_id: ExecutionResult = run_bytecode(SpecId.MonadTen, code_id_fixed, valid_in, 200_000)
+    assert is_success(res_id)
+    assert res_id.gas_used > 30
+    let overhead: u64 = res_id.gas_used - 30
+
+    // Valid P256 signature: output word 1, STATICCALL success flag 1, gas = 6900 + overhead.
+    let res_ok: ExecutionResult = run_bytecode(SpecId.MonadTen, code_p256_fixed, valid_in, 200_000)
+    assert is_success(res_ok)
+    assert res_ok.gas_used == overhead + 6900
+    let out_ok: Vec<u8> = unwrap_success_output(res_ok)
+    assert out_ok.len() == 64
+    assert out_ok[31] == 1u8
+    assert out_ok[63] == 1u8
+    for i in 0..31 {
+        assert out_ok[i] == 0u8
+        assert out_ok[32 + i] == 0u8
+    }
+
+    // Invalid signature: precompile returns Ok(empty output) -> STATICCALL success flag 1,
+    // output word 0, and the exact same gas as a valid signature (6900 + overhead).
+    let res_bad: ExecutionResult = run_bytecode(SpecId.MonadTen, code_p256_fixed, zero_in, 200_000)
+    assert is_success(res_bad)
+    assert res_bad.gas_used == overhead + 6900
+    let out_bad: Vec<u8> = unwrap_success_output(res_bad)
+    assert out_bad.len() == 64
+    for i in 0..32 {
+        assert out_bad[i] == 0u8
+    }
+    assert out_bad[63] == 1u8
+
+    // GAS-forwarded STATICCALL (capped at 63/64): valid signature succeeds, gas = 6900 + overhead.
+    let res_gas: ExecutionResult = run_bytecode(SpecId.MonadTen, code_p256_gas, valid_in, 200_000)
+    assert is_success(res_gas)
+    let out_gas: Vec<u8> = unwrap_success_output(res_gas)
+    assert out_gas.len() == 64 && out_gas[31] == 1u8 && out_gas[63] == 1u8
+    // `GAS` (2 gas) replaces `PUSH2 0x1af4` (3 gas), so this code is 1 gas cheaper.
+    assert res_gas.gas_used == overhead + 6900 - 1
+
+    // Forwarding 6899 gas: precompile OutOfGas -> STATICCALL flag 0, all forwarded gas consumed.
+    let res_oog: ExecutionResult = run_bytecode(SpecId.MonadTen, code_p256_6899, valid_in, 200_000)
+    assert is_success(res_oog)
+    assert res_oog.gas_used == overhead + 6899
+    let out_oog: Vec<u8> = unwrap_success_output(res_oog)
+    assert out_oog.len() == 64
+    for i in 0..64 {
+        assert out_oog[i] == 0u8
+    }
+}

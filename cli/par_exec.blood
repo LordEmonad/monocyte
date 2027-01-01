@@ -1,0 +1,1630 @@
+namespace cyte
+
+// =============================================================================
+// Measured optimistic parallel block executor (`cyte par`)
+//
+// Real OS threads (`scope`/`fork` on `PoolTasks`) + pipelined Block-STM-style
+// apply-recorded commit:
+//
+//   1. serial baseline  : `Evm.transact` for every tx in order on a deep copy of
+//                         the block-start state (ground truth + wall-clock baseline);
+//   2. setup            : encode the semantic block-start state once into a compact
+//                         byte image; send one init (spec + block copy + bytes) per
+//                         active worker and one job (tx copy) per tx through owned
+//                         channels;
+//   3. pipelined workers: each worker decodes base + scratch from the byte image,
+//                         runs `transact_recording(tx, commit = true)` on scratch,
+//                         diffs post-state vs base into a complete delta (storage
+//                         changes incl. deletes, account balance/nonce/exists/code),
+//                         undoes the delta on scratch and streams result + reads +
+//                         delta back. The main thread commits in block order as
+//                         results arrive (workers overlap main-thread commit);
+//   4. commit (in order): value-validate every optimistic read key against the
+//                         block-start state; check the delta is applicable (storage
+//                         and account pre-values, additive coinbase credit, create
+//                         collision storage guard). Clean -> apply the delta directly
+//                         (no EVM run). Dirty -> re-execute serially and merge;
+//   5. verification     : committed state `states_equal` serial final state and every
+//                         tx's full result (outcome/reason/output, gas fields, invalid,
+//                         created address, full logs, trace length) equals serial.
+//
+// `parallel_total_ns = setup_ns + parallel_ns + commit_ns` is the true wall-clock
+// pipeline time. `parallel_ns` is the pipeline window minus main-thread `commit_ns`
+// (exposed wait for optimistic results + worker start/join + final verification), so
+// every nanosecond of wall clock is attributed to setup, exposed parallel wait, or
+// main-thread commit work.
+// =============================================================================
+pub const PAR_DEFAULT_ITERS: u64 = 60
+pub const PAR_DEFAULT_RUNS: u64 = 3
+pub const PAR_MAX_WORKERS: u64 = 64
+pub const PAR_MAX_ITERS: u64 = 1000
+pub const PAR_MAX_SYNTH_TXS: u64 = 4096
+
+/// Compact per-tx serial baseline result.
+@derive(Copy)
+pub struct ParSerialTx {
+    pub gas_used: u64
+    /// 0 = success, 1 = revert, 2 = halt.
+    pub outcome_kind: u8
+    pub tx_invalid: bool
+    pub logs: u64
+}
+
+/// Per-tx result of one measured parallel run (commit-phase final values plus the
+/// optimistic-phase preview).
+pub struct ParTxResult {
+    pub index: u64
+    pub gas_used: u64
+    pub outcome_kind: u8
+    pub tx_invalid: bool
+    pub logs: u64
+    pub reads: u64
+    pub writes: u64
+    pub reexecuted: bool
+    pub conflicts: u64
+    pub opt_gas_used: u64
+    pub opt_outcome_kind: u8
+    pub opt_tx_invalid: bool
+    pub opt_logs: u64
+    pub opt_reads: u64
+    pub opt_writes: u64
+}
+
+/// Result of one measured run (all times in nanoseconds).
+pub struct ParRunReport {
+    pub tx_count: u64
+    pub workers: u64
+    pub pool_width: u64
+    pub serial_ns: u64
+    pub setup_ns: u64
+    pub parallel_ns: u64
+    pub commit_ns: u64
+    pub parallel_total_ns: u64
+    pub speedup_x100: u64
+    pub reexecutions: u64
+    pub conflict_edges: u64
+    pub serial_equivalent: bool
+    pub txs: Vec<ParTxResult>
+}
+
+/// Median + min aggregate over `--runs R` measured runs.
+pub struct ParSummary {
+    pub runs: u64
+    pub tx_count: u64
+    pub workers: u64
+    pub pool_width: u64
+    pub serial_ns: u64
+    pub setup_ns: u64
+    pub parallel_ns: u64
+    pub commit_ns: u64
+    pub parallel_total_ns: u64
+    pub speedup_x100: u64
+    pub min_serial_ns: u64
+    pub min_setup_ns: u64
+    pub min_parallel_ns: u64
+    pub min_commit_ns: u64
+    pub min_parallel_total_ns: u64
+    pub reexecutions: u64
+    pub conflict_edges: u64
+    pub serial_equivalent: bool
+    pub txs: Vec<ParTxResult>
+}
+
+/// One persistent storage cell mutation captured from a worker's optimistic
+/// post-state relative to the block-start state.
+struct ParStorageChange {
+    address: monocyte.Address
+    slot: blood_u256.U256
+    pre: blood_u256.U256
+    post: blood_u256.U256
+}
+
+/// One account-level mutation (any combination of balance / nonce / exists / code).
+struct ParAccountChange {
+    address: monocyte.Address
+    pre_balance: blood_u256.U256
+    post_balance: blood_u256.U256
+    balance_changed: bool
+    pre_nonce: u64
+    post_nonce: u64
+    nonce_changed: bool
+    pre_exists: bool
+    post_exists: bool
+    exists_changed: bool
+    pre_code_hash: monocyte.B256
+    post_code_hash: monocyte.B256
+    code_changed: bool
+    post_code: Vec<u8>
+}
+
+/// Complete semantic state delta of one optimistically executed tx.
+struct ParDelta {
+    storage: Vec<ParStorageChange>
+    accounts: Vec<ParAccountChange>
+    has_destroy: bool
+}
+
+/// Worker initialisation message: one owned block copy + encoded block-start state.
+struct ParInit {
+    spec: monocyte.SpecId
+    block: monocyte.BlockEnv
+    base_bytes: Vec<u8>
+}
+
+/// One unit of parallel work (spec/block/base are worker-local).
+struct ParJob {
+    index: u64
+    tx: monocyte.TxEnv
+}
+
+/// Worker output: full optimistic result, read keys, write-key count, state delta.
+struct ParOptOut {
+    index: u64
+    result: monocyte.ExecutionResult
+    reads: Vec<monocyte.AccessKey>
+    writes_count: u64
+    delta: ParDelta
+}
+
+/// Reporting-only dirty map: access key -> writer tx indices + dirty storage addresses.
+struct ParDirty {
+    keys: Map<monocyte.AccessKey, u64>
+    lists: Vec<Vec<u64>>
+    storage_addrs: Set<monocyte.Address>
+}
+
+/// Internal run result: the public report plus the final committed state (used by
+/// strict equivalence tests to compare state digests against a pure serial run).
+struct ParFullRun {
+    report: ParRunReport
+    final_state: monocyte.WorldState
+}
+
+/// Synthetic block fixture: block env, block-start state, and tx list.
+pub struct ParSynthCase {
+    pub block: monocyte.BlockEnv
+    pub base: monocyte.WorldState
+    pub txs: Vec<monocyte.TxEnv>
+}
+
+pub fn par_outcome_kind(outcome: monocyte.ExecutionOutcome) -> u8 {
+    match outcome {
+        .Success { .. } => 0u8,
+        .Revert { .. } => 1u8,
+        .Halt { .. } => 2u8,
+    }
+}
+
+pub fn par_outcome_name(kind: u8) -> str {
+    if kind == 0u8 {
+        return "success"
+    }
+    if kind == 1u8 {
+        return "revert"
+    }
+    "halt"
+}
+
+priv fn par_copy_keys(keys: [monocyte.AccessKey]) -> Vec<monocyte.AccessKey> {
+    let out: Vec<monocyte.AccessKey> = Vec.with_capacity<monocyte.AccessKey>(keys.len())
+    for i in 0..keys.len() {
+        out.push(keys[i])
+    }
+    out
+}
+
+/// In-place ascending insertion sort for the small conflict-index vectors.
+priv fn par_sort_u64(mut v: Vec<u64>) {
+    let n: u64 = v.len()
+    let i: u64 = 1
+    while i < n {
+        let x: u64 = v[i]
+        let j: u64 = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+        i += 1
+    }
+}
+
+priv fn par_copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn par_copy_slice(data: [u8], off: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    if len > 0u64 {
+        out.push_bytes(data[off .. off + len])
+    }
+    out
+}
+
+priv fn par_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Full strict comparison of two execution results (outcome kind/reason/output,
+/// gas used/refunded/remaining, invalid flag, created address, complete logs, trace).
+priv fn par_results_strict_eq(a: monocyte.ExecutionResult, b: monocyte.ExecutionResult) -> bool {
+    if a.tx_invalid != b.tx_invalid
+        || a.gas_used != b.gas_used
+        || a.gas_refunded != b.gas_refunded
+        || a.gas_remaining != b.gas_remaining {
+        return false
+    }
+    let created_eq: bool = match (a.created_address, b.created_address) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+    if !created_eq {
+        return false
+    }
+    let outcomes_eq: bool = match a.outcome {
+        .Success { reason: ra, output: oa } => match b.outcome {
+            .Success { reason: rb, output: ob } => ra == rb && par_bytes_eq(oa, ob),
+            _ => false,
+        },
+        .Revert { output: oa } => match b.outcome {
+            .Revert { output: ob } => par_bytes_eq(oa, ob),
+            _ => false,
+        },
+        .Halt { reason: ra } => match b.outcome {
+            .Halt { reason: rb } => ra == rb,
+            _ => false,
+        },
+    }
+    if !outcomes_eq {
+        return false
+    }
+    if a.logs.len() != b.logs.len() {
+        return false
+    }
+    for i in 0..a.logs.len() {
+        let la = a.logs[i]
+        let lb = b.logs[i]
+        if la.address != lb.address
+            || la.topics.len() != lb.topics.len()
+            || la.data.len() != lb.data.len() {
+            return false
+        }
+        for ti in 0..la.topics.len() {
+            if la.topics[ti] != lb.topics[ti] {
+                return false
+            }
+        }
+        if !par_bytes_eq(la.data, lb.data) {
+            return false
+        }
+    }
+    if a.trace.len() != b.trace.len() {
+        return false
+    }
+    true
+}
+
+// =============================================================================
+// Base-state byte image (encode once on main, decode per worker in parallel)
+// =============================================================================
+
+priv fn par_push_u64(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+    out.push(((v >> 32u64) & 0xffu64).to_u8())
+    out.push(((v >> 40u64) & 0xffu64).to_u8())
+    out.push(((v >> 48u64) & 0xffu64).to_u8())
+    out.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+priv fn par_push_u256(mut out: Vec<u8>, v: blood_u256.U256) {
+    let be: [u8; 32] = v.to_be_bytes()
+    out.push_bytes(be)
+}
+
+priv fn par_read_u64_at(b: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v = v | (b[off + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    v
+}
+
+priv fn par_read_u256_at(b: [u8], off: u64) -> blood_u256.U256 {
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        arr[i] = b[off + i]
+    }
+    blood_u256.U256.from_be_bytes(arr) ?? blood_u256.ZERO
+}
+
+/// Encodes the semantic persistent state (accounts incl. code/jumpdests/hash/exists,
+/// storage slots) into a portable byte image. Ephemeral tx state is not included.
+priv fn par_encode_state(state: monocyte.WorldState) -> Vec<u8> {
+    let cap: u64 = 16u64
+        + state.accounts.len() * 120u64
+        + state.storage.keys_view().len() * 84u64
+    for i in 0..state.accounts.len() {
+        let clen: u64 = state.accounts[i].code.len()
+        cap += clen + ((clen + 7u64) / 8u64) + 8u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+    par_push_u64(mut out, state.accounts.len())
+    for i in 0..state.accounts.len() {
+        let acc = state.accounts[i]
+        out.push_bytes(acc.address.to_bytes())
+        par_push_u256(mut out, acc.balance)
+        par_push_u64(mut out, acc.nonce)
+        out.push(if acc.exists { 1u8 } else { 0u8 })
+        par_push_u256(mut out, acc.code_hash.value)
+        let clen: u64 = acc.code.len()
+        par_push_u64(mut out, clen)
+        out.push_bytes(acc.code)
+        // Bit-packed JUMPDEST validity table (1 bit per code byte): cheaper to
+        // transport and unpack than recomputing `analyze_jumpdests` per worker.
+        let jlen: u64 = acc.jumpdests.len()
+        par_push_u64(mut out, jlen)
+        let jbytes: u64 = (jlen + 7u64) / 8u64
+        let packed: Vec<u8> = Vec.filled<u8>(jbytes, 0u8)
+        for ji in 0..jlen {
+            if acc.jumpdests[ji] != 0u8 {
+                let bi: u64 = ji / 8u64
+                let bit: u8 = (ji % 8u64).to_u8()
+                packed[bi] = packed[bi] | (1u8 << bit)
+            }
+        }
+        out.push_bytes(packed)
+    }
+    let skeys: [monocyte.StorageKey] = state.storage.keys_view()
+    par_push_u64(mut out, skeys.len())
+    for i in 0..skeys.len() {
+        let k: monocyte.StorageKey = skeys[i]
+        out.push_bytes(k.address.to_bytes())
+        par_push_u256(mut out, k.slot)
+        if state.storage.get_view(k) is .Some(v) {
+            par_push_u256(mut out, par_own_u256(v))
+        } else {
+            par_push_u256(mut out, blood_u256.ZERO)
+        }
+    }
+    out
+}
+
+/// Decodes a state image produced by `par_encode_state`.
+priv fn par_decode_state(bytes: [u8], with_jumpdests: bool) -> monocyte.WorldState {
+    let st: monocyte.WorldState = monocyte.WorldState.new()
+    let off: u64 = 0u64
+    let n_acc: u64 = par_read_u64_at(bytes, off)
+    off += 8u64
+    for _ in 0..n_acc {
+        let ab: [u8; 20] = [0u8; 20]
+        for i in 0..20u64 {
+            ab[i] = bytes[off + i]
+        }
+        off += 20u64
+        let addr: monocyte.Address = monocyte.Address.from_bytes20(ab)
+        let bal: blood_u256.U256 = par_read_u256_at(bytes, off)
+        off += 32u64
+        let nonce: u64 = par_read_u64_at(bytes, off)
+        off += 8u64
+        let exists: bool = bytes[off] != 0u8
+        off += 1u64
+        let hash: monocyte.B256 = monocyte.B256.from_u256(par_read_u256_at(bytes, off))
+        off += 32u64
+        let clen: u64 = par_read_u64_at(bytes, off)
+        off += 8u64
+        let code: Vec<u8> = par_copy_slice(bytes, off, clen)
+        off += clen
+        let jlen: u64 = par_read_u64_at(bytes, off)
+        off += 8u64
+        let jbytes: u64 = (jlen + 7u64) / 8u64
+        let jd: Vec<u8> = if with_jumpdests {
+            Vec.with_capacity<u8>(jlen)
+        } else {
+            Vec.new<u8>()
+        }
+        if with_jumpdests {
+            for ji in 0..jlen {
+                let bi: u64 = off + (ji / 8u64)
+                let bit: u8 = (ji % 8u64).to_u8()
+                jd.push((bytes[bi] >> bit) & 1u8)
+            }
+        }
+        off += jbytes
+        let idx: u64 = st.accounts.len()
+        let acc: monocyte.Account = monocyte.Account {
+            address: addr,
+            balance: bal,
+            nonce: nonce,
+            code: move code,
+            code_hash: hash,
+            jumpdests: move jd,
+            created_in_tx: false,
+            exists: exists,
+        }
+        st.accounts.push(move acc)
+        st.account_index.insert(addr, idx)
+    }
+    let n_slots: u64 = par_read_u64_at(bytes, off)
+    off += 8u64
+    for _ in 0..n_slots {
+        let ab: [u8; 20] = [0u8; 20]
+        for i in 0..20u64 {
+            ab[i] = bytes[off + i]
+        }
+        off += 20u64
+        let addr: monocyte.Address = monocyte.Address.from_bytes20(ab)
+        let slot: blood_u256.U256 = par_read_u256_at(bytes, off)
+        off += 32u64
+        let val: blood_u256.U256 = par_read_u256_at(bytes, off)
+        off += 32u64
+        let key: monocyte.StorageKey = monocyte.StorageKey { address: addr, slot: slot }
+        st.storage.insert(key, val)
+    }
+    st
+}
+
+// =============================================================================
+// Read-only state accessors + value validation
+// =============================================================================
+
+priv fn par_own_u256(v: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+}
+
+priv fn par_own_b256(v: monocyte.B256) -> monocyte.B256 {
+    monocyte.B256 { value: par_own_u256(v.value) }
+}
+
+priv fn par_storage_value(st: monocyte.WorldState, address: monocyte.Address, slot: blood_u256.U256) -> blood_u256.U256 {
+    let sk: monocyte.StorageKey = monocyte.StorageKey { address: address, slot: slot }
+    if st.storage.get_view(sk) is .Some(v) {
+        return par_own_u256(v)
+    }
+    blood_u256.ZERO
+}
+
+priv fn par_account_balance(st: monocyte.WorldState, address: monocyte.Address) -> blood_u256.U256 {
+    if st.account_index.get_view(address) is .Some(idx) {
+        return par_own_u256(st.accounts[idx].balance)
+    }
+    blood_u256.ZERO
+}
+
+priv fn par_account_nonce(st: monocyte.WorldState, address: monocyte.Address) -> u64 {
+    if st.account_index.get_view(address) is .Some(idx) {
+        return st.accounts[idx].nonce
+    }
+    0u64
+}
+
+/// EIP-1052 code hash semantics: ZERO for missing or empty accounts.
+priv fn par_code_semantic(st: monocyte.WorldState, address: monocyte.Address) -> blood_u256.U256 {
+    if st.account_index.get_view(address) is .Some(idx) {
+        let acc = st.accounts[idx]
+        if !acc.exists || (acc.nonce == 0u64 && acc.balance.is_zero() && acc.code.is_empty()) {
+            return blood_u256.ZERO
+        }
+        return par_own_u256(acc.code_hash.value)
+    }
+    blood_u256.ZERO
+}
+
+/// True iff every optimistic read key still has the block-start value in `cur`.
+priv fn par_reads_match_base(
+    cur: monocyte.WorldState,
+    base: monocyte.WorldState,
+    reads: [monocyte.AccessKey],
+) -> bool {
+    for i in 0..reads.len() {
+        let key: monocyte.AccessKey = reads[i]
+        match key {
+            .Storage { address, slot } => {
+                if par_storage_value(cur, address, slot) != par_storage_value(base, address, slot) {
+                    return false
+                }
+            }
+            .Balance { address } => {
+                if par_account_balance(cur, address) != par_account_balance(base, address) {
+                    return false
+                }
+            }
+            .Nonce { address } => {
+                if par_account_nonce(cur, address) != par_account_nonce(base, address) {
+                    return false
+                }
+            }
+            .Code { address } => {
+                if par_code_semantic(cur, address) != par_code_semantic(base, address) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// =============================================================================
+// Delta capture / validation / application
+// =============================================================================
+
+priv fn par_dirty_new() -> ParDirty {
+    ParDirty {
+        keys: Map.new<monocyte.AccessKey, u64>(),
+        lists: Vec.new<Vec<u64>>(),
+        storage_addrs: Set.new<monocyte.Address>(),
+    }
+}
+
+priv const PAR_DIRTY_MULTI_BIT: u64 = 0x8000_0000_0000_0000u64
+
+priv fn par_dirty_add_key(mut d: ParDirty, key: monocyte.AccessKey, tx_index: u64) {
+    if d.keys.get_view(key) is .Some(val_v) {
+        let val: u64 = val_v
+        if (val & PAR_DIRTY_MULTI_BIT) != 0u64 {
+            let li: u64 = val & (PAR_DIRTY_MULTI_BIT - 1u64)
+            let writers = d.lists[li]
+            if writers.len() > 0u64 && writers[writers.len() - 1u64] == tx_index {
+                return
+            }
+            d.lists[li].push(tx_index)
+        } else {
+            if val == tx_index {
+                return
+            }
+            let li: u64 = d.lists.len()
+            let wl: Vec<u64> = Vec.with_capacity<u64>(2)
+            wl.push(val)
+            wl.push(tx_index)
+            d.lists.push(move wl)
+            d.keys.insert(key, PAR_DIRTY_MULTI_BIT | li)
+        }
+    } else {
+        d.keys.insert(key, tx_index)
+    }
+}
+
+priv fn par_dirty_add(mut d: ParDirty, key: monocyte.AccessKey, tx_index: u64) {
+    match key {
+        .Storage { address, .. } => {
+            let _ins = d.storage_addrs.insert(address)
+        }
+        _ => {}
+    }
+    par_dirty_add_key(mut d, key, tx_index)
+}
+
+/// True iff an account change is a pure additive coinbase balance credit
+/// (fee payment / value sent to coinbase) that the optimistic execution never
+/// observed via a Balance read. Additive credits compose with earlier coinbase
+/// credits without re-execution.
+priv fn par_is_coinbase_additive(
+    ac: ParAccountChange,
+    coinbase: monocyte.Address,
+    reads: [monocyte.AccessKey],
+    has_destroy: bool,
+) -> bool {
+    if has_destroy {
+        return false
+    }
+    if ac.address != coinbase {
+        return false
+    }
+    if !ac.balance_changed || ac.nonce_changed || ac.code_changed {
+        return false
+    }
+    if !ac.post_exists {
+        return false
+    }
+    for i in 0..reads.len() {
+        match reads[i] {
+            .Balance { address } => {
+                if address == coinbase {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Conservative guard: code deployed onto an address whose storage was written by
+/// an earlier tx (has_create_collision scans storage without recording reads).
+priv fn par_delta_hits_dirty_storage(
+    accounts: [ParAccountChange],
+    dirty_addrs: Set<monocyte.Address>,
+) -> bool {
+    for i in 0..accounts.len() {
+        let ac = accounts[i]
+        if ac.code_changed && ac.post_code.len() > 0u64 {
+            if dirty_addrs.contains(ac.address) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Compares a worker's optimistic post-state against the block-start state and
+/// captures every changed cell (account fields + written-storage keys + storage
+/// deleted by account destruction).
+priv fn par_compute_delta(
+    state: monocyte.WorldState,
+    base: monocyte.WorldState,
+    writes: [monocyte.AccessKey],
+) -> ParDelta {
+    let storage_ch: Vec<ParStorageChange> = Vec.new<ParStorageChange>()
+    let accounts_ch: Vec<ParAccountChange> = Vec.new<ParAccountChange>()
+    let has_destroy: bool = false
+    let destroyed: Vec<monocyte.Address> = Vec.new<monocyte.Address>()
+    for i in 0..state.accounts.len() {
+        let sacc = state.accounts[i]
+        let addr: monocyte.Address = sacc.address
+        let bbal: blood_u256.U256 = blood_u256.ZERO
+        let bnonce: u64 = 0u64
+        let bexists: bool = false
+        let bhash: monocyte.B256 = monocyte.EMPTY_CODE_HASH
+        let bcode_len: u64 = 0u64
+        if base.account_index.get_view(addr) is .Some(bidx_v) {
+            let bidx: u64 = bidx_v
+            let bacc = base.accounts[bidx]
+            bbal = par_own_u256(bacc.balance)
+            bnonce = bacc.nonce
+            bexists = bacc.exists
+            bhash = par_own_b256(bacc.code_hash)
+            bcode_len = bacc.code.len()
+        }
+        let bal_ch: bool = sacc.balance != bbal
+        let non_ch: bool = sacc.nonce != bnonce
+        let ex_ch: bool = sacc.exists != bexists
+        let code_ch: bool = sacc.code_hash != bhash || sacc.code.len() != bcode_len
+        if bal_ch || non_ch || ex_ch || code_ch {
+            let post_code: Vec<u8> = Vec.new<u8>()
+            if code_ch {
+                post_code.push_bytes(sacc.code)
+            }
+            accounts_ch.push(ParAccountChange {
+                address: addr,
+                pre_balance: bbal,
+                post_balance: par_own_u256(sacc.balance),
+                balance_changed: bal_ch,
+                pre_nonce: bnonce,
+                post_nonce: sacc.nonce,
+                nonce_changed: non_ch,
+                pre_exists: bexists,
+                post_exists: sacc.exists,
+                exists_changed: ex_ch,
+                pre_code_hash: bhash,
+                post_code_hash: par_own_b256(sacc.code_hash),
+                code_changed: code_ch,
+                post_code: move post_code,
+            })
+            if code_ch && sacc.code.is_empty() && bhash != monocyte.EMPTY_CODE_HASH {
+                has_destroy = true
+            }
+            if !sacc.exists && sacc.nonce == 0u64 && sacc.balance.is_zero() && sacc.code.is_empty()
+                && (!bexists || bnonce != 0u64 || bhash != monocyte.EMPTY_CODE_HASH) {
+                destroyed.push(addr)
+            }
+        }
+    }
+    let seen: Set<monocyte.StorageKey> = Set.new<monocyte.StorageKey>()
+    for wi in 0..writes.len() {
+        match writes[wi] {
+            .Storage { address, slot } => {
+                let sk: monocyte.StorageKey = monocyte.StorageKey { address: address, slot: slot }
+                if !seen.contains(sk) {
+                    let _ins = seen.insert(sk)
+                    let pre: blood_u256.U256 = par_storage_value(base, address, slot)
+                    let post: blood_u256.U256 = par_storage_value(state, address, slot)
+                    if pre != post {
+                        storage_ch.push(ParStorageChange { address: address, slot: slot, pre: pre, post: post })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for di in 0..destroyed.len() {
+        let addr: monocyte.Address = destroyed[di]
+        let bkeys: [monocyte.StorageKey] = base.storage.keys_view()
+        for ki in 0..bkeys.len() {
+            let sk: monocyte.StorageKey = bkeys[ki]
+            if sk.address == addr && !seen.contains(sk) {
+                let _ins = seen.insert(sk)
+                let pre: blood_u256.U256 = par_storage_value(base, sk.address, sk.slot)
+                let post: blood_u256.U256 = par_storage_value(state, sk.address, sk.slot)
+                if pre != post {
+                    storage_ch.push(ParStorageChange {
+                        address: sk.address,
+                        slot: sk.slot,
+                        pre: pre,
+                        post: post,
+                    })
+                }
+            }
+        }
+    }
+    ParDelta {
+        storage: move storage_ch,
+        accounts: move accounts_ch,
+        has_destroy: has_destroy,
+    }
+}
+
+/// Checks whether the recorded delta can be applied cleanly on top of `st`.
+/// `check_storage` can be false when no earlier tx dirtied any key this tx read
+/// (every storage write key is also an optimistic read key, so its current
+/// value equals the optimistic pre-value).
+priv fn par_delta_applicable(
+    st: monocyte.WorldState,
+    storage: [ParStorageChange],
+    accounts: [ParAccountChange],
+    coinbase: monocyte.Address,
+    reads: [monocyte.AccessKey],
+    has_destroy: bool,
+    check_storage: bool,
+) -> bool {
+    if check_storage {
+        for si in 0..storage.len() {
+            let sc = storage[si]
+            if par_storage_value(st, sc.address, sc.slot) != sc.pre {
+                return false
+            }
+        }
+    }
+    for ai in 0..accounts.len() {
+        let ac = accounts[ai]
+        let additive: bool = par_is_coinbase_additive(ac, coinbase, reads, has_destroy)
+        let cbal: blood_u256.U256 = blood_u256.ZERO
+        let cnonce: u64 = 0u64
+        let chash: monocyte.B256 = monocyte.EMPTY_CODE_HASH
+        if st.account_index.get_view(ac.address) is .Some(cidx_v) {
+            let cidx: u64 = cidx_v
+            let cacc = st.accounts[cidx]
+            cbal = par_own_u256(cacc.balance)
+            cnonce = cacc.nonce
+            chash = par_own_b256(cacc.code_hash)
+        }
+        if ac.balance_changed && !additive {
+            if cbal != ac.pre_balance {
+                return false
+            }
+        }
+        if ac.nonce_changed {
+            if cnonce != ac.pre_nonce {
+                return false
+            }
+        }
+        if ac.code_changed {
+            if chash != ac.pre_code_hash {
+                return false
+            }
+        }
+        if !ac.post_exists {
+            if cbal != ac.pre_balance || cnonce != ac.pre_nonce || chash != ac.pre_code_hash {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Applies a validated delta directly to `st` (no EVM execution).
+priv fn par_apply_delta(
+    mut st: monocyte.WorldState,
+    storage: [ParStorageChange],
+    accounts: [ParAccountChange],
+    coinbase: monocyte.Address,
+    reads: [monocyte.AccessKey],
+    has_destroy: bool,
+) {
+    for si in 0..storage.len() {
+        let sc = storage[si]
+        let sk: monocyte.StorageKey = monocyte.StorageKey { address: sc.address, slot: sc.slot }
+        if sc.post.is_zero() {
+            let _r = st.storage.remove(sk)
+        } else {
+            let val: blood_u256.U256 = par_own_u256(sc.post)
+            st.storage.insert(sk, val)
+        }
+    }
+    for ai in 0..accounts.len() {
+        let ac = accounts[ai]
+        let additive: bool = par_is_coinbase_additive(ac, coinbase, reads, has_destroy)
+        let idx: u64 = st.ensure_slot(ac.address)
+        if ac.balance_changed {
+            if additive {
+                let cur: blood_u256.U256 = par_own_u256(st.accounts[idx].balance)
+                let rel: blood_u256.U256 = blood_u256.wrapping_sub(ac.post_balance, ac.pre_balance)
+                st.accounts[idx].balance = blood_u256.wrapping_add(cur, rel)
+            } else {
+                st.accounts[idx].balance = par_own_u256(ac.post_balance)
+            }
+        }
+        if ac.nonce_changed {
+            st.accounts[idx].nonce = ac.post_nonce
+        }
+        st.accounts[idx].exists = ac.post_exists
+        if ac.code_changed {
+            let code_copy: Vec<u8> = par_copy_bytes(ac.post_code)
+            let jd: Vec<u8> = monocyte.analyze_jumpdests(ac.post_code)
+            st.accounts[idx].code = move code_copy
+            st.accounts[idx].code_hash = par_own_b256(ac.post_code_hash)
+            st.accounts[idx].jumpdests = move jd
+        }
+        st.accounts[idx].created_in_tx = false
+    }
+}
+
+/// Restores a worker's scratch state back to `base` after one optimistic tx.
+priv fn par_undo_delta(
+    mut st: monocyte.WorldState,
+    base: monocyte.WorldState,
+    storage: [ParStorageChange],
+    accounts: [ParAccountChange],
+) {
+    for si in 0..storage.len() {
+        let sc = storage[si]
+        let sk: monocyte.StorageKey = monocyte.StorageKey { address: sc.address, slot: sc.slot }
+        if sc.pre.is_zero() {
+            let _r = st.storage.remove(sk)
+        } else {
+            let val: blood_u256.U256 = par_own_u256(sc.pre)
+            st.storage.insert(sk, val)
+        }
+    }
+    for ai in 0..accounts.len() {
+        let ac = accounts[ai]
+        let idx: u64 = st.ensure_slot(ac.address)
+        if base.account_index.get_view(ac.address) is .Some(bidx_v) {
+            let bidx: u64 = bidx_v
+            let bacc = base.accounts[bidx]
+            st.accounts[idx].balance = par_own_u256(bacc.balance)
+            st.accounts[idx].nonce = bacc.nonce
+            st.accounts[idx].exists = bacc.exists
+            if ac.code_changed {
+                let code_copy: Vec<u8> = par_copy_bytes(bacc.code)
+                let jd: Vec<u8> = monocyte.analyze_jumpdests(bacc.code)
+                st.accounts[idx].code = move code_copy
+                st.accounts[idx].code_hash = par_own_b256(bacc.code_hash)
+                st.accounts[idx].jumpdests = move jd
+            }
+        } else {
+            st.accounts[idx].balance = blood_u256.ZERO
+            st.accounts[idx].nonce = 0u64
+            st.accounts[idx].exists = false
+            if ac.code_changed {
+                st.accounts[idx].code = Vec.new<u8>()
+                st.accounts[idx].code_hash = monocyte.EMPTY_CODE_HASH
+                st.accounts[idx].jumpdests = Vec.new<u8>()
+            }
+        }
+        st.accounts[idx].created_in_tx = false
+    }
+}
+
+// =============================================================================
+// Measured run: serial baseline -> pipelined optimistic workers + apply commit
+// =============================================================================
+
+pub fn run_parallel_measured(
+    spec: monocyte.SpecId,
+    block: monocyte.BlockEnv,
+    base_state: monocyte.WorldState,
+    txs: Vec<monocyte.TxEnv>,
+    workers: u64,
+) -> ParRunReport needs { std.tasks.Tasks, std.sys.Clock } {
+    let full: ParFullRun = par_run_measured_full(spec, block, base_state, txs, workers)
+    full.report
+}
+
+priv fn par_run_measured_full(
+    spec: monocyte.SpecId,
+    block: monocyte.BlockEnv,
+    base_state: monocyte.WorldState,
+    txs: Vec<monocyte.TxEnv>,
+    workers: u64,
+) -> ParFullRun needs { std.tasks.Tasks, std.sys.Clock } {
+    let n: u64 = txs.len()
+    let eff_workers: u64 = if workers < 1u64 {
+        1u64
+    } else if workers > PAR_MAX_WORKERS {
+        PAR_MAX_WORKERS
+    } else {
+        workers
+    }
+    let pool_width: u64 = std.tasks.Tasks.width()
+
+    // (a) Serial baseline: ground truth state + full per-tx results, timed.
+    let t_serial: std.time.Timer = std.time.Timer.start()
+    let serial_evm: monocyte.Evm = monocyte.Evm.with_env(
+        spec,
+        block_copy_block(block),
+        base_state.deep_copy(),
+    )
+    let serial_full: Vec<monocyte.ExecutionResult> = Vec.with_capacity<monocyte.ExecutionResult>(n)
+    for i in 0..n {
+        let res: monocyte.ExecutionResult = serial_evm.transact(block_copy_tx(txs[i]))
+        serial_full.push(move res)
+    }
+    let serial_ns: u64 = t_serial.elapsed_ns()
+
+    // (b) Setup: encode base state once, enqueue worker inits + tx jobs.
+    let init_ch: std.sync.Channel<ParInit> = std.sync.Channel.new<ParInit>(0)
+    let work_ch: std.sync.Channel<ParJob> = std.sync.Channel.new<ParJob>(0)
+    let out_ch: std.sync.Channel<ParOptOut> = std.sync.Channel.new<ParOptOut>(0)
+    let active_workers: u64 = if n == 0u64 {
+        1u64
+    } else if eff_workers > n {
+        n
+    } else {
+        eff_workers
+    }
+    let t_setup: std.time.Timer = std.time.Timer.start()
+    let encoded: Vec<u8> = par_encode_state(base_state)
+    for _ in 0..active_workers {
+        let init: ParInit = ParInit {
+            spec: spec,
+            block: block_copy_block(block),
+            base_bytes: par_copy_bytes(encoded),
+        }
+        let sent: std.Result<(), std.sync.SendError<ParInit>> = init_ch.send(move init)
+        match sent {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    std.sync.Channel.close(init_ch)
+    for i in 0..n {
+        let job: ParJob = ParJob { index: i, tx: block_copy_tx(txs[i]) }
+        let sent: std.Result<(), std.sync.SendError<ParJob>> = work_ch.send(move job)
+        match sent {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    std.sync.Channel.close(work_ch)
+    let setup_ns: u64 = t_setup.elapsed_ns()
+
+    // (c)+(d) Pipelined workers + in-order commit on the main thread.
+    let commit_acc: u64 = 0u64
+    let reexecutions: u64 = 0u64
+    let conflict_edges: u64 = 0u64
+    let per_tx_equivalent: bool = true
+    let strict_results_equal: bool = true
+    let final_state_equal: bool = false
+    let pipeline_ns: u64 = 0u64
+    let final_commit_state: monocyte.WorldState = monocyte.WorldState.new()
+    let txs_out: Vec<ParTxResult> = Vec.with_capacity<ParTxResult>(n)
+    let t_pipe: std.time.Timer = std.time.Timer.start()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..active_workers {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let init: ParInit = init_ch.recv() catch {
+                    std.sync.ChannelClosed { .. } => ParInit {
+                        spec: monocyte.SpecId.MonadTen,
+                        block: monocyte.BlockEnv.default(),
+                        base_bytes: Vec.new<u8>(),
+                    }
+                }
+                let base: monocyte.WorldState = par_decode_state(init.base_bytes, false)
+                let scratch: monocyte.WorldState = par_decode_state(init.base_bytes, true)
+                let evm: monocyte.Evm = monocyte.Evm.with_env(init.spec, move init.block, move scratch)
+                while true {
+                    let job: ParJob = work_ch.recv() catch {
+                        std.sync.ChannelClosed { .. } => break
+                    }
+                    let idx: u64 = job.index
+                    let rec: monocyte.RecordingResult = evm.transact_recording(move job.tx, true)
+                    let delta: ParDelta = par_compute_delta(evm.state, base, rec.access.writes)
+                    let reads: Vec<monocyte.AccessKey> = par_copy_keys(rec.access.reads)
+                    let writes_count: u64 = rec.access.writes.len()
+                    par_undo_delta(mut evm.state, base, delta.storage, delta.accounts)
+                    let out: ParOptOut = ParOptOut {
+                        index: idx,
+                        result: move rec.result,
+                        reads: move reads,
+                        writes_count: writes_count,
+                        delta: move delta,
+                    }
+                    let sent: std.Result<(), std.sync.SendError<ParOptOut>> = out_ch.send(move out)
+                    match sent {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        let tc0: std.time.Timer = std.time.Timer.start()
+        let commit_state: monocyte.WorldState = base_state.deep_copy()
+        let commit_evm: monocyte.Evm = monocyte.Evm.with_env(
+            spec,
+            block_copy_block(block),
+            move commit_state,
+        )
+        commit_acc += tc0.elapsed_ns()
+        let slots: Vec<Option<ParOptOut>> = Vec.with_capacity<Option<ParOptOut>>(n)
+        for _ in 0..n {
+            slots.push(.None)
+        }
+        let reexec_results: Vec<Option<monocyte.ExecutionResult>> = Vec.with_capacity<Option<monocyte.ExecutionResult>>(n)
+        for _ in 0..n {
+            reexec_results.push(.None)
+        }
+        let have: Vec<bool> = Vec.filled<bool>(n, false)
+        let dirty: ParDirty = par_dirty_new()
+        for i in 0..n {
+            while !have[i] {
+                let got: ParOptOut = out_ch.recv() catch {
+                    std.sync.ChannelClosed { .. } => break
+                }
+                let ri: u64 = got.index
+                if ri < n {
+                    slots[ri] = .Some(move got)
+                    have[ri] = true
+                }
+            }
+            let tc: std.time.Timer = std.time.Timer.start()
+            if slots[i] is .Some(out) {
+                let conflict_with: Vec<u64> = Vec.new<u64>()
+                let seen_writers: Set<u64> = Set.new<u64>()
+                for rk in 0..out.reads.len() {
+                    let key: monocyte.AccessKey = out.reads[rk]
+                    if dirty.keys.get_view(key) is .Some(val_v) {
+                        let val: u64 = val_v
+                        if (val & PAR_DIRTY_MULTI_BIT) != 0u64 {
+                            let list_idx: u64 = val & (PAR_DIRTY_MULTI_BIT - 1u64)
+                            let writers = dirty.lists[list_idx]
+                            for wi in 0..writers.len() {
+                                let wj: u64 = writers[wi]
+                                if !seen_writers.contains(wj) {
+                                    let _ins = seen_writers.insert(wj)
+                                    conflict_with.push(wj)
+                                }
+                            }
+                        } else {
+                            let wj: u64 = val
+                            if !seen_writers.contains(wj) {
+                                let _ins = seen_writers.insert(wj)
+                                conflict_with.push(wj)
+                            }
+                        }
+                    }
+                }
+                par_sort_u64(mut conflict_with)
+                let conflict_count: u64 = conflict_with.len()
+                conflict_edges += conflict_count
+                let reexecuted: bool = false
+                if spec.has_cancun() {
+                    if conflict_count > 0u64 {
+                        reexecuted = true
+                    }
+                } else {
+                    if !par_reads_match_base(commit_evm.state, base_state, out.reads) {
+                        reexecuted = true
+                    }
+                }
+                if !reexecuted {
+                    if par_delta_hits_dirty_storage(out.delta.accounts, dirty.storage_addrs) {
+                        reexecuted = true
+                    }
+                }
+                if !reexecuted {
+                    if !par_delta_applicable(
+                        commit_evm.state,
+                        out.delta.storage,
+                        out.delta.accounts,
+                        block.coinbase,
+                        out.reads,
+                        out.delta.has_destroy,
+                        !spec.has_cancun() || conflict_count > 0u64,
+                    ) {
+                        reexecuted = true
+                    }
+                }
+                if reexecuted {
+                    reexecutions += 1u64
+                    let rec: monocyte.RecordingResult = commit_evm.transact_recording(block_copy_tx(txs[i]), true)
+                    if rec.result.gas_used != serial_full[i].gas_used
+                        || par_outcome_kind(rec.result.outcome) != par_outcome_kind(serial_full[i].outcome)
+                        || rec.result.tx_invalid != serial_full[i].tx_invalid
+                        || rec.result.logs.len() != serial_full[i].logs.len() {
+                        per_tx_equivalent = false
+                    }
+                    for wk in 0..rec.access.writes.len() {
+                        par_dirty_add(mut dirty, rec.access.writes[wk], i)
+                    }
+                    txs_out.push(ParTxResult {
+                        index: i,
+                        gas_used: rec.result.gas_used,
+                        outcome_kind: par_outcome_kind(rec.result.outcome),
+                        tx_invalid: rec.result.tx_invalid,
+                        logs: rec.result.logs.len(),
+                        reads: rec.access.reads.len(),
+                        writes: rec.access.writes.len(),
+                        reexecuted: true,
+                        conflicts: conflict_count,
+                        opt_gas_used: out.result.gas_used,
+                        opt_outcome_kind: par_outcome_kind(out.result.outcome),
+                        opt_tx_invalid: out.result.tx_invalid,
+                        opt_logs: out.result.logs.len(),
+                        opt_reads: out.reads.len(),
+                        opt_writes: out.writes_count,
+                    })
+                    reexec_results[i] = .Some(move rec.result)
+                } else {
+                    if out.result.gas_used != serial_full[i].gas_used
+                        || par_outcome_kind(out.result.outcome) != par_outcome_kind(serial_full[i].outcome)
+                        || out.result.tx_invalid != serial_full[i].tx_invalid
+                        || out.result.logs.len() != serial_full[i].logs.len() {
+                        per_tx_equivalent = false
+                    }
+                    par_apply_delta(
+                        mut commit_evm.state,
+                        out.delta.storage,
+                        out.delta.accounts,
+                        block.coinbase,
+                        out.reads,
+                        out.delta.has_destroy,
+                    )
+                    let last_sc_addr: monocyte.Address = monocyte.ZERO_ADDRESS
+                    for si in 0..out.delta.storage.len() {
+                        let sc = out.delta.storage[si]
+                        if sc.address != last_sc_addr {
+                            let _ins = dirty.storage_addrs.insert(sc.address)
+                            last_sc_addr = sc.address
+                        }
+                        par_dirty_add_key(
+                            mut dirty,
+                            monocyte.AccessKey.Storage { address: sc.address, slot: sc.slot },
+                            i,
+                        )
+                    }
+                    for ai in 0..out.delta.accounts.len() {
+                        let ac = out.delta.accounts[ai]
+                        if ac.balance_changed {
+                            par_dirty_add(
+                                mut dirty,
+                                monocyte.AccessKey.Balance { address: ac.address },
+                                i,
+                            )
+                        }
+                        if ac.nonce_changed {
+                            par_dirty_add(
+                                mut dirty,
+                                monocyte.AccessKey.Nonce { address: ac.address },
+                                i,
+                            )
+                        }
+                        if ac.code_changed {
+                            par_dirty_add(
+                                mut dirty,
+                                monocyte.AccessKey.Code { address: ac.address },
+                                i,
+                            )
+                        }
+                    }
+                    txs_out.push(ParTxResult {
+                        index: i,
+                        gas_used: out.result.gas_used,
+                        outcome_kind: par_outcome_kind(out.result.outcome),
+                        tx_invalid: out.result.tx_invalid,
+                        logs: out.result.logs.len(),
+                        reads: out.reads.len(),
+                        writes: out.writes_count,
+                        reexecuted: false,
+                        conflicts: conflict_count,
+                        opt_gas_used: out.result.gas_used,
+                        opt_outcome_kind: par_outcome_kind(out.result.outcome),
+                        opt_tx_invalid: out.result.tx_invalid,
+                        opt_logs: out.result.logs.len(),
+                        opt_reads: out.reads.len(),
+                        opt_writes: out.writes_count,
+                    })
+                }
+            }
+            commit_acc += tc.elapsed_ns()
+        }
+        std.sync.Channel.close(out_ch)
+        std.Vec.drain_with(move tasks) { move t => {
+            let _j: std.Result<(), std.tasks.NoError> = std.tasks.Task.join(move t)
+        } }
+        pipeline_ns = t_pipe.elapsed_ns()
+        // Full strict per-tx result verification runs outside the measured pipeline
+        // window (like `states_equal`), matching the baseline's verification policy.
+        let all_strict: bool = true
+        for i in 0..n {
+            if reexec_results[i] is .Some(res) {
+                if !par_results_strict_eq(res, serial_full[i]) {
+                    all_strict = false
+                }
+            } else if slots[i] is .Some(out) {
+                if !par_results_strict_eq(out.result, serial_full[i]) {
+                    all_strict = false
+                }
+            } else {
+                all_strict = false
+            }
+        }
+        strict_results_equal = all_strict
+        final_state_equal = monocyte.states_equal(commit_evm.state, serial_evm.state)
+        final_commit_state = move commit_evm.state
+    }
+    std.sync.Channel.release(move init_ch)
+    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.release(move out_ch)
+    let commit_ns: u64 = commit_acc
+    let parallel_ns: u64 = if pipeline_ns >= commit_acc {
+        pipeline_ns - commit_acc
+    } else {
+        0u64
+    }
+    let parallel_total_ns: u64 = setup_ns + parallel_ns + commit_ns
+    let serial_equivalent: bool = final_state_equal && per_tx_equivalent && strict_results_equal
+    let speedup_x100: u64 = if parallel_total_ns > 0u64 {
+        (serial_ns * 100u64) / parallel_total_ns
+    } else {
+        0u64
+    }
+
+    ParFullRun {
+        report: ParRunReport {
+            tx_count: n,
+            workers: eff_workers,
+            pool_width: pool_width,
+            serial_ns: serial_ns,
+            setup_ns: setup_ns,
+            parallel_ns: parallel_ns,
+            commit_ns: commit_ns,
+            parallel_total_ns: parallel_total_ns,
+            speedup_x100: speedup_x100,
+            reexecutions: reexecutions,
+            conflict_edges: conflict_edges,
+            serial_equivalent: serial_equivalent,
+            txs: move txs_out,
+        },
+        final_state: move final_commit_state,
+    }
+}
+// =============================================================================
+// Aggregation (median + min over runs)
+// =============================================================================
+
+pub fn par_median(mut values: Vec<u64>) -> u64 {
+    let n: u64 = values.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    values.sort()
+    if (n % 2u64) == 1u64 {
+        return values[n / 2u64]
+    }
+    (values[n / 2u64 - 1u64] + values[n / 2u64]) / 2u64
+}
+
+priv fn par_min_u64(values: Vec<u64>) -> u64 {
+    if values.len() == 0u64 {
+        return 0u64
+    }
+    let m: u64 = values[0]
+    for i in 1..values.len() {
+        if values[i] < m {
+            m = values[i]
+        }
+    }
+    m
+}
+
+pub fn par_aggregate(reports: Vec<ParRunReport>) -> ParSummary {
+    let n: u64 = reports.len()
+    if n == 0u64 {
+        return ParSummary {
+            runs: 0u64,
+            tx_count: 0u64,
+            workers: 0u64,
+            pool_width: 0u64,
+            serial_ns: 0u64,
+            setup_ns: 0u64,
+            parallel_ns: 0u64,
+            commit_ns: 0u64,
+            parallel_total_ns: 0u64,
+            speedup_x100: 0u64,
+            min_serial_ns: 0u64,
+            min_setup_ns: 0u64,
+            min_parallel_ns: 0u64,
+            min_commit_ns: 0u64,
+            min_parallel_total_ns: 0u64,
+            reexecutions: 0u64,
+            conflict_edges: 0u64,
+            serial_equivalent: true,
+            txs: Vec.new<ParTxResult>(),
+        }
+    }
+    let serials: Vec<u64> = Vec.with_capacity<u64>(n)
+    let setups: Vec<u64> = Vec.with_capacity<u64>(n)
+    let parallels: Vec<u64> = Vec.with_capacity<u64>(n)
+    let commits: Vec<u64> = Vec.with_capacity<u64>(n)
+    let totals: Vec<u64> = Vec.with_capacity<u64>(n)
+    let speedups: Vec<u64> = Vec.with_capacity<u64>(n)
+    let txs_rep: Vec<ParTxResult> = Vec.with_capacity<ParTxResult>(reports[0].txs.len())
+    for ti in 0..reports[0].txs.len() {
+        txs_rep.push(reports[0].txs[ti].clone())
+    }
+    let equivalent: bool = true
+    for i in 0..n {
+        serials.push(reports[i].serial_ns)
+        setups.push(reports[i].setup_ns)
+        parallels.push(reports[i].parallel_ns)
+        commits.push(reports[i].commit_ns)
+        totals.push(reports[i].parallel_total_ns)
+        speedups.push(reports[i].speedup_x100)
+        if !reports[i].serial_equivalent {
+            equivalent = false
+        }
+    }
+    let serial_ns: u64 = par_median(mut serials)
+    let min_serial_ns: u64 = par_min_u64(serials)
+    let setup_ns: u64 = par_median(mut setups)
+    let min_setup_ns: u64 = par_min_u64(setups)
+    let parallel_ns: u64 = par_median(mut parallels)
+    let min_parallel_ns: u64 = par_min_u64(parallels)
+    let commit_ns: u64 = par_median(mut commits)
+    let min_commit_ns: u64 = par_min_u64(commits)
+    let parallel_total_ns: u64 = par_median(mut totals)
+    let min_parallel_total_ns: u64 = par_min_u64(totals)
+    let speedup_x100: u64 = par_median(mut speedups)
+    ParSummary {
+        runs: n,
+        tx_count: reports[0].tx_count,
+        workers: reports[0].workers,
+        pool_width: reports[0].pool_width,
+        serial_ns,
+        setup_ns,
+        parallel_ns,
+        commit_ns,
+        parallel_total_ns,
+        speedup_x100,
+        min_serial_ns,
+        min_setup_ns,
+        min_parallel_ns,
+        min_commit_ns,
+        min_parallel_total_ns,
+        reexecutions: reports[0].reexecutions,
+        conflict_edges: reports[0].conflict_edges,
+        serial_equivalent: equivalent,
+        txs: move txs_rep,
+    }
+}
+
+// =============================================================================
+// Formatting helpers
+// =============================================================================
+
+/// Formats integer hundredths with two decimals (`1234 -> "12.34"`).
+pub fn par_fmt_centi(centi: u64) -> str {
+    let frac: u64 = centi % 100u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${centi / 100u64}.${pad}${frac}"
+}
+
+/// Nanoseconds -> milliseconds string with two decimals (rounded).
+pub fn par_fmt_ms(ns: u64) -> str {
+    par_fmt_centi((ns + 5_000u64) / 10_000u64)
+}
+
+pub fn par_tx_json(t: ParTxResult) -> str {
+    let j: str = "{"
+    j.push("\"index\":${t.index}")
+    j.push(",\"gas_used\":${t.gas_used}")
+    j.push(",\"status\":\"${par_outcome_name(t.outcome_kind)}\"")
+    j.push(",\"tx_invalid\":${block_json_bool(t.tx_invalid)}")
+    j.push(",\"logs\":${t.logs}")
+    j.push(",\"reads\":${t.reads}")
+    j.push(",\"writes\":${t.writes}")
+    j.push(",\"reexecuted\":${block_json_bool(t.reexecuted)}")
+    j.push(",\"conflicts\":${t.conflicts}")
+    j.push(",\"opt_gas_used\":${t.opt_gas_used}")
+    j.push(",\"opt_status\":\"${par_outcome_name(t.opt_outcome_kind)}\"")
+    j.push(",\"opt_tx_invalid\":${block_json_bool(t.opt_tx_invalid)}")
+    j.push(",\"opt_logs\":${t.opt_logs}")
+    j.push(",\"opt_reads\":${t.opt_reads}")
+    j.push(",\"opt_writes\":${t.opt_writes}")
+    j.push("}")
+    j
+}
+
+pub fn format_par_block_json(
+    block_number: u64,
+    block_hex: str,
+    system_skipped: u64,
+    spec: monocyte.SpecId,
+    s: ParSummary,
+) -> str {
+    let j: str = "{"
+    j.push("\"ok\":${block_json_bool(s.serial_equivalent)}")
+    j.push(",\"command\":\"par\"")
+    j.push(",\"mode\":\"block\"")
+    j.push(",\"block\":${block_number}")
+    j.push(",\"block_hex\":\"${block_hex}\"")
+    j.push(",\"system_skipped\":${system_skipped}")
+    j.push(",\"spec\":\"${audit_spec_name(spec)}\"")
+    j.push(",\"tx_count\":${s.tx_count}")
+    j.push(",\"workers\":${s.workers}")
+    j.push(",\"pool_width\":${s.pool_width}")
+    j.push(",\"runs\":${s.runs}")
+    j.push(",\"serial_ms\":${par_fmt_ms(s.serial_ns)}")
+    j.push(",\"setup_ms\":${par_fmt_ms(s.setup_ns)}")
+    j.push(",\"parallel_ms\":${par_fmt_ms(s.parallel_ns)}")
+    j.push(",\"commit_ms\":${par_fmt_ms(s.commit_ns)}")
+    j.push(",\"parallel_total_ms\":${par_fmt_ms(s.parallel_total_ns)}")
+    j.push(",\"speedup\":${par_fmt_centi(s.speedup_x100)}")
+    j.push(",\"speedup_x100\":${s.speedup_x100}")
+    j.push(",\"min\":{")
+    j.push("\"serial_ms\":${par_fmt_ms(s.min_serial_ns)}")
+    j.push(",\"setup_ms\":${par_fmt_ms(s.min_setup_ns)}")
+    j.push(",\"parallel_ms\":${par_fmt_ms(s.min_parallel_ns)}")
+    j.push(",\"commit_ms\":${par_fmt_ms(s.min_commit_ns)}")
+    j.push(",\"parallel_total_ms\":${par_fmt_ms(s.min_parallel_total_ns)}")
+    j.push("}")
+    j.push(",\"reexecutions\":${s.reexecutions}")
+    j.push(",\"conflict_edges\":${s.conflict_edges}")
+    j.push(",\"serial_equivalent\":${block_json_bool(s.serial_equivalent)}")
+    j.push(",\"txs\":[")
+    for i in 0..s.txs.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push(par_tx_json(s.txs[i]))
+    }
+    j.push("]}")
+    j
+}
+
+// =============================================================================
+// Synthetic block fixtures
+// =============================================================================
+
+/// EVM loop bytecode: `for i in 0..iters { SSTORE(i, i + 1) }; STOP`.
+/// 29 bytes, PUSH2 loop bound so `iters` may be up to 65535 (gas caps it lower).
+/// All SSTOREs hit fresh slots (0..iters-1) of the target contract's page 0.
+pub fn par_synth_bytecode(iters: u64) -> Vec<u8> {
+    let k: u64 = if iters < 1u64 {
+        1u64
+    } else if iters > 65535u64 {
+        65535u64
+    } else {
+        iters
+    }
+    let k_hi: u8 = ((k >> 8u64) & 0xffu64).to_u8()
+    let k_lo: u8 = (k & 0xffu64).to_u8()
+    let code: Vec<u8> = Vec.with_capacity<u8>(32)
+    code.push(0x60u8)
+    code.push(0x00u8) // 0..1  PUSH1 0        (i = 0)
+    code.push(0x5bu8) // 2     JUMPDEST       (loop)
+    code.push(0x80u8) // 3     DUP1           (i)
+    code.push(0x61u8)
+    code.push(k_hi)
+    code.push(k_lo) // 4..6  PUSH2 K
+    code.push(0x11u8) // 7     GT             (K > i)
+    code.push(0x15u8) // 8     ISZERO         (i >= K)
+    code.push(0x61u8)
+    code.push(0x00u8)
+    code.push(26u8) // 9..11 PUSH2 26       (end)
+    code.push(0x57u8) // 12    JUMPI
+    code.push(0x80u8) // 13    DUP1           (i)
+    code.push(0x60u8)
+    code.push(0x01u8) // 14..15 PUSH1 1
+    code.push(0x01u8) // 16    ADD            (i + 1 = value)
+    code.push(0x81u8) // 17    DUP2           (i = key)
+    code.push(0x55u8) // 18    SSTORE
+    code.push(0x60u8)
+    code.push(0x01u8) // 19..20 PUSH1 1
+    code.push(0x01u8) // 21    ADD            (i + 1)
+    code.push(0x61u8)
+    code.push(0x00u8)
+    code.push(0x02u8) // 22..24 PUSH2 2      (loop)
+    code.push(0x56u8) // 25    JUMP
+    code.push(0x5bu8) // 26    JUMPDEST       (end)
+    code.push(0x50u8) // 27    POP
+    code.push(0x00u8) // 28    STOP
+    code
+}
+
+priv fn par_synth_fund() -> blood_u256.U256 {
+    blood_u256.shl(blood_u256.U256.from_u64(1u64), blood_u256.U256.from_u64(100u64))
+}
+
+priv fn par_synth_tx(
+    sender: monocyte.Address,
+    to: monocyte.Address,
+    nonce: u64,
+) -> monocyte.TxEnv {
+    monocyte.TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(to),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 30_000_000u64,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce,
+        access_list: Vec.new<monocyte.AccessListItem>(),
+        blob_hashes: Vec.new<monocyte.B256>(),
+        auth_list: Vec.new<monocyte.Authorization>(),
+    }
+}
+
+/// `n` fully independent heavy txs: sender `0x1000+i` -> contract `0x100000+i`,
+/// each running the `iters`-SSTORE loop on its own storage.
+pub fn par_build_synth(n: u64, iters: u64) -> ParSynthCase {
+    let block: monocyte.BlockEnv = monocyte.BlockEnv.default()
+    let base: monocyte.WorldState = monocyte.WorldState.new()
+    let code: Vec<u8> = par_synth_bytecode(iters)
+    let fund: blood_u256.U256 = par_synth_fund()
+    let txs: Vec<monocyte.TxEnv> = Vec.with_capacity<monocyte.TxEnv>(n)
+    for i in 0..n {
+        let sender: monocyte.Address = monocyte.Address.from_u64(0x1000u64 + i)
+        let target: monocyte.Address = monocyte.Address.from_u64(0x100000u64 + i)
+        base.set_account(sender, fund, 0, [])
+        base.set_account(target, blood_u256.ZERO, 0, code)
+        txs.push(par_synth_tx(sender, target, 0))
+    }
+    ParSynthCase {
+        block: move block,
+        base: move base,
+        txs: move txs,
+    }
+}
+
+/// `n_indep` independent heavy txs followed by 2 conflicting txs (distinct senders
+/// writing the same slots 0..iters-1 of one shared contract): the second of the
+/// pair must be re-executed in commit, the rest have zero conflicts.
+priv fn par_build_synth_mixed(n_indep: u64, iters: u64) -> ParSynthCase {
+    let block: monocyte.BlockEnv = monocyte.BlockEnv.default()
+    let base: monocyte.WorldState = monocyte.WorldState.new()
+    let code: Vec<u8> = par_synth_bytecode(iters)
+    let fund: blood_u256.U256 = par_synth_fund()
+    let txs: Vec<monocyte.TxEnv> = Vec.with_capacity<monocyte.TxEnv>(n_indep + 2u64)
+    for i in 0..n_indep {
+        let sender: monocyte.Address = monocyte.Address.from_u64(0x1000u64 + i)
+        let target: monocyte.Address = monocyte.Address.from_u64(0x100000u64 + i)
+        base.set_account(sender, fund, 0, [])
+        base.set_account(target, blood_u256.ZERO, 0, code)
+        txs.push(par_synth_tx(sender, target, 0))
+    }
+    let shared: monocyte.Address = monocyte.Address.from_u64(0x9001u64)
+    let s1: monocyte.Address = monocyte.Address.from_u64(0x2001u64)
+    let s2: monocyte.Address = monocyte.Address.from_u64(0x2002u64)
+    base.set_account(shared, blood_u256.ZERO, 0, code)
+    base.set_account(s1, fund, 0, [])
+    base.set_account(s2, fund, 0, [])
+    txs.push(par_synth_tx(s1, shared, 0))
+    txs.push(par_synth_tx(s2, shared, 0))
+    ParSynthCase {
+        block: move block,
+        base: move base,
+        txs: move txs,
+    }
+}

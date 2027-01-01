@@ -1,0 +1,675 @@
+namespace cyte
+
+// =============================================================================
+// Network-free tests for cli/calltree.blood: call-frame tree reconstruction
+// from synthetic TraceStep sequences, human-readable/JSON formatting, event-log
+// decoders (real fixture logs + constructed ABI data), revert reason decoding
+// and the function selector table.
+// =============================================================================
+
+priv fn ct_addr(n: u64) -> monocyte.Address {
+    monocyte.Address.from_u64(n)
+}
+
+priv fn ct_addr_topic(n: u64) -> monocyte.B256 {
+    let a: monocyte.Address = monocyte.Address.from_u64(n)
+    monocyte.B256.from_u256(a.to_u256())
+}
+
+priv fn ct_topic(sig: str) -> monocyte.B256 {
+    let b: [u8] = sig
+    let h: [u8; 32] = monocyte.keccak256(b)
+    monocyte.B256.from_bytes32(h)
+}
+
+priv fn ct_word(v: u64) -> [u8; 32] {
+    blood_u256.U256.from_u64(v).to_be_bytes()
+}
+
+priv fn ct_log(topics: [monocyte.B256], data: [u8]) -> monocyte.Log {
+    let tv: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    for i in 0..topics.len() {
+        tv.push(topics[i])
+    }
+    let dv: Vec<u8> = Vec.new<u8>()
+    for i in 0..data.len() {
+        dv.push(data[i])
+    }
+    monocyte.Log {
+        address: monocyte.Address.from_u64(0xabec),
+        topics: tv,
+        data: dv,
+    }
+}
+
+priv fn ct_step(pc: u64, op: u8, gas: u64, depth: u64, addr: monocyte.Address) -> monocyte.TraceStep {
+    monocyte.TraceStep {
+        pc: pc,
+        opcode: op,
+        gas_remaining: gas,
+        stack_depth: 0,
+        top: .None,
+        mem_size: 0,
+        depth: depth,
+        address: addr,
+    }
+}
+
+priv fn ct_sel_matches(hex4: str, name: str, sig: str) -> bool {
+    let d: Vec<u8> = monocyte.hex_decode(hex4) ?? return false
+    match lookup_selector(d.view_of()) {
+        .Some(si) => si.name == name && si.signature == sig && si.selector == hex4
+        .None => false
+    }
+}
+
+// =============================================================================
+// Call-tree construction
+// =============================================================================
+
+test "calltree_t_root_only" {
+    let a: monocyte.Address = ct_addr(0xaa)
+    let tr: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    tr.push(ct_step(0, 0x60, 1000, 0, a))
+    tr.push(ct_step(1, 0x00, 980, 0, a))
+    let frames: Vec<CallFrameNode> = build_call_tree(tr.view_of())
+    assert frames.len() == 1
+    let f: CallFrameNode = frames[0]
+    assert f.index == 0
+    assert f.depth == 0
+    assert f.parent.is_none()
+    assert f.address == a
+    assert f.kind == "root"
+    assert f.entry_step == 0
+    assert f.exit_step == 1
+    assert f.steps == 2
+    assert f.gas_in == 1000
+    assert f.gas_out == 980
+    assert f.outcome == "ok"
+}
+
+test "calltree_t_call_child_return" {
+    let a: monocyte.Address = ct_addr(0xaa)
+    let b: monocyte.Address = ct_addr(0xbb)
+    let tr: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    tr.push(ct_step(0, 0x60, 1000, 0, a))
+    tr.push(ct_step(2, 0xf1, 990, 0, a))
+    tr.push(ct_step(0, 0x60, 500, 1, b))
+    tr.push(ct_step(1, 0xf3, 480, 1, b))
+    tr.push(ct_step(3, 0x00, 600, 0, a))
+    let frames: Vec<CallFrameNode> = build_call_tree(tr.view_of())
+    assert frames.len() == 2
+    let r: CallFrameNode = frames[0]
+    assert r.kind == "root"
+    assert r.parent.is_none()
+    assert r.entry_step == 0
+    assert r.exit_step == 4
+    assert r.steps == 3
+    assert r.gas_in == 1000
+    assert r.gas_out == 600
+    assert r.outcome == "ok"
+    let c: CallFrameNode = frames[1]
+    assert c.index == 1
+    assert c.depth == 1
+    assert c.parent == .Some(0u64)
+    assert c.address == b
+    assert c.kind == "call"
+    assert c.entry_step == 2
+    assert c.exit_step == 3
+    assert c.steps == 2
+    assert c.gas_in == 500
+    assert c.gas_out == 480
+    assert c.outcome == "ok"
+}
+
+test "calltree_t_child_revert" {
+    let a: monocyte.Address = ct_addr(0xaa)
+    let b: monocyte.Address = ct_addr(0xbb)
+    let tr: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    tr.push(ct_step(0, 0xf1, 900, 0, a))
+    tr.push(ct_step(0, 0x60, 400, 1, b))
+    tr.push(ct_step(1, 0xfd, 380, 1, b))
+    tr.push(ct_step(1, 0x00, 700, 0, a))
+    let frames: Vec<CallFrameNode> = build_call_tree(tr.view_of())
+    assert frames.len() == 2
+    assert frames[0].outcome == "ok"
+    assert frames[0].steps == 2
+    assert frames[0].exit_step == 3
+    assert frames[0].gas_out == 700
+    let c: CallFrameNode = frames[1]
+    assert c.kind == "call"
+    assert c.outcome == "revert"
+    assert c.entry_step == 1
+    assert c.exit_step == 2
+    assert c.steps == 2
+    assert c.gas_in == 400
+    assert c.gas_out == 380
+}
+
+test "calltree_t_nested_three_levels" {
+    let a: monocyte.Address = ct_addr(0xaa)
+    let b: monocyte.Address = ct_addr(0xbb)
+    let c: monocyte.Address = ct_addr(0xcc)
+    let tr: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    tr.push(ct_step(0, 0xf1, 1000, 0, a))
+    tr.push(ct_step(0, 0xfa, 800, 1, b))
+    tr.push(ct_step(0, 0x60, 300, 2, c))
+    tr.push(ct_step(1, 0xf3, 290, 2, c))
+    tr.push(ct_step(1, 0xf3, 600, 1, b))
+    tr.push(ct_step(1, 0x00, 500, 0, a))
+    let frames: Vec<CallFrameNode> = build_call_tree(tr.view_of())
+    assert frames.len() == 3
+    let r: CallFrameNode = frames[0]
+    assert r.entry_step == 0
+    assert r.exit_step == 5
+    assert r.steps == 2
+    assert r.gas_out == 500
+    let mid: CallFrameNode = frames[1]
+    assert mid.index == 1
+    assert mid.depth == 1
+    assert mid.parent == .Some(0u64)
+    assert mid.address == b
+    assert mid.kind == "call"
+    assert mid.entry_step == 1
+    assert mid.exit_step == 4
+    assert mid.steps == 2
+    assert mid.gas_in == 800
+    assert mid.gas_out == 600
+    assert mid.outcome == "ok"
+    let leaf: CallFrameNode = frames[2]
+    assert leaf.index == 2
+    assert leaf.depth == 2
+    assert leaf.parent == .Some(1u64)
+    assert leaf.address == c
+    assert leaf.kind == "staticcall"
+    assert leaf.entry_step == 2
+    assert leaf.exit_step == 3
+    assert leaf.steps == 2
+    assert leaf.gas_in == 300
+    assert leaf.gas_out == 290
+    assert leaf.outcome == "ok"
+}
+
+test "calltree_t_child_halt" {
+    let a: monocyte.Address = ct_addr(0xaa)
+    let b: monocyte.Address = ct_addr(0xbb)
+    let tr: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    tr.push(ct_step(0, 0xf1, 1000, 0, a))
+    tr.push(ct_step(0, 0x60, 50, 1, b))
+    tr.push(ct_step(1, 0xfe, 47, 1, b))
+    tr.push(ct_step(1, 0x60, 300, 0, a))
+    tr.push(ct_step(2, 0x00, 290, 0, a))
+    let frames: Vec<CallFrameNode> = build_call_tree(tr.view_of())
+    assert frames.len() == 2
+    let c: CallFrameNode = frames[1]
+    assert c.kind == "call"
+    assert c.outcome == "halt"
+    assert c.entry_step == 1
+    assert c.exit_step == 2
+    assert c.steps == 2
+    assert c.gas_out == 47
+    assert frames[0].outcome == "ok"
+    assert frames[0].steps == 3
+    assert frames[0].exit_step == 4
+
+    // Exceptional halt at an ordinary opcode (stack underflow / OOG) also -> halt.
+    let tr2: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    tr2.push(ct_step(0, 0xf1, 1000, 0, a))
+    tr2.push(ct_step(0, 0x01, 30, 1, b))
+    tr2.push(ct_step(1, 0x00, 500, 0, a))
+    let f2: Vec<CallFrameNode> = build_call_tree(tr2.view_of())
+    assert f2.len() == 2
+    assert f2[1].outcome == "halt"
+    assert f2[0].outcome == "ok"
+}
+
+test "calltree_t_call_kinds" {
+    let a: monocyte.Address = ct_addr(0xaa)
+    let b: monocyte.Address = ct_addr(0xbb)
+    let c: monocyte.Address = ct_addr(0xcc)
+    let tr: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    // DELEGATECALL keeps the caller's storage-context address.
+    tr.push(ct_step(0, 0xf4, 1000, 0, a))
+    tr.push(ct_step(0, 0x60, 900, 1, a))
+    tr.push(ct_step(1, 0x00, 890, 1, a))
+    // CREATE -> child address is the new contract.
+    tr.push(ct_step(1, 0xf0, 800, 0, a))
+    tr.push(ct_step(0, 0x60, 700, 1, b))
+    tr.push(ct_step(1, 0xf3, 690, 1, b))
+    // CREATE2
+    tr.push(ct_step(2, 0xf5, 600, 0, a))
+    tr.push(ct_step(0, 0x00, 500, 1, c))
+    // CALLCODE
+    tr.push(ct_step(3, 0xf2, 400, 0, a))
+    tr.push(ct_step(0, 0x00, 300, 1, a))
+    tr.push(ct_step(4, 0x00, 200, 0, a))
+    let frames: Vec<CallFrameNode> = build_call_tree(tr.view_of())
+    assert frames.len() == 5
+    assert frames[0].steps == 5
+    assert frames[0].exit_step == 10
+    let f1: CallFrameNode = frames[1]
+    assert f1.kind == "delegatecall"
+    assert f1.parent == .Some(0u64)
+    assert f1.address == a
+    assert f1.depth == 1
+    assert f1.entry_step == 1
+    assert f1.exit_step == 2
+    assert f1.steps == 2
+    let f2: CallFrameNode = frames[2]
+    assert f2.kind == "create"
+    assert f2.address == b
+    assert f2.entry_step == 4
+    assert f2.exit_step == 5
+    let f3: CallFrameNode = frames[3]
+    assert f3.kind == "create2"
+    assert f3.address == c
+    assert f3.entry_step == 7
+    assert f3.exit_step == 7
+    assert f3.steps == 1
+    let f4: CallFrameNode = frames[4]
+    assert f4.kind == "callcode"
+    assert f4.address == a
+    assert f4.entry_step == 9
+    assert f4.exit_step == 9
+    assert f4.steps == 1
+}
+
+// =============================================================================
+// Formatting
+// =============================================================================
+
+test "calltree_t_format_helpers_and_lines" {
+    assert format_u64_commas(0) == "0"
+    assert format_u64_commas(999) == "999"
+    assert format_u64_commas(1000) == "1,000"
+    assert format_u64_commas(539420) == "539,420"
+    assert format_u64_commas(1234567) == "1,234,567"
+
+    let addr: monocyte.Address = monocyte.Address.from_hex("0xd32e0000000000000000000000000000009fff58")?
+    assert short_address(addr) == "0xd32e…9fff58"
+
+    let empty_tr: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    let no_frames: Vec<CallFrameNode> = build_call_tree(empty_tr.view_of())
+    assert no_frames.len() == 0
+    let no_lines: Vec<str> = format_call_tree_lines(no_frames.view_of(), 120)
+    assert no_lines.len() == 1
+    assert no_lines[0] == "CALL TREE (0 frames)"
+    assert call_tree_json(no_frames.view_of()) == "[]"
+
+    let a: monocyte.Address = ct_addr(0xaa)
+    let b: monocyte.Address = ct_addr(0xbb)
+    let tr: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    tr.push(ct_step(0, 0xf1, 1000, 0, a))
+    tr.push(ct_step(0, 0x60, 500, 1, b))
+    tr.push(ct_step(1, 0xf3, 480, 1, b))
+    tr.push(ct_step(1, 0x00, 600, 0, a))
+    let frames: Vec<CallFrameNode> = build_call_tree_with_root(tr.view_of(), "revert")
+    assert frames.len() == 2
+    assert frames[0].outcome == "revert"
+    assert frames[1].outcome == "ok"
+
+    let lines: Vec<str> = format_call_tree_lines(frames.view_of(), 120)
+    assert lines.len() == 3
+    assert lines[0] == "CALL TREE (2 frames)"
+    assert lines[1] == "└─ [0] 0x0000…0000aa · 2 steps · gas 1,000 → 600 · REVERT"
+    assert lines[2] == "   └─ [1] 0x0000…0000bb (CALL) · 2 steps · gas 500 → 480"
+
+    let capped: Vec<str> = format_call_tree_lines(frames.view_of(), 1)
+    assert capped.len() == 3
+    assert capped[1] == "└─ [0] 0x0000…0000aa · 2 steps · gas 1,000 → 600 · REVERT"
+    assert capped[2] == "  … 1 more frames"
+
+    let j: str = call_tree_json(frames.view_of())
+    assert j == "[{\"index\":0,\"depth\":0,\"parent\":null,\"address\":\"0x00000000000000000000000000000000000000aa\",\"kind\":\"root\",\"entry_step\":0,\"exit_step\":3,\"steps\":2,\"gas_in\":1000,\"gas_out\":600,\"outcome\":\"revert\"},{\"index\":1,\"depth\":1,\"parent\":0,\"address\":\"0x00000000000000000000000000000000000000bb\",\"kind\":\"call\",\"entry_step\":1,\"exit_step\":2,\"steps\":2,\"gas_in\":500,\"gas_out\":480,\"outcome\":\"ok\"}]"
+}
+
+test "calltree_t_sibling_formatting" {
+    let a: monocyte.Address = ct_addr(0xaa)
+    let b: monocyte.Address = ct_addr(0xbb)
+    let c: monocyte.Address = ct_addr(0xcc)
+    let tr: Vec<monocyte.TraceStep> = Vec.new<monocyte.TraceStep>()
+    tr.push(ct_step(0, 0xf1, 1000, 0, a))
+    tr.push(ct_step(0, 0x60, 500, 1, b))
+    tr.push(ct_step(1, 0xf3, 490, 1, b))
+    tr.push(ct_step(1, 0xf1, 800, 0, a))
+    tr.push(ct_step(0, 0x60, 400, 1, c))
+    tr.push(ct_step(1, 0xfd, 390, 1, c))
+    tr.push(ct_step(2, 0x00, 600, 0, a))
+    let frames: Vec<CallFrameNode> = build_call_tree(tr.view_of())
+    assert frames.len() == 3
+    assert frames[0].steps == 3
+    assert frames[0].exit_step == 6
+    assert frames[2].outcome == "revert"
+    let lines: Vec<str> = format_call_tree_lines(frames.view_of(), 120)
+    assert lines.len() == 4
+    assert lines[1] == "└─ [0] 0x0000…0000aa · 3 steps · gas 1,000 → 600"
+    assert lines[2] == "   ├─ [1] 0x0000…0000bb (CALL) · 2 steps · gas 500 → 490"
+    assert lines[3] == "   └─ [2] 0x0000…0000cc (CALL) · 2 steps · gas 400 → 390 · REVERT"
+}
+
+// =============================================================================
+// Event-log decoders
+// =============================================================================
+
+test "calltree_t_decode_transfer_fixture" {
+    // Real Transfer log from cli/fixtures/receipt_dex_swap.json (log index 1).
+    let topics: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    topics.push(monocyte.B256.from_hex("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef")?)
+    topics.push(monocyte.B256.from_hex("0x0000000000000000000000009d1c7a732b0e906ef1dda79d8409579ba2d1d83d")?)
+    topics.push(monocyte.B256.from_hex("0x000000000000000000000000188d586ddcf52439676ca21a244753fa19f9ea8e")?)
+    let data: Vec<u8> = monocyte.hex_decode("0x0000000000000000000000000000000000000000000000000799f5ecab95145d")?
+    let log: monocyte.Log = ct_log(topics, data)
+    let dec_opt: Option<LogDecode> = decode_log(3, log)
+    match dec_opt {
+        .Some(d) => {
+            assert d.index == 3
+            assert d.kind == "Transfer"
+            assert d.text == "Transfer(from 0x9d1c7a732b0e906ef1dda79d8409579ba2d1d83d, to 0x188d586ddcf52439676ca21a244753fa19f9ea8e, value 547739226541986909)"
+        }
+        .None => assert false
+    }
+}
+
+test "calltree_t_decode_usdc_auth_fixture" {
+    // Real AuthorizationUsed log from cli/fixtures/receipt_usdc_auth.json.
+    let topics: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    topics.push(monocyte.B256.from_hex("0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5")?)
+    topics.push(monocyte.B256.from_hex("0x000000000000000000000000a2e8d7ba5dc2718711e5b0c9f46b3db3787e4787")?)
+    topics.push(monocyte.B256.from_hex("0x97cd01fbaab5d2abb5e039832feabdf6f176a11a16f0dc361977bca8b1836b45")?)
+    let data: Vec<u8> = Vec.new<u8>()
+    let log: monocyte.Log = ct_log(topics, data)
+    match decode_log(0, log) {
+        .Some(d) => {
+            assert d.kind == "AuthorizationUsed"
+            assert d.text == "AuthorizationUsed(authorizer 0xa2e8d7ba5dc2718711e5b0c9f46b3db3787e4787, nonce 0x97cd01fbaab5d2abb5e039832feabdf6f176a11a16f0dc361977bca8b1836b45)"
+        }
+        .None => assert false
+    }
+
+    // Real Transfer log (value 100) from the same receipt.
+    let topics2: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    topics2.push(monocyte.B256.from_hex("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef")?)
+    topics2.push(monocyte.B256.from_hex("0x000000000000000000000000a2e8d7ba5dc2718711e5b0c9f46b3db3787e4787")?)
+    topics2.push(monocyte.B256.from_hex("0x0000000000000000000000001995159c8d4df2268a17c0169a80f0e7d11a7424")?)
+    let data2: Vec<u8> = monocyte.hex_decode("0x0000000000000000000000000000000000000000000000000000000000000064")?
+    match decode_log(1, ct_log(topics2, data2)) {
+        .Some(d) => {
+            assert d.kind == "Transfer"
+            assert d.text == "Transfer(from 0xa2e8d7ba5dc2718711e5b0c9f46b3db3787e4787, to 0x1995159c8d4df2268a17c0169a80f0e7d11a7424, value 100)"
+        }
+        .None => assert false
+    }
+}
+
+test "calltree_t_decode_constructed_weth_sync_swap" {
+    // Deposit(address indexed dst, uint256 wad)
+    let td: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    td.push(ct_topic("Deposit(address,uint256)"))
+    td.push(ct_addr_topic(0x1234))
+    let dd: Vec<u8> = Vec.new<u8>()
+    dd.push_bytes(ct_word(1000000000000000000))
+    match decode_log(0, ct_log(td, dd)) {
+        .Some(d) => {
+            assert d.kind == "Deposit"
+            assert d.text == "Deposit(dst 0x0000000000000000000000000000000000001234, wad 1000000000000000000)"
+        }
+        .None => assert false
+    }
+
+    // Sync(uint112,uint112) — no indexed topics.
+    let ts: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    ts.push(ct_topic("Sync(uint112,uint112)"))
+    let ds: Vec<u8> = Vec.new<u8>()
+    ds.push_bytes(ct_word(111))
+    ds.push_bytes(ct_word(222))
+    match decode_log(0, ct_log(ts, ds)) {
+        .Some(d) => {
+            assert d.kind == "Sync"
+            assert d.text == "Sync(reserve0 111, reserve1 222)"
+        }
+        .None => assert false
+    }
+
+    // Uniswap V2 Swap(address indexed sender, uint256 x4, address indexed to)
+    let tv2: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    tv2.push(ct_topic("Swap(address,uint256,uint256,uint256,uint256,address)"))
+    tv2.push(ct_addr_topic(0x1111))
+    tv2.push(ct_addr_topic(0x2222))
+    let dv2: Vec<u8> = Vec.new<u8>()
+    dv2.push_bytes(ct_word(10))
+    dv2.push_bytes(ct_word(20))
+    dv2.push_bytes(ct_word(30))
+    dv2.push_bytes(ct_word(40))
+    match decode_log(0, ct_log(tv2, dv2)) {
+        .Some(d) => {
+            assert d.kind == "SwapV2"
+            assert d.text == "Swap(sender 0x0000000000000000000000000000000000001111, to 0x0000000000000000000000000000000000002222, amount0In 10, amount1In 20, amount0Out 30, amount1Out 40)"
+        }
+        .None => assert false
+    }
+}
+
+test "calltree_t_decode_constructed_v3_and_erc1155" {
+    // Uniswap V3 Swap with negative int256 amounts and negative tick.
+    let tv3: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    tv3.push(ct_topic("Swap(address,address,int256,int256,uint160,uint128,int24)"))
+    tv3.push(ct_addr_topic(0x1111))
+    tv3.push(ct_addr_topic(0x2222))
+    let dv3: Vec<u8> = Vec.new<u8>()
+    let neg5: blood_u256.U256 = blood_u256.wrapping_sub(blood_u256.ZERO, blood_u256.U256.from_u64(5))
+    let neg1: blood_u256.U256 = blood_u256.wrapping_sub(blood_u256.ZERO, blood_u256.ONE)
+    dv3.push_bytes(neg5.to_be_bytes())
+    dv3.push_bytes(ct_word(7))
+    dv3.push_bytes(ct_word(100))
+    dv3.push_bytes(ct_word(200))
+    dv3.push_bytes(neg1.to_be_bytes())
+    match decode_log(0, ct_log(tv3, dv3)) {
+        .Some(d) => {
+            assert d.kind == "SwapV3"
+            assert d.text == "Swap(sender 0x0000000000000000000000000000000000001111, recipient 0x0000000000000000000000000000000000002222, amount0 -5, amount1 7, sqrtPriceX96 100, liquidity 200, tick -1)"
+        }
+        .None => assert false
+    }
+
+    // TransferSingle(operator, from, to, id, value)
+    let tsg: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    tsg.push(ct_topic("TransferSingle(address,address,address,uint256,uint256)"))
+    tsg.push(ct_addr_topic(0x1111))
+    tsg.push(ct_addr_topic(0x2222))
+    tsg.push(ct_addr_topic(0x3333))
+    let dsg: Vec<u8> = Vec.new<u8>()
+    dsg.push_bytes(ct_word(7))
+    dsg.push_bytes(ct_word(42))
+    match decode_log(0, ct_log(tsg, dsg)) {
+        .Some(d) => {
+            assert d.kind == "TransferSingle"
+            assert d.text == "TransferSingle(operator 0x0000000000000000000000000000000000001111, from 0x0000000000000000000000000000000000002222, to 0x0000000000000000000000000000000000003333, id 7, value 42)"
+        }
+        .None => assert false
+    }
+
+    // TransferBatch(operator, from, to, uint256[] ids, uint256[] values)
+    let tb: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    tb.push(ct_topic("TransferBatch(address,address,address,uint256[],uint256[])"))
+    tb.push(ct_addr_topic(0x1111))
+    tb.push(ct_addr_topic(0x2222))
+    tb.push(ct_addr_topic(0x3333))
+    let db: Vec<u8> = Vec.new<u8>()
+    db.push_bytes(ct_word(0x40))
+    db.push_bytes(ct_word(0xa0))
+    db.push_bytes(ct_word(2))
+    db.push_bytes(ct_word(11))
+    db.push_bytes(ct_word(22))
+    db.push_bytes(ct_word(1))
+    db.push_bytes(ct_word(33))
+    match decode_log(0, ct_log(tb, db)) {
+        .Some(d) => {
+            assert d.kind == "TransferBatch"
+            assert d.text == "TransferBatch(operator 0x0000000000000000000000000000000000001111, from 0x0000000000000000000000000000000000002222, to 0x0000000000000000000000000000000000003333, ids [11, 22], values [33])"
+        }
+        .None => assert false
+    }
+
+    // ApprovalForAll(owner, operator, approved)
+    let ta: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    ta.push(ct_topic("ApprovalForAll(address,address,bool)"))
+    ta.push(ct_addr_topic(0x1111))
+    ta.push(ct_addr_topic(0x2222))
+    let da: Vec<u8> = Vec.new<u8>()
+    da.push_bytes(ct_word(1))
+    match decode_log(0, ct_log(ta, da)) {
+        .Some(d) => {
+            assert d.kind == "ApprovalForAll"
+            assert d.text == "ApprovalForAll(owner 0x0000000000000000000000000000000000001111, operator 0x0000000000000000000000000000000000002222, approved true)"
+        }
+        .None => assert false
+    }
+}
+
+test "calltree_t_decode_ownership_paused_and_unknown" {
+    // OwnershipTransferred(previousOwner, newOwner) — both indexed.
+    let to: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    to.push(ct_topic("OwnershipTransferred(address,address)"))
+    to.push(ct_addr_topic(0x1111))
+    to.push(ct_addr_topic(0x2222))
+    match decode_log(0, ct_log(to, Vec.new<u8>())) {
+        .Some(d) => {
+            assert d.kind == "OwnershipTransferred"
+            assert d.text == "OwnershipTransferred(previousOwner 0x0000000000000000000000000000000000001111, newOwner 0x0000000000000000000000000000000000002222)"
+        }
+        .None => assert false
+    }
+
+    // Paused(address) — non-indexed account in data word 0.
+    let tp: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    tp.push(ct_topic("Paused(address)"))
+    let dp: Vec<u8> = Vec.new<u8>()
+    dp.push_bytes(ct_word(0x3333))
+    match decode_log(0, ct_log(tp, dp)) {
+        .Some(d) => {
+            assert d.kind == "Paused"
+            assert d.text == "Paused(account 0x0000000000000000000000000000000000003333)"
+        }
+        .None => assert false
+    }
+
+    // Unknown topic0 -> None (raw line only).
+    let tu: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    tu.push(monocyte.B256.from_hex("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")?)
+    match decode_log(0, ct_log(tu, Vec.new<u8>())) {
+        .Some(_) => assert false
+        .None => { }
+    }
+}
+
+// =============================================================================
+// Revert reason decoder
+// =============================================================================
+
+test "calltree_t_decode_revert_reason" {
+    // Error("insufficient balance")
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_bytes(monocyte.hex_decode("0x08c379a0")?)
+    out.push_bytes(ct_word(0x20))
+    out.push_bytes(ct_word(20))
+    let msg: str = "insufficient balance"
+    let mb: [u8] = msg
+    assert mb.len() == 20
+    out.push_bytes(mb)
+    for _ in 0..12 {
+        out.push(0u8)
+    }
+    let rd: RevertDecode = decode_revert_reason(out.view_of())
+    assert rd.kind == "error"
+    assert rd.text == "Error(\"insufficient balance\")"
+
+    // Panic(0x11: arithmetic overflow or underflow)
+    let p: Vec<u8> = Vec.new<u8>()
+    p.push_bytes(monocyte.hex_decode("0x4e487b71")?)
+    p.push_bytes(ct_word(0x11))
+    let rp: RevertDecode = decode_revert_reason(p.view_of())
+    assert rp.kind == "panic"
+    assert rp.text == "Panic(0x11: arithmetic overflow or underflow)"
+
+    // Panic(0x12: division or modulo by zero)
+    let p12: Vec<u8> = Vec.new<u8>()
+    p12.push_bytes(monocyte.hex_decode("0x4e487b71")?)
+    p12.push_bytes(ct_word(0x12))
+    let rp12: RevertDecode = decode_revert_reason(p12.view_of())
+    assert rp12.kind == "panic"
+    assert rp12.text == "Panic(0x12: division or modulo by zero)"
+
+    // Unknown panic code.
+    let p2: Vec<u8> = Vec.new<u8>()
+    p2.push_bytes(monocyte.hex_decode("0x4e487b71")?)
+    p2.push_bytes(ct_word(0x99))
+    let rp2: RevertDecode = decode_revert_reason(p2.view_of())
+    assert rp2.kind == "panic"
+    assert rp2.text == "Panic(0x99)"
+
+    // Raw custom error (<= 68 bytes: full hex).
+    let raw: Vec<u8> = monocyte.hex_decode("0xdeadbeef0000000000000000000000000000000000000000000000000000000000000001")?
+    let rr: RevertDecode = decode_revert_reason(raw.view_of())
+    assert rr.kind == "raw"
+    assert rr.text == "0xdeadbeef0000000000000000000000000000000000000000000000000000000000000001"
+
+    // Long raw revert output is truncated with byte count.
+    let big: Vec<u8> = Vec.new<u8>()
+    for _ in 0..80 {
+        big.push(0xaau8)
+    }
+    let rb: RevertDecode = decode_revert_reason(big.view_of())
+    assert rb.kind == "raw"
+    assert rpc_contains(rb.text, "(80 bytes)")
+    assert rb.text.starts_with("0xaaaaaaaa")
+
+    // Empty revert data.
+    let empty: Vec<u8> = Vec.new<u8>()
+    let re: RevertDecode = decode_revert_reason(empty.view_of())
+    assert re.kind == "empty"
+    assert re.text == ""
+}
+
+// =============================================================================
+// Selector table
+// =============================================================================
+
+test "calltree_t_selector_lookup" {
+    assert ct_sel_matches("0xa9059cbb", "transfer", "transfer(address,uint256)")
+    assert ct_sel_matches("0x23b872dd", "transferFrom", "transferFrom(address,address,uint256)")
+    assert ct_sel_matches("0x095ea7b3", "approve", "approve(address,uint256)")
+    assert ct_sel_matches("0xdd62ed3e", "allowance", "allowance(address,address)")
+    assert ct_sel_matches("0x70a08231", "balanceOf", "balanceOf(address)")
+    assert ct_sel_matches("0x18160ddd", "totalSupply", "totalSupply()")
+    assert ct_sel_matches("0x313ce567", "decimals", "decimals()")
+    assert ct_sel_matches("0xa22cb465", "setApprovalForAll", "setApprovalForAll(address,bool)")
+    assert ct_sel_matches("0x42842e0e", "safeTransferFrom", "safeTransferFrom(address,address,uint256)")
+    assert ct_sel_matches("0x6352211e", "ownerOf", "ownerOf(uint256)")
+    assert ct_sel_matches("0xe3ee160e", "transferWithAuthorization", "transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,uint8,bytes32,bytes32)")
+    assert ct_sel_matches("0x38ed1739", "swapExactTokensForTokens", "swapExactTokensForTokens(uint256,uint256,address[],address,uint256)")
+    assert ct_sel_matches("0x7ff36ab5", "swapExactETHForTokens", "swapExactETHForTokens(uint256,address[],address,uint256)")
+    assert ct_sel_matches("0x18cbafe5", "swapExactTokensForETH", "swapExactTokensForETH(uint256,uint256,address[],address,uint256)")
+    assert ct_sel_matches("0x022c0d9f", "swap", "swap(uint256,uint256,address,bytes)")
+    assert ct_sel_matches("0x128acb08", "swap", "swap(address,bool,int256,uint160,bytes)")
+    assert ct_sel_matches("0x414bf389", "exactInputSingle", "exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))")
+    assert ct_sel_matches("0xd0e30db0", "deposit", "deposit()")
+    assert ct_sel_matches("0x2e1a7d4d", "withdraw", "withdraw(uint256)")
+
+    // Unknown selector.
+    let unk: Vec<u8> = monocyte.hex_decode("0xdeadbeef")?
+    match lookup_selector(unk.view_of()) {
+        .Some(_) => assert false
+        .None => { }
+    }
+    assert selector_hex(unk.view_of()) == "0xdeadbeef"
+
+    // Calldata shorter than 4 bytes -> no selector, no lookup.
+    let short: Vec<u8> = monocyte.hex_decode("0xa905")?
+    assert selector_hex(short.view_of()) == ""
+    match lookup_selector(short.view_of()) {
+        .Some(_) => assert false
+        .None => { }
+    }
+    let none: Vec<u8> = Vec.new<u8>()
+    assert selector_hex(none.view_of()) == ""
+}

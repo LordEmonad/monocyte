@@ -1,0 +1,570 @@
+namespace monocyte_wasm
+
+// =============================================================================
+// monad_simulate_json — JSON simulation API tests
+// =============================================================================
+
+priv fn jt_buf_str(buf: [u8], len: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len.to_u64())
+    for i in 0..len.to_u64() {
+        b.push_byte(buf[i])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn jt_has(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0 {
+        return true
+    }
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen
+    for i in 0..(limit + 1) {
+        let matched: bool = for j in 0..nlen {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn jt_count(haystack: str, needle: str) -> u64 {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0 {
+        return 0
+    }
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return 0
+    }
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + nlen <= hlen {
+        let matched: bool = for j in 0..nlen {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            count += 1
+            i += nlen
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+priv fn jt_sim(req_s: str, mut out: [u8], mut out_len: u32) -> u32 {
+    let req: [u8] = req_s
+    simulate_json_impl(req, mut out, mut out_len)
+}
+
+priv fn jt_out(req_s: str) -> str {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let n: u32 = 0u32
+    let st: u32 = jt_sim(req_s, mut buf, mut n)
+    if st == WASM_STATUS_SUCCESS || st == WASM_STATUS_BAD_REQUEST {
+        return jt_buf_str(buf, n)
+    }
+    ""
+}
+
+test "wasm_json_sload_page_pricing" {
+    // Single cold SLOAD: Monad 8,100 + PUSH1 3 = 8,103; Cancun 2,100 + 3 = 2,103.
+    let m: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x600054\",\"gas\":100000}")
+    assert jt_has(m, "\"ok\":true")
+    assert jt_has(m, "\"status\":\"success\"")
+    assert jt_has(m, "\"gas_used\":8103,")
+    assert jt_has(m, "\"gas_refunded\":0,")
+    assert jt_has(m, "\"output\":\"0x\"")
+    assert jt_has(m, "\"logs\":[]}")
+    assert !jt_has(m, "\"steps\"")
+    assert !jt_has(m, "\"halt_reason\"")
+
+    let c: str = jt_out("{\"spec\":\"cancun\",\"code\":\"0x600054\",\"gas\":100000}")
+    assert jt_has(c, "\"ok\":true")
+    assert jt_has(c, "\"gas_used\":2103,")
+
+    // Default spec is "monad" when omitted; gas may be given as a hex string.
+    let d: str = jt_out("{\"code\":\"0x600054\",\"gas\":\"0x186a0\"}")
+    assert jt_has(d, "\"gas_used\":8103,")
+
+    // Slots 0, 1 (same 128-slot page on Monad) then 200 (new page): 8,100 + 100 + 8,100 + 15 = 16,315.
+    let m3: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x600054506001545060c85450\",\"gas\":100000}")
+    assert jt_has(m3, "\"gas_used\":16315,")
+    // Cancun: 2,100 x 3 + 15 = 6,315.
+    let c3: str = jt_out("{\"spec\":\"cancun\",\"code\":\"0x600054506001545060c85450\",\"gas\":100000}")
+    assert jt_has(c3, "\"gas_used\":6315,")
+}
+
+test "wasm_json_sstore_page_sequence_and_storage" {
+    // Fresh slot 0 then fresh slot 1 in the same page: 27,906 + 17,100 + 6 = 45,012.
+    let a: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x60016000556002600155\",\"gas\":100000}")
+    assert jt_has(a, "\"status\":\"success\"")
+    assert jt_has(a, "\"gas_used\":45012,")
+
+    // Preseeded slot 0 = 0x2a, overwritten with 7: 100 + 8,000 + 2,800 + 6 = 10,906.
+    let b: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x6007600055\",\"gas\":100000,\"storage\":{\"0x0\":\"0x2a\"}}")
+    assert jt_has(b, "\"gas_used\":10906,")
+    // Same with a decimal storage value.
+    let b2: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x6007600055\",\"gas\":100000,\"storage\":{\"0x00\":\"42\"}}")
+    assert jt_has(b2, "\"gas_used\":10906,")
+    // Cancun overwrite of a non-zero cold slot: 2,100 + 2,900 + 6 = 5,006.
+    let c: str = jt_out("{\"spec\":\"cancun\",\"code\":\"0x6007600055\",\"gas\":100000,\"storage\":{\"0x0\":\"0x2a\"}}")
+    assert jt_has(c, "\"gas_used\":5006,")
+
+    // No-op SSTORE 0 -> 0 on a cold page: 100 + 8,000 + 6 = 8,106 on Monad.
+    let n: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x6000600055\",\"gas\":100000}")
+    assert jt_has(n, "\"gas_used\":8106,")
+}
+
+test "wasm_json_clz_memory_keccak" {
+    // CLZ(1) = 255 on Monad: 20 gas, output 0x…00ff.
+    let m: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x60011e60005260206000f3\",\"gas\":100000}")
+    assert jt_has(m, "\"status\":\"success\"")
+    assert jt_has(m, "\"gas_used\":20,")
+    assert jt_has(m, "\"output\":\"0x00000000000000000000000000000000000000000000000000000000000000ff\"")
+
+    // 0x1E is an invalid opcode on Cancun: halt consumes the whole frame gas.
+    let c: str = jt_out("{\"spec\":\"cancun\",\"code\":\"0x60011e60005260206000f3\",\"gas\":100000}")
+    assert jt_has(c, "\"ok\":true")
+    assert jt_has(c, "\"status\":\"halt\"")
+    assert jt_has(c, "\"halt_reason\":\"InvalidOpcode\"")
+    assert jt_has(c, "\"gas_used\":100000,")
+    assert jt_has(c, "\"output\":\"0x\"")
+
+    // Memory reaching 256 words: Monad 128 expansion gas (137 total) vs Cancun 896 (905 total).
+    let mm: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x6001611fe052\",\"gas\":100000}")
+    assert jt_has(mm, "\"gas_used\":137,")
+    let mc: str = jt_out("{\"spec\":\"cancun\",\"code\":\"0x6001611fe052\",\"gas\":100000}")
+    assert jt_has(mc, "\"gas_used\":905,")
+
+    // Keccak256(32-byte 0x2a) sanity: same hash on both specs; Monad saves the 3 gas memory charge.
+    let km: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x602a600052602060002060005260206000f3\",\"gas\":100000}")
+    assert jt_has(km, "\"gas_used\":63,")
+    assert jt_has(km, "\"output\":\"0xbeced09521047d05b8960b7e7bcc1d1292cf3e4b2a6b63f48335cbde5f7545d2\"")
+    let kc: str = jt_out("{\"spec\":\"cancun\",\"code\":\"0x602a600052602060002060005260206000f3\",\"gas\":100000}")
+    assert jt_has(kc, "\"gas_used\":66,")
+    assert jt_has(kc, "\"output\":\"0xbeced09521047d05b8960b7e7bcc1d1292cf3e4b2a6b63f48335cbde5f7545d2\"")
+}
+
+test "wasm_json_calldata_revert_logs" {
+    // CALLDATALOAD(0) -> MSTORE -> RETURN 32 bytes.
+    let cd: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x60003560005260206000f3\",\"calldata\":\"0x000000000000000000000000000000000000000000000000000000000000002a\",\"gas\":100000}")
+    assert jt_has(cd, "\"status\":\"success\"")
+    assert jt_has(cd, "\"output\":\"0x000000000000000000000000000000000000000000000000000000000000002a\"")
+
+    // REVERT with 1 byte of output: ok:true, status revert, output preserved.
+    let rv: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x60ab5f5360015ffd\",\"gas\":100000}")
+    assert jt_has(rv, "\"ok\":true")
+    assert jt_has(rv, "\"status\":\"revert\"")
+    assert jt_has(rv, "\"output\":\"0xab\"")
+    assert !jt_has(rv, "\"halt_reason\"")
+
+    // LOG1 with topic 0x2a and 4-byte data 0xdeadbeef emitted by the synthetic target 0x…0042.
+    let lg: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x63deadbeef600052602a6004601ca100\",\"gas\":100000}")
+    assert jt_has(lg, "\"status\":\"success\"")
+    assert jt_has(lg, "\"logs\":[{\"address\":\"0x0000000000000000000000000000000000000042\",\"topics\":[\"0x000000000000000000000000000000000000000000000000000000000000002a\"],\"data\":\"0xdeadbeef\"}]}")
+    let lgc: str = jt_out("{\"spec\":\"cancun\",\"code\":\"0x63deadbeef600052602a6004601ca100\",\"gas\":100000}")
+    assert jt_has(lgc, "\"data\":\"0xdeadbeef\"")
+}
+
+test "wasm_json_trace_steps" {
+    // trace:false -> no steps key; trace:true -> SLOAD sequence records 9 steps.
+    let tr: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x600054506001545060c85450\",\"gas\":100000,\"trace\":true}")
+    assert jt_has(tr, "\"gas_used\":16315,")
+    assert jt_has(tr, "\"steps\":[")
+    assert jt_count(tr, "\"pc\":") == 9
+    assert jt_has(tr, "{\"pc\":0,\"op\":\"PUSH1\",\"gas_remaining\":100000,\"depth\":0,\"stack_depth\":0,\"mem_size\":0,\"top\":null}")
+    assert jt_has(tr, "{\"pc\":2,\"op\":\"SLOAD\",\"gas_remaining\":99997,\"depth\":0,\"stack_depth\":1,\"mem_size\":0,\"top\":\"0x0000000000000000000000000000000000000000000000000000000000000000\"}")
+    assert jt_has(tr, "{\"pc\":10,\"op\":\"SLOAD\",\"gas_remaining\":91787,\"depth\":0,\"stack_depth\":1,\"mem_size\":0,\"top\":\"0x00000000000000000000000000000000000000000000000000000000000000c8\"}")
+
+    // Unknown opcode is recorded (before halting) with a hex mnemonic.
+    let unk: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x1f\",\"gas\":100000,\"trace\":true}")
+    assert jt_has(unk, "\"status\":\"halt\"")
+    assert jt_has(unk, "\"halt_reason\":\"InvalidOpcode\"")
+    assert jt_has(unk, "\"steps\":[{\"pc\":0,\"op\":\"0x1f\",\"gas_remaining\":100000,\"depth\":0,\"stack_depth\":0,\"mem_size\":0,\"top\":null}]")
+
+    // Trace off: same code, no steps array.
+    let off: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x600054506001545060c85450\",\"gas\":100000,\"trace\":false}")
+    assert !jt_has(off, "\"steps\"")
+}
+
+test "wasm_json_tx_mode_simulate" {
+    // Two fresh SSTOREs as a transaction: 21,000 + 45,012 = 66,012 (Monad), 21,000 + 44,212 = 65,212 (Cancun).
+    let txm: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x60016000556002600155\",\"accounts\":[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"balance\":\"0xde0b6b3a7640000\"}],\"tx\":{\"from\":\"0x00000000000000000000000000000000000000aa\",\"to\":\"0x0000000000000000000000000000000000000042\",\"gas\":100000,\"gasPrice\":\"0x0\"},\"trace\":true}")
+    assert jt_has(txm, "\"ok\":true")
+    assert jt_has(txm, "\"status\":\"success\"")
+    assert jt_has(txm, "\"gas_used\":66012,")
+    assert jt_has(txm, "\"steps\":[")
+    assert jt_count(txm, "\"pc\":") == 6
+    assert jt_has(txm, "{\"pc\":0,\"op\":\"PUSH1\",\"gas_remaining\":79000,\"depth\":0,\"stack_depth\":0,\"mem_size\":0,\"top\":null}")
+    assert jt_has(txm, "{\"pc\":4,\"op\":\"SSTORE\",\"gas_remaining\":78994,\"depth\":0,\"stack_depth\":2,\"mem_size\":0,\"top\":\"0x0000000000000000000000000000000000000000000000000000000000000000\"}")
+    assert !jt_has(txm, "\"tx_invalid\"")
+
+    let txc: str = jt_out("{\"spec\":\"cancun\",\"code\":\"0x60016000556002600155\",\"accounts\":[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"balance\":\"0xde0b6b3a7640000\"}],\"tx\":{\"from\":\"0x00000000000000000000000000000000000000aa\",\"to\":\"0x0000000000000000000000000000000000000042\",\"gas\":100000}}")
+    assert jt_has(txc, "\"gas_used\":65212,")
+
+    // Preseeded slot overwrite via transaction: 21,000 + 10,906 = 31,906 (matches anvil probe).
+    let txp: str = jt_out("{\"spec\":\"monad\",\"code\":\"0x6007600055\",\"storage\":{\"0x0\":\"0x2a\"},\"accounts\":[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"balance\":\"1000000000000000000\"}],\"tx\":{\"from\":\"0x00000000000000000000000000000000000000aa\",\"to\":\"0x0000000000000000000000000000000000000042\",\"gas\":50000}}")
+    assert jt_has(txp, "\"gas_used\":31906,")
+
+    // Code supplied through the target account (no top-level "code"): 21,000 + 27,906 = 48,906.
+    let txa: str = jt_out("{\"spec\":\"monad\",\"accounts\":[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"balance\":\"0xde0b6b3a7640000\"},{\"address\":\"0x0000000000000000000000000000000000000042\",\"balance\":\"0x0\",\"nonce\":0,\"code\":\"0x6001600055\"}],\"tx\":{\"from\":\"0x00000000000000000000000000000000000000aa\",\"to\":\"0x0000000000000000000000000000000000000042\",\"gas\":100000}}")
+    assert jt_has(txa, "\"gas_used\":48906,")
+
+    // Pure value transfer: 21,000 gas, success.
+    let txv: str = jt_out("{\"spec\":\"monad\",\"accounts\":[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"balance\":\"0xde0b6b3a7640000\"},{\"address\":\"0x00000000000000000000000000000000000000bb\",\"balance\":\"0x0\"}],\"tx\":{\"from\":\"0x00000000000000000000000000000000000000aa\",\"to\":\"0x00000000000000000000000000000000000000bb\",\"value\":\"0x10\",\"gas\":21000}}")
+    assert jt_has(txv, "\"status\":\"success\"")
+    assert jt_has(txv, "\"gas_used\":21000,")
+
+    // Insufficient sender balance for the fee -> tx rejected as invalid (tx_invalid + InvalidTransaction).
+    // Monad validity only checks balance >= gas_limit * effective_gas_price, so gasPrice is set
+    // to 1 gwei (21,000 * 1 gwei > 0 wei balance). With a zero gas price the tx would be valid and
+    // the 0x10 value transfer would fail during execution instead.
+    let txb: str = jt_out("{\"spec\":\"monad\",\"accounts\":[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"balance\":\"0x0\"}],\"tx\":{\"from\":\"0x00000000000000000000000000000000000000aa\",\"to\":\"0x00000000000000000000000000000000000000bb\",\"value\":\"0x10\",\"gas\":21000,\"gasPrice\":\"0x3b9aca00\"}}")
+    assert jt_has(txb, "\"ok\":true")
+    assert jt_has(txb, "\"status\":\"halt\"")
+    assert jt_has(txb, "\"halt_reason\":\"InvalidTransaction\"")
+    assert jt_has(txb, "\"tx_invalid\":true")
+    assert jt_has(txb, "\"gas_used\":0,")
+}
+
+test "wasm_json_gas_default_and_cap" {
+    // Infinite loop `JUMPDEST PUSH1 0 JUMP` burns the whole gas limit.
+    // Missing gas -> default 1,000,000; huge gas -> capped at 30,000,000.
+    let d: str = jt_out("{\"code\":\"0x5b600056\"}")
+    assert jt_has(d, "\"status\":\"halt\"")
+    assert jt_has(d, "\"halt_reason\":\"OutOfGas\"")
+    assert jt_has(d, "\"gas_used\":1000000,")
+
+    let cap: str = jt_out("{\"code\":\"0x5b600056\",\"gas\":999999999999}")
+    assert jt_has(cap, "\"halt_reason\":\"OutOfGas\"")
+    assert jt_has(cap, "\"gas_used\":30000000,")
+}
+
+test "wasm_json_invalid_requests" {
+    // Malformed JSON.
+    let buf: [u8; 8192] = [0u8; 8192]
+    let n: u32 = 0u32
+    let st: u32 = jt_sim("{not json", mut buf, mut n)
+    assert st == WASM_STATUS_BAD_REQUEST
+    let s: str = jt_buf_str(buf, n)
+    assert jt_has(s, "\"ok\":false")
+    assert jt_has(s, "\"error\":\"invalid JSON:")
+
+    // Empty request.
+    let e: str = jt_out("")
+    assert jt_has(e, "\"ok\":false")
+    assert jt_has(e, "\"error\":\"empty request\"")
+
+    // Non-object request.
+    let arr: str = jt_out("[1,2,3]")
+    assert jt_has(arr, "\"error\":\"request must be a JSON object\"")
+
+    // Bad hex in code.
+    let h: str = jt_out("{\"code\":\"0xzz\"}")
+    assert jt_has(h, "\"ok\":false")
+    assert jt_has(h, "\"error\":\"invalid 'code' hex\"")
+
+    // Bad spec.
+    let sp: str = jt_out("{\"spec\":\"berlin\",\"code\":\"0x00\"}")
+    assert jt_has(sp, "\"error\":\"invalid 'spec'")
+
+    // Bad storage type.
+    let stg: str = jt_out("{\"code\":\"0x00\",\"storage\":[1,2]}")
+    assert jt_has(stg, "\"error\":\"invalid 'storage'")
+
+    // Bad account address (not 20 bytes).
+    let ac: str = jt_out("{\"accounts\":[{\"address\":\"0x1234\"}]}")
+    assert jt_has(ac, "\"error\":\"invalid 'accounts'")
+
+    // Bad trace type.
+    let tr: str = jt_out("{\"code\":\"0x00\",\"trace\":\"yes\"}")
+    assert jt_has(tr, "\"error\":\"invalid 'trace'")
+
+    // Bad tx type.
+    let tx: str = jt_out("{\"tx\":5}")
+    assert jt_has(tx, "\"error\":\"invalid 'tx'")
+
+    // Bad gas value.
+    let gs: str = jt_out("{\"code\":\"0x00\",\"gas\":-1}")
+    assert jt_has(gs, "\"error\":\"invalid 'gas'")
+}
+
+test "wasm_json_output_buffer_truncation" {
+    let req_s: str = "{\"code\":\"0x600054\",\"gas\":100000}"
+    let full_buf: [u8; 4096] = [0u8; 4096]
+    let full_n: u32 = 0u32
+    let stf: u32 = jt_sim(req_s, mut full_buf, mut full_n)
+    assert stf == WASM_STATUS_SUCCESS
+    assert full_n > 64u32
+    let full_s: str = jt_buf_str(full_buf, full_n)
+    assert jt_has(full_s, "\"gas_used\":8103,")
+
+    // Too-small output buffer: out_len still receives the full required size and the prefix is copied.
+    let tiny: [u8; 8] = [0u8; 8]
+    let tiny_n: u32 = 0u32
+    let stt: u32 = jt_sim(req_s, mut tiny, mut tiny_n)
+    assert stt == WASM_STATUS_SUCCESS
+    assert tiny_n == full_n
+    assert tiny_n > 8u32
+    for i in 0..8 {
+        assert tiny[i] == full_buf[i]
+    }
+
+    // Retry with the exact required size yields the identical JSON.
+    let exact: [u8; 4096] = [0u8; 4096]
+    let exact_n: u32 = full_n
+    let ste: u32 = jt_sim(req_s, mut exact, mut exact_n)
+    assert ste == WASM_STATUS_SUCCESS
+    assert exact_n == full_n
+    for i in 0..full_n.to_u64() {
+        assert exact[i] == full_buf[i]
+    }
+
+    // Error responses truncate safely too (status 3, out_len = full error length).
+    let tiny2: [u8; 4] = [0u8; 4]
+    let tiny2_n: u32 = 0u32
+    let stb: u32 = jt_sim("{oops", mut tiny2, mut tiny2_n)
+    assert stb == WASM_STATUS_BAD_REQUEST
+    assert tiny2_n > 4u32
+    assert tiny2[0] == '{'
+    assert tiny2[1] == '"'
+    assert tiny2[2] == 'o'
+    assert tiny2[3] == 'k'
+}
+
+test "wasm_json_accepts_nul_padded_request" {
+    // A fixed-size request buffer padded with trailing NULs behaves like the exact request.
+    let pad: [u8; 64] = [0u8; 64]
+    let req_s: str = "{\"spec\":\"monad\",\"code\":\"0x600054\",\"gas\":100000}"
+    let req_b: [u8] = req_s
+    assert req_b.len() < 64
+    for i in 0..req_b.len() {
+        pad[i] = req_b[i]
+    }
+    let out: [u8; 4096] = [0u8; 4096]
+    let n: u32 = 0u32
+    let st: u32 = monad_simulate_json(pad, mut out, mut n)
+    assert st == WASM_STATUS_SUCCESS
+    let s: str = jt_buf_str(out, n)
+    assert jt_has(s, "\"gas_used\":8103,")
+}
+
+// =============================================================================
+// monad_bloodwork_json — Bloodwork static scan API tests
+// =============================================================================
+
+priv fn jt_bw(req_s: str, mut out: [u8], mut out_len: u32) -> u32 {
+    let req: [u8] = req_s
+    bloodwork_json_impl(req, mut out, mut out_len)
+}
+
+priv fn jt_bw_out(req_s: str) -> str {
+    let buf: [u8; 16384] = [0u8; 16384]
+    let n: u32 = 0u32
+    let st: u32 = jt_bw(req_s, mut buf, mut n)
+    if st == WASM_STATUS_SUCCESS || st == WASM_STATUS_BAD_REQUEST {
+        return jt_buf_str(buf, n)
+    }
+    ""
+}
+
+priv fn jt_bw_status(req_s: str) -> u32 {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n: u32 = 0u32
+    jt_bw(req_s, mut buf, mut n)
+}
+
+test "wasm_json_bloodwork_valid_origin" {
+    // ORIGIN STOP: one Warn (origin-auth), score 95, default spec monad.
+    let s: str = jt_bw_out("{\"code\":\"0x3200\"}")
+    assert jt_has(s, "\"schema\":1,\"tool\":\"bloodwork\",\"spec\":\"monad\"")
+    assert jt_has(s, "\"summary\":\"0 bleed, 1 warn, 0 info; score 95/100 (monad)\"")
+    assert jt_has(s, "\"score\":95,\"counts\":{\"bleed\":0,\"warn\":1,\"info\":0}")
+    assert jt_has(s, "{\"id\":\"origin-auth\",\"severity\":\"warn\",\"title\":\"tx.origin authentication (ORIGIN)\"")
+    assert jt_has(s, "\"evidence\":\"ORIGIN x1 at pc 0\"")
+    assert jt_has(s, "\"stats\":{\"bytes\":2,\"metadata_bytes\":0,\"opcodes\":2,\"push0\":0,\"jumpdests\":0,\"invalid_opcodes\":0,\"truncated_push\":false,\"static_slots\":0,\"static_pages\":0")
+    // Same with explicit spec "monad" and without the 0x prefix.
+    let s2: str = jt_bw_out("{\"spec\":\"monad\",\"code\":\"3200\"}")
+    assert jt_has(s2, "\"spec\":\"monad\"")
+    assert jt_has(s2, "\"score\":95,")
+    assert jt_bw_status("{\"code\":\"0x3200\"}") == WASM_STATUS_SUCCESS
+    assert jt_bw_status("{\"spec\":\"monad\",\"code\":\"0x3200\"}") == WASM_STATUS_SUCCESS
+}
+
+test "wasm_json_bloodwork_spec_override_cancun_clz" {
+    // CLZ(1): Info portability note on Monad (score 99; CLZ valid, invalid_opcodes 0).
+    let m: str = jt_bw_out("{\"code\":\"0x60011e00\"}")
+    assert jt_has(m, "\"spec\":\"monad\"")
+    assert jt_has(m, "\"score\":99,")
+    assert jt_has(m, "\"counts\":{\"bleed\":0,\"warn\":0,\"info\":1}")
+    assert jt_has(m, "{\"id\":\"clz-non-portable\",\"severity\":\"info\"")
+    assert jt_has(m, "\"invalid_opcodes\":0,")
+
+    // spec cancun: CLZ is also an invalid opcode -> clz-non-portable + invalid-opcode, score 98.
+    let c: str = jt_bw_out("{\"spec\":\"cancun\",\"code\":\"0x60011e00\"}")
+    assert jt_has(c, "\"spec\":\"cancun\"")
+    assert jt_has(c, "\"summary\":\"0 bleed, 0 warn, 2 info; score 98/100 (cancun)\"")
+    assert jt_has(c, "\"score\":98,\"counts\":{\"bleed\":0,\"warn\":0,\"info\":2}")
+    assert jt_has(c, "{\"id\":\"clz-non-portable\",\"severity\":\"info\"")
+    assert jt_has(c, "{\"id\":\"invalid-opcode\",\"severity\":\"info\"")
+    assert jt_has(c, "\"invalid_opcodes\":1,")
+
+    // constantinople / frontier are accepted; null spec falls back to monad.
+    let k: str = jt_bw_out("{\"spec\":\"constantinople\",\"code\":\"0x00\"}")
+    assert jt_has(k, "\"spec\":\"constantinople\"")
+    assert jt_has(k, "\"score\":100,")
+    let f: str = jt_bw_out("{\"spec\":\"frontier\",\"code\":\"0x00\"}")
+    assert jt_has(f, "\"spec\":\"frontier\"")
+    assert jt_has(f, "\"score\":100,")
+    let n: str = jt_bw_out("{\"spec\":null,\"code\":\"0x00\"}")
+    assert jt_has(n, "\"spec\":\"monad\"")
+}
+
+test "wasm_json_bloodwork_static_storage_bleed" {
+    // Slots 0, 128, 256 -> 3 pages, 2 surplus -> Bleed; score 85.
+    let s: str = jt_bw_out("{\"code\":\"0x60005450608054506101005450\"}")
+    assert jt_has(s, "\"score\":85,\"counts\":{\"bleed\":1,\"warn\":0,\"info\":0}")
+    assert jt_has(s, "{\"id\":\"page-hostile-static-storage\",\"severity\":\"bleed\"")
+    assert jt_has(s, "\"static_slots\":3,\"static_pages\":3,\"static_min_pages\":1,\"static_surplus_pages\":2,\"static_est_saving_gas\":16200")
+    // Same bytecode on cancun: the page rule is Monad-only -> no findings, score 100.
+    let c: str = jt_bw_out("{\"spec\":\"cancun\",\"code\":\"0x60005450608054506101005450\"}")
+    assert jt_has(c, "\"score\":100,\"counts\":{\"bleed\":0,\"warn\":0,\"info\":0}")
+    assert jt_has(c, "\"findings\":[]")
+    assert jt_has(c, "\"static_pages\":3,")
+    // Empty bytecode ("0x") is valid: clean report, score 100.
+    let e: str = jt_bw_out("{\"code\":\"0x\"}")
+    assert jt_has(e, "\"summary\":\"0 bleed, 0 warn, 0 info; score 100/100 (monad)\"")
+    assert jt_has(e, "\"findings\":[]")
+}
+
+test "wasm_json_bloodwork_invalid_requests" {
+    // Malformed JSON.
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n: u32 = 0u32
+    let bad: [u8] = "{not json"
+    assert monad_bloodwork_json(bad, mut buf, mut n) == WASM_STATUS_BAD_REQUEST
+    let s: str = jt_buf_str(buf, n)
+    assert jt_has(s, "\"ok\":false")
+    assert jt_has(s, "\"error\":\"invalid JSON:")
+
+    // Empty request.
+    let e: str = jt_bw_out("")
+    assert jt_has(e, "\"ok\":false")
+    assert jt_has(e, "\"error\":\"empty request\"")
+    assert jt_bw_status("") == WASM_STATUS_BAD_REQUEST
+
+    // Non-object request.
+    let arr: str = jt_bw_out("[1,2,3]")
+    assert jt_has(arr, "\"error\":\"request must be a JSON object\"")
+    assert jt_bw_status("[1,2,3]") == WASM_STATUS_BAD_REQUEST
+
+    // Missing code / wrong type / bad hex.
+    let m: str = jt_bw_out("{\"spec\":\"monad\"}")
+    assert jt_has(m, "\"ok\":false")
+    assert jt_has(m, "\"error\":\"missing 'code'\"")
+    assert jt_bw_status("{\"spec\":\"monad\"}") == WASM_STATUS_BAD_REQUEST
+    let nt: str = jt_bw_out("{\"code\":5}")
+    assert jt_has(nt, "\"error\":\"invalid 'code' (expected hex string)\"")
+    assert jt_bw_status("{\"code\":5}") == WASM_STATUS_BAD_REQUEST
+    let nb: str = jt_bw_out("{\"code\":\"0xzz\"}")
+    assert jt_has(nb, "\"error\":\"invalid 'code' hex\"")
+    assert jt_bw_status("{\"code\":\"0xzz\"}") == WASM_STATUS_BAD_REQUEST
+    let odd: str = jt_bw_out("{\"code\":\"0x123\"}")
+    assert jt_has(odd, "\"error\":\"invalid 'code' hex\"")
+    assert jt_bw_status("{\"code\":\"0x123\"}") == WASM_STATUS_BAD_REQUEST
+
+    // Bad spec (unknown string or wrong type).
+    let sp: str = jt_bw_out("{\"spec\":\"berlin\",\"code\":\"0x00\"}")
+    assert jt_has(sp, "\"ok\":false")
+    assert jt_has(sp, "\"error\":\"invalid 'spec'")
+    assert jt_bw_status("{\"spec\":\"berlin\",\"code\":\"0x00\"}") == WASM_STATUS_BAD_REQUEST
+    let sn: str = jt_bw_out("{\"spec\":5,\"code\":\"0x00\"}")
+    assert jt_has(sn, "\"error\":\"invalid 'spec'")
+    assert jt_bw_status("{\"spec\":5,\"code\":\"0x00\"}") == WASM_STATUS_BAD_REQUEST
+}
+
+test "wasm_json_bloodwork_output_buffer_truncation" {
+    // Research §7 sample: 1 bleed + 3 warn, score 70.
+    let req_s: str = "{\"code\":\"0x4360010350600054506080545032506000600060006000600160026108fcf15000\"}"
+    let req: [u8] = req_s
+    let full_buf: [u8; 16384] = [0u8; 16384]
+    let full_n: u32 = 0u32
+    let stf: u32 = monad_bloodwork_json(req, mut full_buf, mut full_n)
+    assert stf == WASM_STATUS_SUCCESS
+    assert full_n > 64u32
+    let full_s: str = jt_buf_str(full_buf, full_n)
+    assert jt_has(full_s, "\"tool\":\"bloodwork\"")
+    assert jt_has(full_s, "\"score\":70,")
+    assert jt_has(full_s, "{\"id\":\"block-number-time\",\"severity\":\"bleed\"")
+
+    // Too-small output buffer: out_len still receives the full required size and the prefix is copied.
+    let tiny: [u8; 8] = [0u8; 8]
+    let tiny_n: u32 = 0u32
+    let stt: u32 = monad_bloodwork_json(req, mut tiny, mut tiny_n)
+    assert stt == WASM_STATUS_SUCCESS
+    assert tiny_n == full_n
+    assert tiny_n > 8u32
+    for i in 0..8u64 {
+        assert tiny[i] == full_buf[i]
+    }
+
+    // Retry with the exact required size yields the identical JSON.
+    let exact: [u8; 16384] = [0u8; 16384]
+    let exact_n: u32 = full_n
+    let ste: u32 = monad_bloodwork_json(req, mut exact, mut exact_n)
+    assert ste == WASM_STATUS_SUCCESS
+    assert exact_n == full_n
+    for i in 0..full_n.to_u64() {
+        assert exact[i] == full_buf[i]
+    }
+
+    // Error responses truncate safely too (status 3, out_len = full error length).
+    let tiny2: [u8; 4] = [0u8; 4]
+    let tiny2_n: u32 = 0u32
+    let ereq: [u8] = "{\"spec\":\"nope\",\"code\":\"0x00\"}"
+    let stb: u32 = monad_bloodwork_json(ereq, mut tiny2, mut tiny2_n)
+    assert stb == WASM_STATUS_BAD_REQUEST
+    assert tiny2_n > 4u32
+    assert tiny2[0] == '{'
+    assert tiny2[1] == '"'
+    assert tiny2[2] == 'o'
+    assert tiny2[3] == 'k'
+}
+
+test "wasm_json_bloodwork_accepts_nul_padded_request" {
+    // A fixed-size request buffer padded with trailing NULs behaves like the exact request.
+    let pad: [u8; 64] = [0u8; 64]
+    let req_s: str = "{\"code\":\"0x3200\"}"
+    let req_b: [u8] = req_s
+    assert req_b.len() < 64
+    for i in 0..req_b.len() {
+        pad[i] = req_b[i]
+    }
+    let out: [u8; 8192] = [0u8; 8192]
+    let n: u32 = 0u32
+    let st: u32 = monad_bloodwork_json(pad, mut out, mut n)
+    assert st == WASM_STATUS_SUCCESS
+    let s: str = jt_buf_str(out, n)
+    assert jt_has(s, "\"score\":95,")
+    assert jt_has(s, "\"id\":\"origin-auth\"")
+    assert jt_has(s, "\"tool\":\"bloodwork\"")
+}

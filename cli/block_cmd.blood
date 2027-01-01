@@ -1,0 +1,1049 @@
+namespace cyte
+
+// =============================================================================
+// `cyte block <block-number|latest|hash> [--rpc URL] [--json] [--max N]
+//               [--no-parallel] [--verbose]`
+//
+// Fetches a real Monad mainnet block (block header, full txs, receipts, and the
+// per-tx prestateTracer snapshot via cli/rpc.blood: fetch_block_replay_checked),
+// replays every non-system tx under the historical Monad rules with tracing enabled,
+// compares status + logs against the on-chain receipt, aggregates storage-page
+// gas (MIP-8, monad_pages.blood), reconstructs a block-start WorldState from the
+// per-tx prestates (skipping keys written by earlier txs), and runs the
+// optimistic parallel analyzer (monad_parallel.blood: analyze_parallel).
+//
+// Also hosts the network-free helpers shared with `cyte pages` (cli/pages_cmd.blood)
+// and exercised by cli/block_tests.blood.
+// =============================================================================
+
+const BLOCK_SYSTEM_SENDER_HEX: str = "0x6f49a8f621353f12378d0046e7d7e4b9b249dc9e"
+const BLOCK_PAGES_TOP: u64 = 10
+const BLOCK_VERBOSE_PAGES_TOP: u64 = 15
+
+pub fn block_write_line(s: str) needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1)
+    buf.push_str(s)
+    buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(buf)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cyte: stdout write failed")
+        }
+    }
+}
+
+pub fn block_json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+/// Formats `part / total` as a one-decimal percentage string (e.g. "12.3%").
+pub fn block_format_pct(part: u64, total: u64) -> str {
+    if total == 0 {
+        return "0.0%"
+    }
+    let tenths: u64 = (part * 1000u64) / total
+    "${tenths / 10u64}.${tenths % 10u64}%"
+}
+
+/// Formats `tx_count / critical_path` as a one-decimal speedup factor ("9.2").
+pub fn block_speedup_str(tx_count: u64, critical_path: u64) -> str {
+    if critical_path == 0 {
+        return "0.0"
+    }
+    let tenths: u64 = (tx_count * 10u64) / critical_path
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+pub fn block_pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn block_pad_left(s: str, width: u64) -> str {
+    let n: u64 = s.len()
+    let out: str = ""
+    if n < width {
+        let pad: u64 = width - n
+        for _ in 0..pad {
+            out.push(" ")
+        }
+    }
+    out.push(s)
+    out
+}
+
+// =============================================================================
+// System tx detection
+// =============================================================================
+
+/// Monad system sender (`research/monad-evm-rules.md` G.1 / SPEC chain/monad.ml).
+pub fn block_system_sender() -> monocyte.Address {
+    monocyte.Address.from_u256(rpc_hex_to_u256(BLOCK_SYSTEM_SENDER_HEX))
+}
+
+/// A Monad system transaction: zero gas limit or sender == system address.
+pub fn is_system_tx(tx: monocyte.TxEnv) -> bool {
+    if tx.gas_limit == 0 {
+        return true
+    }
+    let sys: monocyte.Address = block_system_sender()
+    tx.origin == sys || tx.caller == sys
+}
+
+// =============================================================================
+// Env copies (TxEnv / BlockEnv have Vec/Map fields and no public clone)
+// =============================================================================
+
+pub fn block_copy_tx(tx: monocyte.TxEnv) -> monocyte.TxEnv {
+    let data: Vec<u8> = Vec.with_capacity<u8>(tx.data.len())
+    data.push_bytes(tx.data)
+    let al: Vec<monocyte.AccessListItem> = Vec.with_capacity<monocyte.AccessListItem>(tx.access_list.len())
+    for i in 0..tx.access_list.len() {
+        let item = tx.access_list[i]
+        let keys: Vec<blood_u256.U256> = Vec.with_capacity<blood_u256.U256>(item.storage_keys.len())
+        for ki in 0..item.storage_keys.len() {
+            keys.push(item.storage_keys[ki])
+        }
+        al.push(monocyte.AccessListItem { address: item.address, storage_keys: move keys })
+    }
+    let blobs: Vec<monocyte.B256> = Vec.with_capacity<monocyte.B256>(tx.blob_hashes.len())
+    for i in 0..tx.blob_hashes.len() {
+        blobs.push(tx.blob_hashes[i])
+    }
+    let auths: Vec<monocyte.Authorization> = Vec.with_capacity<monocyte.Authorization>(tx.auth_list.len())
+    for i in 0..tx.auth_list.len() {
+        auths.push(monocyte.Authorization {
+            chain_id: tx.auth_list[i].chain_id,
+            address: tx.auth_list[i].address,
+            nonce: tx.auth_list[i].nonce,
+            y_parity: tx.auth_list[i].y_parity,
+            r: tx.auth_list[i].r,
+            s: tx.auth_list[i].s,
+        })
+    }
+    monocyte.TxEnv {
+        origin: tx.origin,
+        caller: tx.caller,
+        to: tx.to,
+        value: tx.value,
+        data: move data,
+        gas_limit: tx.gas_limit,
+        gas_price: tx.gas_price,
+        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+        max_fee_per_blob_gas: tx.max_fee_per_blob_gas,
+        is_type4_tx: tx.is_type4_tx,
+        nonce: tx.nonce,
+        access_list: move al,
+        blob_hashes: move blobs,
+        auth_list: move auths,
+    }
+}
+
+pub fn block_copy_block(b: monocyte.BlockEnv) -> monocyte.BlockEnv {
+    let hashes: Map<u64, monocyte.B256> = Map.new<u64, monocyte.B256>()
+    let keys: [u64] = b.block_hashes.keys_view()
+    for i in 0..keys.len() {
+        let k: u64 = keys[i]
+        if b.block_hashes.get_view(k) is .Some(v) {
+            hashes.insert(k, monocyte.B256 { value: v.value })
+        }
+    }
+    monocyte.BlockEnv {
+        coinbase: b.coinbase,
+        timestamp: b.timestamp,
+        number: b.number,
+        prevrandao: b.prevrandao,
+        gas_limit: b.gas_limit,
+        chain_id: b.chain_id,
+        basefee: b.basefee,
+        blob_basefee: b.blob_basefee,
+        block_hashes: move hashes,
+        synthetic_block_hashes: b.synthetic_block_hashes,
+    }
+}
+
+// =============================================================================
+// Block-start base state reconstruction from per-tx prestate snapshots
+// =============================================================================
+
+pub struct PrestateAccount {
+    pub address: monocyte.Address
+    pub balance: blood_u256.U256
+    pub nonce: u64
+    pub code: Vec<u8>
+}
+
+pub struct PrestateSlot {
+    pub address: monocyte.Address
+    pub slot: blood_u256.U256
+    pub value: blood_u256.U256
+}
+
+pub struct PrestateSnapshot {
+    pub accounts: Vec<PrestateAccount>
+    pub slots: Vec<PrestateSlot>
+}
+
+@derive(Copy)
+pub struct BaseMergeStats {
+    pub accounts_added: u64
+    pub accounts_skipped: u64
+    pub slots_added: u64
+    pub slots_skipped: u64
+}
+
+/// Copies the accounts (with code) and storage slots out of a prestate WorldState.
+pub fn snapshot_prestate(state: monocyte.WorldState) -> PrestateSnapshot {
+    let accounts: Vec<PrestateAccount> = Vec.with_capacity<PrestateAccount>(state.accounts.len())
+    for i in 0..state.accounts.len() {
+        let code: Vec<u8> = Vec.with_capacity<u8>(state.accounts[i].code.len())
+        code.push_bytes(state.accounts[i].code)
+        accounts.push(PrestateAccount {
+            address: state.accounts[i].address,
+            balance: state.accounts[i].balance,
+            nonce: state.accounts[i].nonce,
+            code: move code,
+        })
+    }
+    let sk: [monocyte.StorageKey] = state.storage.keys_view()
+    let slots: Vec<PrestateSlot> = Vec.with_capacity<PrestateSlot>(sk.len())
+    for i in 0..sk.len() {
+        let key: monocyte.StorageKey = sk[i]
+        if state.storage.get_view(key) is .Some(v) {
+            slots.push(PrestateSlot {
+                address: key.address,
+                slot: key.slot,
+                value: blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 },
+            })
+        }
+    }
+    PrestateSnapshot { accounts: move accounts, slots: move slots }
+}
+
+/// Merges one tx's prestate into the reconstructed block-start `base`, skipping any
+/// key already written by an earlier tx in the block (its prestate value is post-write).
+pub fn apply_prestate_snapshot(
+    mut base: monocyte.WorldState,
+    snap: PrestateSnapshot,
+    earlier_writes: Set<monocyte.AccessKey>,
+) -> BaseMergeStats {
+    let accounts_added: u64 = 0
+    let accounts_skipped: u64 = 0
+    let slots_added: u64 = 0
+    let slots_skipped: u64 = 0
+    for i in 0..snap.accounts.len() {
+        let addr: monocyte.Address = snap.accounts[i].address
+        let written: bool = earlier_writes.contains(monocyte.AccessKey.Nonce { address: addr })
+            || earlier_writes.contains(monocyte.AccessKey.Balance { address: addr })
+            || earlier_writes.contains(monocyte.AccessKey.Code { address: addr })
+        if written {
+            accounts_skipped += 1
+        } else {
+            base.set_account(addr, snap.accounts[i].balance, snap.accounts[i].nonce, snap.accounts[i].code)
+            accounts_added += 1
+        }
+    }
+    for i in 0..snap.slots.len() {
+        let addr: monocyte.Address = snap.slots[i].address
+        let slot: blood_u256.U256 = snap.slots[i].slot
+        let key: monocyte.AccessKey = monocyte.AccessKey.Storage { address: addr, slot }
+        if earlier_writes.contains(key) {
+            slots_skipped += 1
+        } else {
+            base.set_storage(addr, slot, snap.slots[i].value)
+            slots_added += 1
+        }
+    }
+    BaseMergeStats {
+        accounts_added,
+        accounts_skipped,
+        slots_added,
+        slots_skipped,
+    }
+}
+
+// =============================================================================
+// Page report merging (sum PageStat by (address, page), sorted by gas desc)
+// =============================================================================
+
+pub fn block_page_stat_add(a: monocyte.PageStat, b: monocyte.PageStat) -> monocyte.PageStat {
+    monocyte.PageStat {
+        address: a.address,
+        page: a.page,
+        reads: a.reads + b.reads,
+        writes: a.writes + b.writes,
+        gas_spent: a.gas_spent + b.gas_spent,
+        cold_loads: a.cold_loads + b.cold_loads,
+    }
+}
+
+priv fn block_stat_before(a: monocyte.PageStat, b: monocyte.PageStat) -> bool {
+    if a.gas_spent != b.gas_spent {
+        return a.gas_spent > b.gas_spent
+    }
+    if a.address.hi != b.address.hi {
+        return a.address.hi < b.address.hi
+    }
+    if a.address.mid != b.address.mid {
+        return a.address.mid < b.address.mid
+    }
+    if a.address.lo != b.address.lo {
+        return a.address.lo < b.address.lo
+    }
+    blood_u256.lt(a.page, b.page)
+}
+
+pub fn block_sort_page_stats(mut v: Vec<monocyte.PageStat>) {
+    let n: u64 = v.len()
+    let i: u64 = 1
+    while i < n {
+        let x: monocyte.PageStat = v[i].clone()
+        let j: u64 = i
+        while j > 0 && block_stat_before(x, v[j - 1]) {
+            v[j] = v[j - 1].clone()
+            j -= 1
+        }
+        v[j] = x
+        i += 1
+    }
+}
+
+/// Merges per-tx PageReports into one block-level PageReport.
+pub fn merge_page_reports(reports: Vec<monocyte.PageReport>) -> monocyte.PageReport {
+    let stats: Map<monocyte.PageKey, monocyte.PageStat> = Map.new<monocyte.PageKey, monocyte.PageStat>()
+    let total_storage_gas: u64 = 0
+    let total_gas_used: u64 = 0
+    for ri in 0..reports.len() {
+        total_storage_gas += reports[ri].total_storage_gas
+        total_gas_used += reports[ri].total_gas_used
+        for pi in 0..reports[ri].pages.len() {
+            let st: monocyte.PageStat = monocyte.PageStat {
+                address: reports[ri].pages[pi].address,
+                page: reports[ri].pages[pi].page,
+                reads: reports[ri].pages[pi].reads,
+                writes: reports[ri].pages[pi].writes,
+                gas_spent: reports[ri].pages[pi].gas_spent,
+                cold_loads: reports[ri].pages[pi].cold_loads,
+            }
+            let key: monocyte.PageKey = monocyte.PageKey { address: st.address, page: st.page }
+            if stats.get_view(key) is .Some(prev) {
+                let merged_st: monocyte.PageStat = block_page_stat_add(prev, st)
+                stats.insert(key, merged_st)
+            } else {
+                stats.insert(key, st)
+            }
+        }
+    }
+    let keys: [monocyte.PageKey] = stats.keys_view()
+    let pages: Vec<monocyte.PageStat> = Vec.with_capacity<monocyte.PageStat>(keys.len())
+    for ki in 0..keys.len() {
+        if stats.get_view(keys[ki]) is .Some(s) {
+            pages.push(monocyte.PageStat {
+                address: s.address,
+                page: s.page,
+                reads: s.reads,
+                writes: s.writes,
+                gas_spent: s.gas_spent,
+                cold_loads: s.cold_loads,
+            })
+        }
+    }
+    block_sort_page_stats(mut pages)
+    monocyte.PageReport {
+        pages: move pages,
+        total_storage_gas,
+        total_gas_used,
+        page_count: keys.len(),
+    }
+}
+
+// =============================================================================
+// Parallel report flattening (for printing / JSON / tests)
+// =============================================================================
+
+pub struct ParallelSummary {
+    pub ran: bool,
+    pub tx_count: u64,
+    pub conflicts: u64,
+    pub reexecutions: u64,
+    pub critical_path: u64,
+    pub max_wave: u64,
+    pub serial_equivalent: bool,
+    pub wave_counts: Vec<u64>,
+    pub waves: Vec<u64>,
+    pub conflict_with: Vec<Vec<u64>>,
+    pub reexecuted: Vec<bool>,
+    pub gas_used: Vec<u64>,
+    pub reads: Vec<u64>,
+    pub writes: Vec<u64>,
+}
+
+pub fn empty_parallel_summary() -> ParallelSummary {
+    ParallelSummary {
+        ran: false,
+        tx_count: 0,
+        conflicts: 0,
+        reexecutions: 0,
+        critical_path: 0,
+        max_wave: 0,
+        serial_equivalent: true,
+        wave_counts: Vec.new<u64>(),
+        waves: Vec.new<u64>(),
+        conflict_with: Vec.new<Vec<u64>>(),
+        reexecuted: Vec.new<bool>(),
+        gas_used: Vec.new<u64>(),
+        reads: Vec.new<u64>(),
+        writes: Vec.new<u64>(),
+    }
+}
+
+pub fn summarize_parallel(rep: monocyte.ParallelReport) -> ParallelSummary {
+    let n: u64 = rep.tx_count
+    let waves: Vec<u64> = Vec.with_capacity<u64>(n)
+    let conflict_with: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let reexecuted: Vec<bool> = Vec.with_capacity<bool>(n)
+    let gas_used: Vec<u64> = Vec.with_capacity<u64>(n)
+    let reads: Vec<u64> = Vec.with_capacity<u64>(n)
+    let writes: Vec<u64> = Vec.with_capacity<u64>(n)
+    let max_wave: u64 = 0
+    for i in 0..n {
+        let w: u64 = rep.txs[i].wave
+        waves.push(w)
+        if w > max_wave {
+            max_wave = w
+        }
+        reexecuted.push(rep.txs[i].reexecuted)
+        gas_used.push(rep.txs[i].gas_used)
+        reads.push(rep.txs[i].reads)
+        writes.push(rep.txs[i].writes)
+        let cw_len: u64 = rep.txs[i].conflict_with.len()
+        let cw: Vec<u64> = Vec.with_capacity<u64>(cw_len)
+        for j in 0..cw_len {
+            cw.push(rep.txs[i].conflict_with[j])
+        }
+        conflict_with.push(move cw)
+    }
+    let n_waves: u64 = if n == 0 { 0 } else { max_wave + 1 }
+    let wave_counts: Vec<u64> = Vec.filled<u64>(n_waves, 0u64)
+    for i in 0..n {
+        let w: u64 = waves[i]
+        wave_counts[w] = wave_counts[w] + 1
+    }
+    ParallelSummary {
+        ran: true,
+        tx_count: n,
+        conflicts: rep.conflict_edges,
+        reexecutions: rep.reexecutions,
+        critical_path: rep.critical_path_txs,
+        max_wave,
+        serial_equivalent: rep.serial_equivalent,
+        wave_counts: move wave_counts,
+        waves: move waves,
+        conflict_with: move conflict_with,
+        reexecuted: move reexecuted,
+        gas_used: move gas_used,
+        reads: move reads,
+        writes: move writes,
+    }
+}
+
+// =============================================================================
+// Replay report
+// =============================================================================
+
+pub struct TxReplayInfo {
+    pub index: u64,
+    pub hash: str,
+    pub system: bool,
+    pub tx_type: u8,
+    pub outcome_kind: str,
+    pub outcome_detail: str,
+    pub status_match: bool,
+    pub logs_match: bool,
+    pub tx_invalid: bool,
+    pub matched: bool,
+    pub mismatch_reason: str,
+    pub gas_used: u64,
+    pub gas_remaining: u64,
+    pub receipt_gas_used: u64,
+    pub steps: u64,
+    pub logs_replayed: u64,
+    pub logs_expected: u64,
+    pub prestate_accounts: u64,
+    pub prestate_slots: u64,
+}
+
+priv fn block_mismatch_reason(
+    status_match: bool,
+    logs_match: bool,
+    tx_invalid: bool,
+    outcome_detail: str,
+    receipt_status_ok: bool,
+    logs_expected: u64,
+    logs_replayed: u64,
+) -> str {
+    if status_match && logs_match {
+        return ""
+    }
+    let s: str = ""
+    if tx_invalid {
+        s.push("tx_invalid")
+    }
+    if !status_match {
+        if s.len() > 0 {
+            s.push("; ")
+        }
+        let r: str = if receipt_status_ok { "ok" } else { "failed" }
+        s.push("status: replayed=${outcome_detail} receipt=${r}")
+    }
+    if !logs_match {
+        if s.len() > 0 {
+            s.push("; ")
+        }
+        s.push("logs: expected=${logs_expected} replayed=${logs_replayed}")
+    }
+    s
+}
+
+pub struct BlockReport {
+    pub block_number: u64,
+    pub replay_spec: monocyte.SpecId,
+    pub block_hex: str,
+    pub total_txs: u64,
+    pub limit: u64,
+    pub system_skipped: u64,
+    pub analyzed: u64,
+    pub matched: u64,
+    pub mismatches: u64,
+    pub replay_gas_used: u64,
+    pub replay_steps: u64,
+    pub txs: Vec<TxReplayInfo>,
+    pub parallel_enabled: bool,
+    pub par: ParallelSummary,
+    pub pages: monocyte.PageReport,
+    pub base_accounts_added: u64,
+    pub base_accounts_skipped: u64,
+    pub base_slots_added: u64,
+    pub base_slots_skipped: u64,
+    pub fetch_ms: u64,
+    pub replay_ms: u64,
+    pub parallel_ms: u64,
+    pub pages_ms: u64,
+    pub total_ms: u64,
+}
+
+pub fn block_format_tx_json(info: TxReplayInfo) -> str {
+    let j: str = "{"
+    j.push("\"index\":${info.index}")
+    j.push(",\"tx\":\"${info.hash}\"")
+    j.push(",\"system\":${block_json_bool(info.system)}")
+    j.push(",\"type\":${info.tx_type}")
+    j.push(",\"status\":\"${info.outcome_kind}\"")
+    j.push(",\"status_detail\":\"${rpc_json_escape(info.outcome_detail)}\"")
+    j.push(",\"matched\":${block_json_bool(info.matched)}")
+    j.push(",\"status_match\":${block_json_bool(info.status_match)}")
+    j.push(",\"logs_match\":${block_json_bool(info.logs_match)}")
+    j.push(",\"tx_invalid\":${block_json_bool(info.tx_invalid)}")
+    j.push(",\"gas_used\":${info.gas_used}")
+    j.push(",\"gas_remaining\":${info.gas_remaining}")
+    j.push(",\"receipt_gas_used\":${info.receipt_gas_used}")
+    j.push(",\"steps\":${info.steps}")
+    j.push(",\"logs_replayed\":${info.logs_replayed}")
+    j.push(",\"logs_expected\":${info.logs_expected}")
+    j.push(",\"prestate_accounts\":${info.prestate_accounts}")
+    j.push(",\"prestate_slots\":${info.prestate_slots}")
+    j.push(",\"mismatch_reason\":\"${rpc_json_escape(info.mismatch_reason)}\"")
+    j.push("}")
+    j
+}
+
+pub fn block_u64_vec_json(v: Vec<u64>) -> str {
+    let s: str = "["
+    for i in 0..v.len() {
+        if i > 0 {
+            s.push(",")
+        }
+        s.push("${v[i]}")
+    }
+    s.push("]")
+    s
+}
+
+pub fn block_format_page_json(st: monocyte.PageStat, total_gas: u64) -> str {
+    let slot_start: str = blood_u256.shl(blood_u256.U256.from_u64(7), st.page).to_hex()
+    let j: str = "{"
+    j.push("\"address\":\"${st.address.to_hex()}\"")
+    j.push(",\"page\":\"${st.page.to_hex()}\"")
+    j.push(",\"slot_start\":\"${slot_start}\"")
+    j.push(",\"reads\":${st.reads}")
+    j.push(",\"writes\":${st.writes}")
+    j.push(",\"gas\":${st.gas_spent}")
+    j.push(",\"cold_loads\":${st.cold_loads}")
+    j.push(",\"pct_gas\":\"${block_format_pct(st.gas_spent, total_gas)}\"")
+    j.push("}")
+    j
+}
+
+/// Resolve the execution rules from a Monad mainnet header. MIP-8 page grouping
+/// remains a separate analysis of the resulting storage accesses.
+pub fn replay_spec_for_header(timestamp: blood_u256.U256) -> monocyte.SpecId {
+    monocyte.monad_spec_for_timestamp(monocyte.u256_to_u64_opt(timestamp) ?? 0u64)
+}
+
+pub fn format_block_json(rpt: BlockReport) -> str {
+    let j: str = "{"
+    j.push("\"ok\":true")
+    j.push(",\"command\":\"block\"")
+    j.push(",\"block\":${rpt.block_number}")
+    j.push(",\"block_hex\":\"${rpt.block_hex}\"")
+    j.push(",\"spec\":\"${audit_spec_name(rpt.replay_spec)}\",\"page_model\":\"monad-ten\"")
+    j.push(",\"txs\":${rpt.total_txs}")
+    j.push(",\"limit\":${rpt.limit}")
+    j.push(",\"system_skipped\":${rpt.system_skipped}")
+    j.push(",\"analyzed\":${rpt.analyzed}")
+    j.push(",\"timing_ms\":{\"fetch\":${rpt.fetch_ms},\"replay\":${rpt.replay_ms},\"parallel\":${rpt.parallel_ms},\"pages\":${rpt.pages_ms},\"total\":${rpt.total_ms}}")
+    j.push(",\"replay\":{")
+    j.push("\"match\":${rpt.matched}")
+    j.push(",\"total\":${rpt.analyzed}")
+    j.push(",\"mismatches\":${rpt.mismatches}")
+    j.push(",\"gas_used\":${rpt.replay_gas_used}")
+    j.push(",\"steps\":${rpt.replay_steps}")
+    j.push(",\"mismatch_list\":[")
+    let first_mm: bool = true
+    for i in 0..rpt.txs.len() {
+        if !rpt.txs[i].matched {
+            if !first_mm {
+                j.push(",")
+            }
+            first_mm = false
+            j.push("{\"index\":${rpt.txs[i].index},\"tx\":\"${rpt.txs[i].hash}\",\"reason\":\"${rpc_json_escape(rpt.txs[i].mismatch_reason)}\",\"status\":\"${rpt.txs[i].outcome_kind}\",\"status_detail\":\"${rpc_json_escape(rpt.txs[i].outcome_detail)}\"}")
+        }
+    }
+    j.push("]")
+    j.push(",\"txs\":[")
+    for i in 0..rpt.txs.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push(block_format_tx_json(rpt.txs[i]))
+    }
+    j.push("]}")
+    j.push(",\"parallel\":{")
+    j.push("\"enabled\":${block_json_bool(rpt.parallel_enabled)}")
+    j.push(",\"ran\":${block_json_bool(rpt.par.ran)}")
+    j.push(",\"tx_count\":${rpt.par.tx_count}")
+    j.push(",\"conflicts\":${rpt.par.conflicts}")
+    j.push(",\"reexecutions\":${rpt.par.reexecutions}")
+    j.push(",\"critical_path\":${rpt.par.critical_path}")
+    j.push(",\"max_wave\":${rpt.par.max_wave}")
+    j.push(",\"serial_equivalent\":${block_json_bool(rpt.par.serial_equivalent)}")
+    j.push(",\"speedup_up_to\":\"${block_speedup_str(rpt.par.tx_count, rpt.par.critical_path)}\"")
+    j.push(",\"waves\":${block_u64_vec_json(rpt.par.wave_counts)}")
+    j.push(",\"txs\":[")
+    for i in 0..rpt.par.tx_count {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push("{\"index\":${i},\"reexecuted\":${block_json_bool(rpt.par.reexecuted[i])},\"wave\":${rpt.par.waves[i]},\"gas_used\":${rpt.par.gas_used[i]},\"reads\":${rpt.par.reads[i]},\"writes\":${rpt.par.writes[i]},\"conflict_with\":${block_u64_vec_json(rpt.par.conflict_with[i])}}")
+    }
+    j.push("]}")
+    j.push(",\"pages\":{")
+    j.push("\"page_count\":${rpt.pages.page_count}")
+    j.push(",\"storage_gas\":${rpt.pages.total_storage_gas}")
+    j.push(",\"total_gas\":${rpt.pages.total_gas_used}")
+    j.push(",\"storage_pct\":\"${block_format_pct(rpt.pages.total_storage_gas, rpt.pages.total_gas_used)}\"")
+    j.push(",\"base_state\":{\"accounts_added\":${rpt.base_accounts_added},\"accounts_skipped\":${rpt.base_accounts_skipped},\"slots_added\":${rpt.base_slots_added},\"slots_skipped\":${rpt.base_slots_skipped}}")
+    j.push(",\"pages\":[")
+    for i in 0..rpt.pages.pages.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push(block_format_page_json(rpt.pages.pages[i], rpt.pages.total_gas_used))
+    }
+    j.push("]}")
+    j.push("}")
+    j
+}
+
+pub fn block_print_pages_table(
+    pages: [monocyte.PageStat],
+    top_n: u64,
+    total_gas: u64,
+    show_slot_start: bool,
+) needs { std.sys.Stdio } {
+    let n: u64 = pages.len()
+    let shown: u64 = if top_n == 0 || top_n > n { n } else { top_n }
+    let h_addr: str = block_pad_right("address", 43)
+    let h_page: str = block_pad_left("page", 8)
+    let h_slot: str = block_pad_right("slot_start", 12)
+    let h_reads: str = block_pad_left("reads", 6)
+    let h_writes: str = block_pad_left("writes", 6)
+    let h_gas: str = block_pad_left("gas", 9)
+    let h_cold: str = block_pad_left("cold", 5)
+    let h_pct: str = block_pad_left("%gas", 6)
+    if show_slot_start {
+        block_write_line("${h_addr}${h_page} ${h_slot} ${h_reads} ${h_writes} ${h_gas} ${h_cold} ${h_pct}")
+    } else {
+        block_write_line("${h_addr}${h_page} ${h_reads} ${h_writes} ${h_gas} ${h_cold} ${h_pct}")
+    }
+    for i in 0..shown {
+        let st: monocyte.PageStat = pages[i].clone()
+        let addr_s: str = st.address.to_hex()
+        let page_s: str = st.page.to_hex()
+        let reads_s: str = block_pad_left("${st.reads}", 6)
+        let writes_s: str = block_pad_left("${st.writes}", 6)
+        let gas_s: str = block_pad_left("${st.gas_spent}", 9)
+        let cold_s: str = block_pad_left("${st.cold_loads}", 5)
+        let pct_s: str = block_pad_left(block_format_pct(st.gas_spent, total_gas), 6)
+        if show_slot_start {
+            let slot_start: str = blood_u256.shl(blood_u256.U256.from_u64(7), st.page).to_hex()
+            block_write_line("${block_pad_right(addr_s, 43)}${block_pad_left(page_s, 8)} ${block_pad_right(slot_start, 12)} ${reads_s} ${writes_s} ${gas_s} ${cold_s} ${pct_s}")
+        } else {
+            block_write_line("${block_pad_right(addr_s, 43)}${block_pad_left(page_s, 8)} ${reads_s} ${writes_s} ${gas_s} ${cold_s} ${pct_s}")
+        }
+    }
+}
+
+pub fn print_block_human(rpt: BlockReport, verbose: bool) needs { std.sys.Stdio } {
+    let hdr_limit: str = if rpt.limit < rpt.total_txs { "  (analyzed first ${rpt.limit})" } else { "" }
+    block_write_line("block #${rpt.block_number} (${rpt.block_hex})  txs=${rpt.total_txs} (system skipped ${rpt.system_skipped})${hdr_limit}")
+    block_write_line("spec: ${audit_spec_name(rpt.replay_spec)}  page_model=monad-ten (MIP-8)  fetch=${rpt.fetch_ms} ms  replay=${rpt.replay_ms} ms  parallel=${rpt.parallel_ms} ms  pages=${rpt.pages_ms} ms  total=${rpt.total_ms} ms")
+    block_write_line("replay: MATCH ${rpt.matched} / ${rpt.analyzed}  mismatches=${rpt.mismatches}  gas_used=${rpt.replay_gas_used}  steps=${rpt.replay_steps}")
+    for i in 0..rpt.txs.len() {
+        if !rpt.txs[i].matched {
+            block_write_line("  mismatch tx[${rpt.txs[i].index}] ${rpt.txs[i].hash}: ${rpt.txs[i].mismatch_reason}")
+        }
+    }
+    if verbose {
+        block_write_line("txs:")
+        for i in 0..rpt.txs.len() {
+            if rpt.txs[i].system {
+                block_write_line("  [${rpt.txs[i].index}] ${rpt.txs[i].hash} type=${rpt.txs[i].tx_type} SKIP(system)")
+            } else {
+                block_write_line("  [${rpt.txs[i].index}] ${rpt.txs[i].hash} type=${rpt.txs[i].tx_type} ${rpt.txs[i].outcome_detail} gas_used=${rpt.txs[i].gas_used} gas_remaining=${rpt.txs[i].gas_remaining} steps=${rpt.txs[i].steps} logs=${rpt.txs[i].logs_replayed}/${rpt.txs[i].logs_expected} prestate=${rpt.txs[i].prestate_accounts}/${rpt.txs[i].prestate_slots} ${if rpt.txs[i].matched { "MATCH" } else { "MISMATCH" }}")
+            }
+        }
+    }
+    block_write_line("base_state: ${rpt.base_accounts_added} accounts added (${rpt.base_accounts_skipped} skipped), ${rpt.base_slots_added} slots added (${rpt.base_slots_skipped} skipped)")
+    if !rpt.parallel_enabled {
+        block_write_line("parallel: skipped (--no-parallel)")
+    } else if !rpt.par.ran {
+        block_write_line("parallel: skipped (no analyzable txs)")
+    } else {
+        block_write_line("parallel: conflicts=${rpt.par.conflicts} reexecutions=${rpt.par.reexecutions} critical path=${rpt.par.critical_path} -> up to ${block_speedup_str(rpt.par.tx_count, rpt.par.critical_path)}x parallel (${rpt.par.tx_count} txs)")
+        block_write_line("serial_equivalent: ${if rpt.par.serial_equivalent { "yes" } else { "no" }}")
+        if !rpt.par.serial_equivalent {
+            block_write_line("WARNING: serial_equivalent=no (parallel commit state differs from the serial reference on the reconstructed base state)")
+        }
+        let waves_line: str = "waves:"
+        for w in 0..rpt.par.wave_counts.len() {
+            waves_line.push(" w${w}=${rpt.par.wave_counts[w]}")
+        }
+        block_write_line(waves_line)
+        if verbose {
+            for i in 0..rpt.par.tx_count {
+                if rpt.par.reexecuted[i] {
+                    block_write_line("  tx[${i}] conflicted with ${block_u64_vec_json(rpt.par.conflict_with[i])} (wave ${rpt.par.waves[i]})")
+                }
+            }
+        }
+    }
+    let top_pages: u64 = if verbose { BLOCK_VERBOSE_PAGES_TOP } else { BLOCK_PAGES_TOP }
+    block_write_line("pages: ${rpt.pages.page_count} distinct (address,page)  storage ops gas=${rpt.pages.total_storage_gas} (${block_format_pct(rpt.pages.total_storage_gas, rpt.pages.total_gas_used)} of replayed gas=${rpt.pages.total_gas_used})")
+    if rpt.pages.page_count == 0 {
+        block_write_line("  (no storage pages touched)")
+    } else {
+        block_print_pages_table(rpt.pages.pages, top_pages, rpt.pages.total_gas_used, false)
+        if rpt.pages.page_count > top_pages {
+            block_write_line("  (showing top ${top_pages} of ${rpt.pages.page_count} pages; --json lists all)")
+        }
+    }
+}
+
+fn block_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: cyte block <block-number|latest|hash> [--rpc URL] [--json] [--max N] [--no-parallel] [--verbose]")
+}
+
+pub fn cmd_block(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t_start: u64 = std.perf.now_ns()
+    let block_id: str = ""
+    let rpc_url: str = ""
+    let json_out: bool = false
+    let max_txs: u64 = 0
+    let no_parallel: bool = false
+    let verbose: bool = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rpc" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --rpc")
+                return 2u8
+            }
+            rpc_url = args[i + 1].clone()
+            i += 2
+        } else if arg == "--json" {
+            json_out = true
+            i += 1
+        } else if arg == "--no-parallel" {
+            no_parallel = true
+            i += 1
+        } else if arg == "--verbose" {
+            verbose = true
+            i += 1
+        } else if arg == "--max" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --max")
+                return 2u8
+            }
+            let parsed: u64 = std.num.parse_u64(args[i + 1]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --max value '${args[i + 1]}'")
+                    return 2u8
+                }
+            }
+            if parsed == 0 {
+                std.sys.Stdio.eprintln("cyte: --max must be >= 1")
+                return 2u8
+            }
+            max_txs = parsed
+            i += 2
+        } else if arg == "--help" || arg == "-h" {
+            block_usage()
+            return 0u8
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("cyte: unknown flag '${arg}'")
+            block_usage()
+            return 2u8
+        } else if block_id == "" {
+            block_id = arg.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("cyte: unexpected argument '${arg}'")
+            block_usage()
+            return 2u8
+        }
+    }
+
+    if block_id == "" {
+        block_usage()
+        return 2u8
+    }
+
+    let data: BlockReplayData = fetch_block_replay_checked(block_id, rpc_url) catch {
+        RpcError { message } => {
+            std.sys.Stdio.eprintln("cyte: ${message}")
+            if json_out {
+                block_write_line("{\"ok\":false,\"command\":\"block\",\"block\":\"${rpc_json_escape(block_id)}\",\"error\":\"${rpc_json_escape(message)}\"}")
+            }
+            return 1u8
+        }
+    }
+    let fetch_ms: u64 = (std.perf.now_ns() - t_start) / 1_000_000
+
+    let block_number: u64 = monocyte.u256_to_u64_opt(data.block.number) ?? 0
+    let block_hex: str = data.block.number.to_hex()
+    let total_txs: u64 = data.txs.len()
+    let limit: u64 = if max_txs > 0 && max_txs < total_txs { max_txs } else { total_txs }
+
+    let base_state: monocyte.WorldState = monocyte.WorldState.new()
+    let earlier_writes: Set<monocyte.AccessKey> = Set.new<monocyte.AccessKey>()
+    let txs_vec: Vec<monocyte.TxEnv> = Vec.with_capacity<monocyte.TxEnv>(limit)
+    let page_reports: Vec<monocyte.PageReport> = Vec.with_capacity<monocyte.PageReport>(limit)
+    let replay_infos: Vec<TxReplayInfo> = Vec.with_capacity<TxReplayInfo>(limit)
+
+    let system_skipped: u64 = 0
+    let analyzed: u64 = 0
+    let matched_txs: u64 = 0
+    let mismatch_txs: u64 = 0
+    let replay_gas_used: u64 = 0
+    let replay_steps: u64 = 0
+    let base_accounts_added: u64 = 0
+    let base_accounts_skipped: u64 = 0
+    let base_slots_added: u64 = 0
+    let base_slots_skipped: u64 = 0
+
+    // Replay each historical block under the Monad mainnet revision active at its timestamp
+    // (monad-revm `spec.rs` schedule); page heat-map output below stays MIP-8/MonadTen analysis.
+    let replay_spec: monocyte.SpecId = replay_spec_for_header(data.block.timestamp)
+
+    let t_replay0: u64 = std.perf.now_ns()
+    for ti in 0..limit {
+        let hash: str = data.txs[ti].hash.clone()
+        let tx_type: u8 = data.txs[ti].tx_type
+        if is_system_tx(data.txs[ti].tx) {
+            system_skipped += 1
+            replay_infos.push(TxReplayInfo {
+                index: ti,
+                hash: move hash,
+                system: true,
+                tx_type,
+                outcome_kind: "skip",
+                outcome_detail: "SKIP(system)",
+                status_match: true,
+                logs_match: true,
+                tx_invalid: false,
+                matched: true,
+                mismatch_reason: "",
+                gas_used: 0,
+                gas_remaining: 0,
+                receipt_gas_used: data.txs[ti].receipt_gas_used,
+                steps: 0,
+                logs_replayed: 0,
+                logs_expected: data.txs[ti].receipt_logs.len(),
+                prestate_accounts: data.txs[ti].prestate_accounts,
+                prestate_slots: data.txs[ti].prestate_slots,
+            })
+            continue
+        }
+        analyzed += 1
+
+        // 1. Merge this tx's prestate into the reconstructed block-start state,
+        //    skipping keys already written by an earlier tx in the block.
+        let snap: PrestateSnapshot = snapshot_prestate(data.txs[ti].state)
+        let ms: BaseMergeStats = apply_prestate_snapshot(mut base_state, snap, earlier_writes)
+        base_accounts_added += ms.accounts_added
+        base_accounts_skipped += ms.accounts_skipped
+        base_slots_added += ms.slots_added
+        base_slots_skipped += ms.slots_skipped
+
+        // 2. Sequential replay with trace + access recording against the tx's own prestate.
+        let blk_copy: monocyte.BlockEnv = block_copy_block(data.block)
+        let st_copy: monocyte.WorldState = data.txs[ti].state.deep_copy()
+        let evm: monocyte.Evm = monocyte.Evm.with_env(replay_spec, move blk_copy, move st_copy)
+        evm.trace_enabled = true
+        let rec: monocyte.RecordingResult = evm.transact_recording(block_copy_tx(data.txs[ti].tx), false)
+
+        // 3. Record this tx's writes for later prestate filtering.
+        let n_writes: u64 = rec.access.writes.len()
+        for wi in 0..n_writes {
+            let _ins = earlier_writes.insert(rec.access.writes[wi])
+        }
+
+        let page_rep: monocyte.PageReport = monocyte.analyze_pages_from_result(replay_spec, rec.result)
+        page_reports.push(move page_rep)
+
+        let logs_expected: u64 = data.txs[ti].receipt_logs.len()
+        let logs_match: bool = logs_equal(rec.result.logs, data.txs[ti].receipt_logs)
+        let tx_invalid: bool = rec.result.tx_invalid
+        let gas_used_tx: u64 = rec.result.gas_used
+        let gas_remaining_tx: u64 = rec.result.gas_remaining
+        let steps_tx: u64 = rec.result.trace.len()
+        let logs_replayed: u64 = rec.result.logs.len()
+
+        let replayed_ok: bool = false
+        let outcome_kind: str = "halt"
+        let outcome_detail: str = ""
+        match rec.result.outcome {
+            .Success { reason, output: _out } => {
+                replayed_ok = true
+                outcome_kind = "success"
+                outcome_detail = "SUCCESS (${std.text.show(reason)})"
+            }
+            .Revert { output: _out } => {
+                outcome_kind = "revert"
+                outcome_detail = "REVERT"
+            }
+            .Halt { reason } => {
+                outcome_kind = "halt"
+                outcome_detail = "HALT (${std.text.show(reason)})"
+            }
+        }
+
+        let receipt_ok: bool = data.txs[ti].receipt_status_ok
+        let status_match: bool = replayed_ok == receipt_ok && !tx_invalid
+        let matched: bool = status_match && logs_match
+        let mismatch_reason: str = block_mismatch_reason(status_match, logs_match, tx_invalid, outcome_detail, receipt_ok, logs_expected, logs_replayed)
+        if matched {
+            matched_txs += 1
+        } else {
+            mismatch_txs += 1
+        }
+        replay_gas_used += gas_used_tx
+        replay_steps += steps_tx
+
+        txs_vec.push(block_copy_tx(data.txs[ti].tx))
+        replay_infos.push(TxReplayInfo {
+            index: ti,
+            hash: move hash,
+            system: false,
+            tx_type,
+            outcome_kind: move outcome_kind,
+            outcome_detail: move outcome_detail,
+            status_match,
+            logs_match,
+            tx_invalid,
+            matched,
+            mismatch_reason: move mismatch_reason,
+            gas_used: gas_used_tx,
+            gas_remaining: gas_remaining_tx,
+            receipt_gas_used: data.txs[ti].receipt_gas_used,
+            steps: steps_tx,
+            logs_replayed,
+            logs_expected,
+            prestate_accounts: data.txs[ti].prestate_accounts,
+            prestate_slots: data.txs[ti].prestate_slots,
+        })
+    }
+    let replay_ms: u64 = (std.perf.now_ns() - t_replay0) / 1_000_000
+
+    let t_pages0: u64 = std.perf.now_ns()
+    let pages_merged: monocyte.PageReport = merge_page_reports(page_reports)
+    let pages_ms: u64 = (std.perf.now_ns() - t_pages0) / 1_000_000
+
+    let t_par0: u64 = std.perf.now_ns()
+    let parallel_enabled: bool = !no_parallel
+    let par: ParallelSummary = if parallel_enabled && txs_vec.len() > 0 {
+        let rep: monocyte.ParallelReport = monocyte.analyze_parallel(
+            replay_spec,
+            block_copy_block(data.block),
+            base_state,
+            txs_vec,
+        )
+        summarize_parallel(rep)
+    } else {
+        empty_parallel_summary()
+    }
+    let parallel_ms: u64 = (std.perf.now_ns() - t_par0) / 1_000_000
+    let total_ms: u64 = (std.perf.now_ns() - t_start) / 1_000_000
+
+    let rpt: BlockReport = BlockReport {
+        block_number,
+        replay_spec,
+        block_hex: move block_hex,
+        total_txs,
+        limit,
+        system_skipped,
+        analyzed,
+        matched: matched_txs,
+        mismatches: mismatch_txs,
+        replay_gas_used,
+        replay_steps,
+        txs: move replay_infos,
+        parallel_enabled,
+        par: move par,
+        pages: move pages_merged,
+        base_accounts_added,
+        base_accounts_skipped,
+        base_slots_added,
+        base_slots_skipped,
+        fetch_ms,
+        replay_ms,
+        parallel_ms,
+        pages_ms,
+        total_ms,
+    }
+
+    let exit_code: u8 = if rpt.mismatches == 0 && (!rpt.par.ran || rpt.par.serial_equivalent) { 0u8 } else { 1u8 }
+    if json_out {
+        block_write_line(format_block_json(rpt))
+    } else {
+        print_block_human(rpt, verbose)
+    }
+    exit_code
+}

@@ -1,0 +1,325 @@
+namespace monocyte
+
+// Pure-Blood, zero-capability (`caps: []`) NIST P-256 (`secp256r1`) ECDSA signature
+// verification for EIP-7951 precompile `P256VERIFY` at `0x0100` (Monad `MONAD_TEN`).
+//
+// Curve equation over `F_p`: `y^2 = x^3 + a*x + b (mod p)` with `a = p - 3`.
+// Field arithmetic follows the house style of `secp256k1.blood` (Jacobian coordinates,
+// Fermat inversion, exact `blood_u256.mulmod`).
+
+/// Base field prime `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`.
+const P256_P: blood_u256.U256 = blood_u256.U256 {
+    w3: 0xFFFF_FFFF_0000_0001u64,
+    w2: 0x0000_0000_0000_0000u64,
+    w1: 0x0000_0000_FFFF_FFFFu64,
+    w0: 0xFFFF_FFFF_FFFF_FFFFu64,
+}
+
+/// Curve coefficient `a = p - 3`.
+const P256_A: blood_u256.U256 = blood_u256.U256 {
+    w3: 0xFFFF_FFFF_0000_0001u64,
+    w2: 0x0000_0000_0000_0000u64,
+    w1: 0x0000_0000_FFFF_FFFFu64,
+    w0: 0xFFFF_FFFF_FFFF_FFFCu64,
+}
+
+/// Curve coefficient `b`.
+const P256_B: blood_u256.U256 = blood_u256.U256 {
+    w3: 0x5AC6_35D8_AA3A_93E7u64,
+    w2: 0xB3EB_BD55_7698_86BCu64,
+    w1: 0x651D_06B0_CC53_B0F6u64,
+    w0: 0x3BCE_3C3E_27D2_604Bu64,
+}
+
+/// `p - 2` for Fermat inversion `a^(p - 2) mod p`.
+const P256_P_MINUS_2: blood_u256.U256 = blood_u256.U256 {
+    w3: 0xFFFF_FFFF_0000_0001u64,
+    w2: 0x0000_0000_0000_0000u64,
+    w1: 0x0000_0000_FFFF_FFFFu64,
+    w0: 0xFFFF_FFFF_FFFF_FFFDu64,
+}
+
+/// Subgroup order `n`.
+const P256_N: blood_u256.U256 = blood_u256.U256 {
+    w3: 0xFFFF_FFFF_0000_0000u64,
+    w2: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w1: 0xBCE6_FAAD_A717_9E84u64,
+    w0: 0xF3B9_CAC2_FC63_2551u64,
+}
+
+/// `n - 2` for Fermat inversion `a^(n - 2) mod n`.
+const P256_N_MINUS_2: blood_u256.U256 = blood_u256.U256 {
+    w3: 0xFFFF_FFFF_0000_0000u64,
+    w2: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w1: 0xBCE6_FAAD_A717_9E84u64,
+    w0: 0xF3B9_CAC2_FC63_254Fu64,
+}
+
+/// Generator `G.x`.
+const P256_GX: blood_u256.U256 = blood_u256.U256 {
+    w3: 0x6B17_D1F2_E12C_4247u64,
+    w2: 0xF8BC_E6E5_63A4_40F2u64,
+    w1: 0x7703_7D81_2DEB_33A0u64,
+    w0: 0xF4A1_3945_D898_C296u64,
+}
+
+/// Generator `G.y`.
+const P256_GY: blood_u256.U256 = blood_u256.U256 {
+    w3: 0x4FE3_42E2_FE1A_7F9Bu64,
+    w2: 0x8EE7_EB4A_7C0F_9E16u64,
+    w1: 0x2BCE_3357_6B31_5ECEu64,
+    w0: 0xCBB6_4068_37BF_51F5u64,
+}
+
+/// Projective Jacobian point `(X : Y : Z)` representing affine `(X / Z^2, Y / Z^3)`.
+@derive(Eq)
+priv struct P256JacPoint {
+    x: blood_u256.U256
+    y: blood_u256.U256
+    z: blood_u256.U256
+    inf: bool
+}
+
+const P256_JAC_INF: P256JacPoint = P256JacPoint {
+    x: blood_u256.ZERO,
+    y: blood_u256.ONE,
+    z: blood_u256.ZERO,
+    inf: true,
+}
+
+@inline
+priv fn p256_fp_add(a: blood_u256.U256, b: blood_u256.U256) -> blood_u256.U256 {
+    let (sum, carry) = blood_u256.overflowing_add(a, b)
+    if carry || blood_u256.ge(sum, P256_P) {
+        blood_u256.wrapping_sub(sum, P256_P)
+    } else {
+        sum
+    }
+}
+
+@inline
+priv fn p256_fp_sub(a: blood_u256.U256, b: blood_u256.U256) -> blood_u256.U256 {
+    if blood_u256.ge(a, b) {
+        blood_u256.wrapping_sub(a, b)
+    } else {
+        blood_u256.wrapping_add(blood_u256.wrapping_sub(P256_P, b), a)
+    }
+}
+
+@inline
+priv fn p256_fp_mul(a: blood_u256.U256, b: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mulmod(a, b, P256_P)
+}
+
+@inline
+priv fn p256_fp_sqr(a: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mulmod(a, a, P256_P)
+}
+
+@inline
+priv fn p256_fp_inv(a: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mod_pow(a, P256_P_MINUS_2, P256_P)
+}
+
+@inline
+priv fn p256_fn_mul(a: blood_u256.U256, b: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mulmod(a, b, P256_N)
+}
+
+@inline
+priv fn p256_fn_inv(a: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mod_pow(a, P256_N_MINUS_2, P256_N)
+}
+
+/// Jacobian doubling for `y^2 = x^3 + a*x + b` with `a = -3`.
+priv fn p256_jac_double(p: P256JacPoint) -> P256JacPoint {
+    if p.inf || p.y.is_zero() || p.z.is_zero() {
+        return P256_JAC_INF
+    }
+    let y2: blood_u256.U256 = p256_fp_sqr(p.y)
+    let xy2: blood_u256.U256 = p256_fp_mul(p.x, y2)
+    let s2: blood_u256.U256 = p256_fp_add(xy2, xy2)
+    let s: blood_u256.U256 = p256_fp_add(s2, s2) // 4 * X * Y^2
+
+    let x2: blood_u256.U256 = p256_fp_sqr(p.x)
+    let x2_2: blood_u256.U256 = p256_fp_add(x2, x2)
+    let three_x2: blood_u256.U256 = p256_fp_add(x2_2, x2)
+    let z2: blood_u256.U256 = p256_fp_sqr(p.z)
+    let z4: blood_u256.U256 = p256_fp_sqr(z2)
+    let z4_2: blood_u256.U256 = p256_fp_add(z4, z4)
+    let three_z4: blood_u256.U256 = p256_fp_add(z4_2, z4)
+    let m: blood_u256.U256 = p256_fp_sub(three_x2, three_z4) // 3*X^2 + a*Z^4
+
+    let x3: blood_u256.U256 = p256_fp_sub(p256_fp_sqr(m), p256_fp_add(s, s)) // M^2 - 2*S
+
+    let y4: blood_u256.U256 = p256_fp_sqr(y2)
+    let y4_2: blood_u256.U256 = p256_fp_add(y4, y4)
+    let y4_4: blood_u256.U256 = p256_fp_add(y4_2, y4_2)
+    let y4_8: blood_u256.U256 = p256_fp_add(y4_4, y4_4) // 8 * Y^4
+
+    let y3: blood_u256.U256 = p256_fp_sub(p256_fp_mul(m, p256_fp_sub(s, x3)), y4_8)
+    let yz: blood_u256.U256 = p256_fp_mul(p.y, p.z)
+    let z3: blood_u256.U256 = p256_fp_add(yz, yz) // 2 * Y * Z
+
+    P256JacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+/// Complete Jacobian point addition handling infinity, equal points, and inverses.
+priv fn p256_jac_add(p: P256JacPoint, q: P256JacPoint) -> P256JacPoint {
+    if p.inf || p.z.is_zero() {
+        return q
+    }
+    if q.inf || q.z.is_zero() {
+        return p
+    }
+    let z1z1: blood_u256.U256 = p256_fp_sqr(p.z)
+    let z2z2: blood_u256.U256 = p256_fp_sqr(q.z)
+    let u1: blood_u256.U256 = p256_fp_mul(p.x, z2z2)
+    let u2: blood_u256.U256 = p256_fp_mul(q.x, z1z1)
+    let s1: blood_u256.U256 = p256_fp_mul(p.y, p256_fp_mul(q.z, z2z2))
+    let s2: blood_u256.U256 = p256_fp_mul(q.y, p256_fp_mul(p.z, z1z1))
+
+    if u1 == u2 {
+        if s1 == s2 {
+            return p256_jac_double(p)
+        }
+        return P256_JAC_INF
+    }
+
+    let h: blood_u256.U256 = p256_fp_sub(u2, u1)
+    let r: blood_u256.U256 = p256_fp_sub(s2, s1)
+    let h2: blood_u256.U256 = p256_fp_sqr(h)
+    let h3: blood_u256.U256 = p256_fp_mul(h, h2)
+    let u1h2: blood_u256.U256 = p256_fp_mul(u1, h2)
+
+    let x3: blood_u256.U256 = p256_fp_sub(p256_fp_sub(p256_fp_sqr(r), h3), p256_fp_add(u1h2, u1h2))
+    let y3: blood_u256.U256 = p256_fp_sub(p256_fp_mul(r, p256_fp_sub(u1h2, x3)), p256_fp_mul(s1, h3))
+    let z3: blood_u256.U256 = p256_fp_mul(h, p256_fp_mul(p.z, q.z))
+
+    P256JacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+@inline
+priv fn p256_u256_bit(v: blood_u256.U256, idx: u64) -> bool {
+    let limb_idx: u64 = idx / 64
+    let bit: u64 = idx % 64
+    let w: u64 = if limb_idx == 0 {
+        v.w0
+    } else if limb_idx == 1 {
+        v.w1
+    } else if limb_idx == 2 {
+        v.w2
+    } else {
+        v.w3
+    }
+    ((w >> bit) & 1u64) != 0
+}
+
+/// Shamir's dual scalar multiplication `u1 * P + u2 * Q`.
+priv fn p256_dual_scalar_mul(
+    u1: blood_u256.U256,
+    p: P256JacPoint,
+    u2: blood_u256.U256,
+    q: P256JacPoint,
+) -> P256JacPoint {
+    let pq: P256JacPoint = p256_jac_add(p, q)
+    let b1: u64 = u1.bit_len()
+    let b2: u64 = u2.bit_len()
+    let top: u64 = if b1 > b2 { b1 } else { b2 }
+    let acc: P256JacPoint = P256_JAC_INF
+    let i: u64 = top
+    while i > 0 {
+        i -= 1
+        acc = p256_jac_double(acc)
+        let k1: bool = p256_u256_bit(u1, i)
+        let k2: bool = p256_u256_bit(u2, i)
+        if k1 && k2 {
+            acc = p256_jac_add(acc, pq)
+        } else if k1 {
+            acc = p256_jac_add(acc, p)
+        } else if k2 {
+            acc = p256_jac_add(acc, q)
+        }
+    }
+    acc
+}
+
+/// EIP-7951 ECDSA-P256 verification over already-decoded scalars and affine public key.
+/// Returns `true` iff `(r, s)` is a valid signature over `msg_hash` under `(qx, qy)`.
+pub fn p256_verify_raw(
+    msg_hash: [u8; 32],
+    r: blood_u256.U256,
+    s: blood_u256.U256,
+    qx: blood_u256.U256,
+    qy: blood_u256.U256,
+) -> bool {
+    // Signature component bounds: 0 < r < n and 0 < s < n (no low-s restriction).
+    if r.is_zero() || blood_u256.ge(r, P256_N) {
+        return false
+    }
+    if s.is_zero() || blood_u256.ge(s, P256_N) {
+        return false
+    }
+    // Public key bounds: 0 <= qx < p and 0 <= qy < p.
+    if blood_u256.ge(qx, P256_P) || blood_u256.ge(qy, P256_P) {
+        return false
+    }
+    // Point at infinity (encoded as (0, 0)) is rejected.
+    if qx.is_zero() && qy.is_zero() {
+        return false
+    }
+    // Point validity: qy^2 == qx^3 + a*qx + b (mod p).
+    let lhs: blood_u256.U256 = p256_fp_sqr(qy)
+    let x2: blood_u256.U256 = p256_fp_sqr(qx)
+    let x3: blood_u256.U256 = p256_fp_mul(x2, qx)
+    let ax: blood_u256.U256 = p256_fp_mul(P256_A, qx)
+    let rhs: blood_u256.U256 = p256_fp_add(p256_fp_add(x3, ax), P256_B)
+    if lhs != rhs {
+        return false
+    }
+
+    let z: blood_u256.U256 = blood_u256.U256.from_be_bytes(msg_hash) ?? blood_u256.ZERO
+    let s_inv: blood_u256.U256 = p256_fn_inv(s)
+    let u1: blood_u256.U256 = p256_fn_mul(z, s_inv)
+    let u2: blood_u256.U256 = p256_fn_mul(r, s_inv)
+
+    let g_pt: P256JacPoint = P256JacPoint { x: P256_GX, y: P256_GY, z: blood_u256.ONE, inf: false }
+    let q_pt: P256JacPoint = P256JacPoint { x: qx, y: qy, z: blood_u256.ONE, inf: false }
+    let r_pt: P256JacPoint = p256_dual_scalar_mul(u1, g_pt, u2, q_pt)
+    if r_pt.inf || r_pt.z.is_zero() {
+        return false
+    }
+
+    let z_inv: blood_u256.U256 = p256_fp_inv(r_pt.z)
+    let z_inv2: blood_u256.U256 = p256_fp_sqr(z_inv)
+    let rx: blood_u256.U256 = p256_fp_mul(r_pt.x, z_inv2)
+    // EIP-7951: compare `R'.x mod n == r` (not raw x-coordinate equality).
+    let rx_mod_n: blood_u256.U256 = blood_u256.evm_mod(rx, P256_N)
+    rx_mod_n == r
+}
+
+/// Verifies an EIP-7951 `P256VERIFY` input blob (`msg_hash || r || s || qx || qy`, 160 bytes).
+/// Returns `true` only if the input is exactly 160 bytes and passes every validation check
+/// and ECDSA verification; all invalid inputs return `false` (never an error).
+pub fn p256_verify(input: [u8]) -> bool {
+    if input.len() != 160 {
+        return false
+    }
+    let msg_hash: [u8; 32] = [0u8; 32]
+    let r_bytes: [u8; 32] = [0u8; 32]
+    let s_bytes: [u8; 32] = [0u8; 32]
+    let qx_bytes: [u8; 32] = [0u8; 32]
+    let qy_bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        msg_hash[i] = input[i]
+        r_bytes[i] = input[32 + i]
+        s_bytes[i] = input[64 + i]
+        qx_bytes[i] = input[96 + i]
+        qy_bytes[i] = input[128 + i]
+    }
+    let r: blood_u256.U256 = blood_u256.U256.from_be_bytes(r_bytes) ?? blood_u256.ZERO
+    let s: blood_u256.U256 = blood_u256.U256.from_be_bytes(s_bytes) ?? blood_u256.ZERO
+    let qx: blood_u256.U256 = blood_u256.U256.from_be_bytes(qx_bytes) ?? blood_u256.ZERO
+    let qy: blood_u256.U256 = blood_u256.U256.from_be_bytes(qy_bytes) ?? blood_u256.ZERO
+    p256_verify_raw(msg_hash, r, s, qx, qy)
+}

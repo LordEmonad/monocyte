@@ -1,0 +1,1156 @@
+{
+  "schema": 2,
+  "title": "Receipts",
+  "subtitle": "Every number on this wall is reproducible. Claims we cannot make stay off it.",
+  "updated": "2026-12-31 · final build",
+  "snapshotNote": "Artifact sizes are measured on the final 31 Dec 2026 build (cyte.exe 1,778,688 B = 1.70 MiB, sha256 563dffa9…; monocyte.wasm 356,374 B = 348.0 KiB, sha256 51806f5d…). Speed timings (startup ~53×, wasm throughput loops, in-process bench) were measured on the 10:02 benchmark snapshot (cyte-bench.exe 1,178,112 B, monocyte-bench.wasm 292,410 B) and were not re-timed on the final binaries — labelled in the fine print, snapshot note and gaps.",
+  "machine": "Intel Core i9-14900HX · 24 cores / 32 threads · 31.7 GB RAM · Windows 11 · Node 22.14 (V8 12.4)",
+  "spec": {
+    "id": "MONAD_TEN",
+    "chain": "Monad mainnet · chain id 143",
+    "language": "Blood 0.0.28",
+    "caps": "[]",
+    "wasm_imports": 0,
+    "warning": "Pre-alpha research software. Simulation only, not audited. Never use for consensus or production funds."
+  },
+  "verification": [
+    {
+      "id": "tests",
+      "label": "Native test suite",
+      "value": "303",
+      "unit": "tests passed",
+      "detail": "303 / 303 · 0 failed · 0 lint findings · 362 demo checks · 14 static + 1 dynamic Bloodwork rules · final build (editable in receipts.json)",
+      "source": "blood test --release --engine native · blood lint · editable in receipts.json",
+      "overview": true,
+      "status": "ok"
+    },
+    {
+      "id": "diff",
+      "label": "Differential vs anvil",
+      "value": "81/81",
+      "unit": "MATCH",
+      "detail": "0 MISMATCH · 83 run · 2 skipped · curated edge cases vs anvil --network monad (hardfork MonadTen) · final build",
+      "source": "research/diff-cyte-vs-anvil.md (+ addendum)",
+      "overview": true,
+      "status": "ok"
+    },
+    {
+      "id": "fuzz",
+      "label": "Differential fuzz",
+      "value": "1,494/1,500",
+      "unit": "match · 0 engine mismatches",
+      "detail": "6 KNOWN_ORACLE_DIVERGENCE (anvil vs canonical monad-revm) · 0 MISMATCH · 0 FLAKY · 0 HARNESS_ERROR · seed 20261231 · 1,500 cases",
+      "source": "research/fuzz-report.md",
+      "overview": true,
+      "status": "ok"
+    },
+    {
+      "id": "p256",
+      "label": "EIP-7951 P256 vectors",
+      "value": "781",
+      "unit": "vectors",
+      "detail": "0 mismatches · pure-Blood NIST P-256 verifier at 0x0100 (6,900 gas); 7 valid + 17 invalid + edge cases in tests",
+      "source": "monocyte/README.md · p256.blood",
+      "overview": true,
+      "status": "ok"
+    },
+    {
+      "id": "bls",
+      "label": "BLS12-381 precompiles",
+      "value": "anvil",
+      "unit": "checked",
+      "detail": "0x0b–0x11 add / MSM / pairing / map verified against anvil (incl. gas boundaries, k=128/130)",
+      "source": "research/diff-cyte-vs-anvil.md",
+      "status": "ok"
+    },
+    {
+      "id": "vmtests",
+      "label": "Ethereum VMTests",
+      "value": "61/61",
+      "unit": "PASSED",
+      "detail": "61 / 61 official Cancun VMTests via cyte verify-vectors (inherited schedule regression, unchanged from fork)",
+      "source": "cyte verify-vectors vectors/",
+      "status": "ok"
+    },
+    {
+      "id": "mainnet",
+      "label": "Mainnet blocks replayed",
+      "value": "268/268",
+      "unit": "txs exact",
+      "detail": "8 mainnet blocks · 276 txs (8 system skipped) · 0 mismatches · serial_equivalent: yes on all 8 · incl. MON unlock day, $EMO launch day, MONAD_TEN activation",
+      "source": "research/block-demo.md (+ addendum) · STATS.md",
+      "status": "ok"
+    },
+    {
+      "id": "traces",
+      "label": "Mainnet txs traced",
+      "value": "6/6",
+      "unit": "status + logs match",
+      "detail": "incl. DEX aggregator via staking 0x1000 getProposerValId() · USDC 1,674 steps / 3 frames · DEX swap 9,482 steps / 21 frames · aggregator 19,628 steps / 33 frames · decoded logs + selector + revert reason",
+      "source": "research/trace-demo.md (+ call-tree addendum)",
+      "status": "ok"
+    },
+    {
+      "id": "checks",
+      "label": "Static checks & demo",
+      "value": "0",
+      "unit": "lint findings",
+      "detail": "blood check --all-errors ok (root, cli, wasm) · blood lint 0 findings · demo 362 checks",
+      "source": "blood check · blood lint · node demo/test_wasm.mjs",
+      "status": "ok"
+    },
+    {
+      "id": "audit",
+      "label": "Post-MONAD_TEN audit",
+      "value": "58/58",
+      "unit": "blocks clean · 1,304 txs",
+      "detail": "cyte audit final corpus: 58 blocks / 1,304 non-system txs · 58 clean blocks · 1,304 / 1,304 matched · 0 mismatches across MonadEight (2025-11-20) / MonadNine (2026-03-19) / MonadTen (2026-09-02) eras · 32/32 post-MONAD_TEN blocks still 814/814 · all 77 previous pre-MONAD_TEN log-data divergences fixed by historical replay (research/historical-replay.md)",
+      "source": "research/audit-report.md · research/historical-replay.md",
+      "status": "ok"
+    },
+    {
+      "id": "par",
+      "label": "Measured parallel threads",
+      "value": "1.39×",
+      "unit": "measured pipeline vs serial · 4 workers",
+      "detail": "cyte par 0x8156574 (46 txs): serial 42.28 ms → pipeline 26.76 ms (setup 1.42 / optimistic 2.28 / commit 23.04) = 1.39× vs serial · unlock day 0x771254d (98 txs): 61.96 → 60.88 ms = 1.06× (near its serial-dependency floor: 84/98 re-execute) · synthetic up to 2.01× vs serial (128 txs) and 2.72× vs 1 worker (64 txs) · default workers 4 · serial_equivalent: yes on every row · conflict-wave numbers (6.5× / 3.7× / 10.6× / 7.0×) remain analysis upper bounds, not wall-clock",
+      "source": "research/parallel-measured.md",
+      "status": "ok"
+    },
+    {
+      "id": "serve",
+      "label": "Blood HTTP server",
+      "value": "cyte serve",
+      "unit": "1 binary · 0 Node",
+      "detail": "dashboard + API + engine in one native executable (final build, 1.70 MiB) · in-process trace/block/pages + /api/live + /api/bloodwork · same contract as the Node proxy · binds 127.0.0.1 only · cyte serve --live starts the ingestor · Node serve.mjs stays as fallback",
+      "source": "research/serve-blood.md",
+      "status": "ok"
+    },
+    {
+      "id": "calltree",
+      "label": "Trace call tree + decoders",
+      "value": "3 · 21 · 33",
+      "unit": "frames per demo trace",
+      "detail": "additive call_tree[] (depth, entry/exit step, gas in/out, outcome), log_decodes[], selector fields, revert_reason_kind (error/panic/raw/empty) · ERC-20/721/1155, WETH, Uniswap V2/V3, EIP-3009, ownership/roles and Paused decoders · 3 / 21 / 33 frames on the demo fixtures",
+      "source": "research/trace-demo.md addendum · cli/calltree.blood",
+      "status": "ok"
+    }
+  ],
+  "mainnet": {
+    "title": "Real Monad mainnet, replayed in Blood",
+    "note": "Eight sampled mainnet blocks, 276 transactions (8 system skipped): 268 / 268 non-system transactions replayed exact on status + logs, serial_equivalent: yes on all eight — the five recent blocks (103 / 103) plus three historical presets: MON unlock day 0x771254d (98 / 98, 478 conflicts, 85 re-executions, critical path 26 → up to 3.7×, 541 pages, 39.3% storage gas), $EMO launch day 0x23fccbd (53 / 53, 23 conflicts → up to 10.6×, 334 pages, 56.7%) and MONAD_TEN activation 0x60a842d (14 / 14, 6 conflicts, critical path 2 → up to 7.0×, 330 pages, 56.1%). Historical revisions are now implemented (MonadEight / MonadNine / MonadTen — research/historical-replay.md); block 0x8156574 alone: 387,986 traced opcodes and 6,609,874 gas in 57–58 ms of engine replay. analyze_parallel is an analysis pass — three executions per tx plus deep copies, single-threaded — so “up to 6.5×” is the critical-path bound 46 ÷ 7, not a measured wall-clock speed-up; cyte par measures real OS threads with the pipelined executor: 1.39× full pipeline vs serial on 0x8156574 (42.28 → 26.76 ms, 4 workers) and 1.06× on unlock day (61.96 → 60.88 ms, near its serial floor).",
+    "blocks": [
+      {
+        "fixture": "block-demo",
+        "hex": "0x8156574",
+        "number": 135619956,
+        "txs": 47,
+        "system_skipped": 1,
+        "match": 46,
+        "total": 46,
+        "conflicts": 48,
+        "reexecutions": 33,
+        "critical_path": 7,
+        "speedup": "6.5×"
+      },
+      {
+        "fixture": "block-815ba71",
+        "hex": "0x815ba71",
+        "number": 135641713,
+        "txs": 25,
+        "system_skipped": 1,
+        "match": 24,
+        "total": 24,
+        "conflicts": 161,
+        "reexecutions": 20,
+        "critical_path": 21,
+        "speedup": "1.1×"
+      },
+      {
+        "fixture": "block-815ba78",
+        "hex": "0x815ba78",
+        "number": 135641720,
+        "txs": 15,
+        "system_skipped": 1,
+        "match": 14,
+        "total": 14,
+        "conflicts": 15,
+        "reexecutions": 8,
+        "critical_path": 6,
+        "speedup": "2.3×"
+      },
+      {
+        "fixture": "block-815ba7d",
+        "hex": "0x815ba7d",
+        "number": 135641725,
+        "txs": 13,
+        "system_skipped": 1,
+        "match": 12,
+        "total": 12,
+        "conflicts": 37,
+        "reexecutions": 9,
+        "critical_path": 9,
+        "speedup": "1.3×"
+      },
+      {
+        "fixture": "block-815ba7c",
+        "hex": "0x815ba7c",
+        "number": 135641724,
+        "txs": 8,
+        "system_skipped": 1,
+        "match": 7,
+        "total": 7,
+        "conflicts": 10,
+        "reexecutions": 4,
+        "critical_path": 5,
+        "speedup": "1.4×"
+      },
+      {
+        "fixture": "block-unlock",
+        "hex": "0x771254d",
+        "number": 124855629,
+        "hook": "MON unlock day · 2026-11-24 00:00 UTC",
+        "txs": 99,
+        "system_skipped": 1,
+        "match": 98,
+        "total": 98,
+        "conflicts": 478,
+        "reexecutions": 85,
+        "critical_path": 26,
+        "speedup": "3.7×"
+      },
+      {
+        "fixture": "block-emo-day1",
+        "hex": "0x23fccbd",
+        "number": 37735613,
+        "hook": "$EMO launch day · 2025-11-24 · MONAD_EIGHT",
+        "caveat": "Replayed under MONAD_EIGHT. The map groups historical storage accesses into MONAD_TEN pages using MIP-8.",
+        "txs": 54,
+        "system_skipped": 1,
+        "match": 53,
+        "total": 53,
+        "conflicts": 23,
+        "reexecutions": 10,
+        "critical_path": 5,
+        "speedup": "10.6×"
+      },
+      {
+        "fixture": "block-monad-ten",
+        "hex": "0x60a842d",
+        "number": 101352493,
+        "hook": "MONAD_TEN activation · 2026-09-02 · live replay needs rpc2.monad.xyz",
+        "rpc": "https://rpc2.monad.xyz",
+        "txs": 15,
+        "system_skipped": 1,
+        "match": 14,
+        "total": 14,
+        "conflicts": 6,
+        "reexecutions": 6,
+        "critical_path": 2,
+        "speedup": "7.0×"
+      }
+    ],
+    "total": {
+      "blocks": 8,
+      "txs": 276,
+      "system_skipped": 8,
+      "match": 268,
+      "total": 268
+    },
+    "traces": {
+      "match": 6,
+      "total": 6,
+      "note": "All six demo transactions replay with status + logs matching the receipt — including the DEX aggregator swap 0x65afdacc… that calls the staking precompile 0x1000 (getProposerValId()), now SUCCESS with 9 / 9 logs. The three saved trace fixtures carry full call trees (3 / 21 / 33 frames), decoded logs, selector names and page-packing advice on their matching pages fixtures (pages-usdc, pages-swap, pages-aggregator).",
+      "items": [
+        {
+          "label": "USDC transferWithAuthorization",
+          "detail": "1,674 steps · 3 call frames · 2 logs (both decoded) · 6 pages · 75,100 storage gas = 51.7% of tx · selector 0xe3ee160e transferWithAuthorization · up to 40,500 gas saveable by packing"
+        },
+        {
+          "label": "DEX swap 0xeb31…b334",
+          "detail": "9,482 steps · 21 call frames · 3 logs (2 decoded Transfers) · 19 pages · 18,500 storage gas = 12.8% of tx · selector 0xdd8d36ab (unknown)"
+        },
+        {
+          "label": "DEX aggregator · staking 0x1000",
+          "detail": "19,628 steps · 33 call frames · 9 logs (3 decoded Transfers) · 33 pages · 331,100 storage gas = 55.7% of tx · 9 contracts · up to 194,400 gas saveable (32.7%) · SUCCESS"
+        }
+      ]
+    }
+  },
+  "gaps": [
+    {
+      "title": "Staking precompile 0x1000 is read-only",
+      "text": "Ten staking 0x1000 read selectors are implemented as prestate reads (including getProposerValId() and getEpoch()). Other selectors return the canonical “method not supported” fallback. There are no staking writes, staking syscalls or block rewards."
+    },
+    {
+      "title": "Reserve & EIP-7702 edge cases: spec-verified, not live-anvil",
+      "text": "Reserve-balance adjudication and EIP-7702 edge cases are checked against the spec, revm and Monad's OCaml executable spec rather than a live oracle: anvil --network monad does not enforce reserve balance, and block-level prior sender/authority history is not modelled in Evm's API (replays take per-tx prestate snapshots from RPC)."
+    },
+    {
+      "title": "No archive state, no Monad page-trie state roots",
+      "text": "mpt.blood is Ethereum's Merkle-Patricia trie. Block-level rules — base-fee controller, page/trie commitments, headers, staking syscalls, block rewards — are out of scope. It is not a node: no mempool, no p2p, no consensus, no state DB."
+    },
+    {
+      "title": "No signing, wallet or broadcast",
+      "text": "The CLI is read-only against RPC (trace / block / pages) or purely local (run). System transactions are skipped in block replay (gas_limit == 0 or the known system sender) and are not replayable as ordinary transactions."
+    },
+    {
+      "title": "No head-to-head runtime benchmark",
+      "text": "Nothing measures Monocyte against monad-revm, revm or anvil's EVM execution on the same bytecode; in-process benches are Cancun-spec; “Blood is X× faster than Rust” is not established."
+    },
+    {
+      "title": "Fuzz coverage is core-interpreter only",
+      "text": "The 1,500-case fuzz campaign generates no CALL / CREATE / precompile / EIP-7702 / staking / log operations: 1,494 / 1,500 match, 0 engine mismatches, 6 known anvil-oracle divergences. Those paths are covered by unit tests, the 83-case curated harness and mainnet block replays. EEST state-test fixtures are not bundled."
+    },
+    {
+      "title": "Pre-alpha and unaudited",
+      "text": "Built on pre-alpha Blood 0.0.28. Simulation, education and tooling only — never custody, consensus or production funds. The CLI's HTTPS transport shells out to system curl.exe; this dashboard is HTML/CSS/JS."
+    },
+    {
+      "title": "Historical specs stop at MonadEight",
+      "text": "Block replay implements MonadTen (from 2026-09-02), MonadNine (from 2026-03-19) and MonadEight (from 2025-11-20) — the audit's 58 blocks across those eras are exact. Earlier revisions (Frontier…Constantinople, pre-MonadEight Monad forks) are not implemented; system transactions are skipped in block replay."
+    },
+    {
+      "title": "Measured pipeline speed-up is workload-bound",
+      "text": "cyte par's pipelined executor beats serial on real blocks — 1.39× on 0x8156574 (42.28 → 26.76 ms at 4 workers) and 1.06× on unlock day (61.96 → 60.88 ms) — but unlock day sits near its serial-dependency floor: 84 / 98 txs re-execute in commit (min run 0.97×). Synthetic blocks reach 2.01× vs serial (128 txs) and 2.72× vs 1 worker (64 txs). Conflict-wave numbers (6.5× / 3.7× / 10.6× / 7.0×) remain analysis upper bounds, not wall-clock. Wasm has one task thread; medians on a shared laptop, ±10–25 % run-to-run on small rows."
+    },
+    {
+      "title": "Audit corpus: 58 blocks clean across three eras — a sample, not history",
+      "text": "cyte audit final run: 58 blocks / 1,304 non-system txs, 58 clean, 1,304 / 1,304 matched — MonadTen, MonadNine and MonadEight eras all exact (all 77 earlier log-data divergences fixed by historical replay). The recent window is the original 15-block sample (133 txs); a fresh --latest 15 at final run time (112 txs) is also clean. Revisions before MonadEight and system transactions are out of scope."
+    },
+    {
+      "title": "cyte serve is single-threaded; Node server stays as fallback",
+      "text": "cyte serve's http.serve loop runs live replays and Bloodwork in-process on one thread, so a 1–4 s replay blocks other requests meanwhile (the live feed streams from its own child process started by --live). Open Monocyte Dashboard.bat launches the final build/cyte.exe serve --live and falls back to node dashboard/serve.mjs when it is absent."
+    }
+  ],
+  "footprint": [
+    {
+      "id": "cyte",
+      "name": "cyte.exe",
+      "role": "Monocyte CLI",
+      "bytes": 1778688,
+      "display": "1.70 MiB",
+      "gzip_bytes": 858324,
+      "gzip_display": "838.2 KiB",
+      "sha256": "563dffa9a4ee97b9325946c9577f22fcbf7690b819e7e261e75450f517356d2c",
+      "highlight": true,
+      "overview": true
+    },
+    {
+      "id": "wasm",
+      "name": "monocyte.wasm",
+      "role": "0-import EVM core · Lab",
+      "bytes": 356374,
+      "display": "348.0 KiB",
+      "gzip_bytes": 133513,
+      "gzip_display": "130.4 KiB",
+      "sha256": "51806f5de2e6774901a84ce921c9bc9c10077cd92c639ef3b03f11f6e75e9d58",
+      "source": "../build/monocyte.wasm",
+      "highlight": true,
+      "overview": true
+    },
+    {
+      "id": "anvil",
+      "name": "anvil.exe",
+      "role": "Foundry node",
+      "bytes": 46425600,
+      "display": "44.3 MiB"
+    },
+    {
+      "id": "cast",
+      "name": "cast.exe",
+      "role": "Foundry CLI",
+      "bytes": 75417600,
+      "display": "71.9 MiB"
+    },
+    {
+      "id": "forge",
+      "name": "forge.exe",
+      "role": "Foundry build tool",
+      "bytes": 103508992,
+      "display": "98.7 MiB"
+    },
+    {
+      "id": "chisel",
+      "name": "chisel.exe",
+      "role": "Foundry REPL",
+      "bytes": 52377088,
+      "display": "49.95 MiB"
+    },
+    {
+      "id": "solar",
+      "name": "solar.exe",
+      "role": "Foundry compiler",
+      "bytes": 13310464,
+      "display": "12.69 MiB"
+    }
+  ],
+  "footprintNote": "Log scale. Final build artifacts: cyte.exe 1,778,688 B = 1.70 MiB (838.2 KiB gzip, sha256 563dffa9…); monocyte.wasm 356,374 B = 348.0 KiB (130.4 KiB gzip, sha256 51806f5d…). Ratios are computed from the byte counts above: cyte.exe is 26.1× smaller than anvil.exe (44.3 MiB), 42.4× smaller than cast.exe, 58.2× smaller than forge.exe; monocyte.wasm is 130.3× smaller than anvil.exe (130×). Foundry binaries are full developer toolchains — a packaging-footprint comparison, not feature equivalence.",
+  "startup": {
+    "note": "Measured on the 10:02 benchmark snapshot (cyte-bench.exe 1,178,112 B) — not re-timed on the final binary. cyte one-shot = process launch + tiny execution (NOT an EVM speed claim). anvil = node startup → first successful eth_blockNumber. cast = fresh process per call (context only).",
+    "bars": [
+      {
+        "id": "cyte-sload",
+        "name": "cyte run 600054",
+        "sub": "one-shot CLI · SLOAD page 0 · 8,103 gas",
+        "ms": 9.92,
+        "display": "9.92 ms",
+        "detail": "median of 21 · min 7.61 ms · p90 13.10 ms · cold first run 50.56 ms",
+        "highlight": true
+      },
+      {
+        "id": "cyte-sstore",
+        "name": "cyte run 2×SSTORE",
+        "sub": "one-shot CLI · 45,012 gas",
+        "ms": 9.538,
+        "display": "9.54 ms",
+        "detail": "median of 21 · min 8.16 ms · p90 10.79 ms",
+        "highlight": true
+      },
+      {
+        "id": "cast-call",
+        "name": "cast call (process)",
+        "sub": "fresh 71.9 MiB cast.exe per call · context",
+        "ms": 43.145,
+        "display": "43.1 ms",
+        "detail": "median of 20 · min 32.29 ms · p90 60.94 ms · process-level, not anvil execution latency"
+      },
+      {
+        "id": "anvil-ready",
+        "name": "anvil --network monad",
+        "sub": "node startup → first eth_blockNumber",
+        "ms": 530.3,
+        "display": "530.3 ms",
+        "detail": "median of 3 runs (573.5 / 522.8 / 530.3 ms) · anvil stopped after every run"
+      }
+    ],
+    "rpc": {
+      "label": "anvil HTTP eth_call round trip",
+      "ms": 0.372,
+      "display": "0.37 ms",
+      "detail": "median of 75 calls · persistent .NET HttpClient · trivial 13-gas contract · includes HTTP + JSON-RPC"
+    }
+  },
+  "wasm": {
+    "bytes": 356374,
+    "sha256": "51806f5de2e6774901a84ce921c9bc9c10077cd92c639ef3b03f11f6e75e9d58",
+    "source": "../build/monocyte.wasm",
+    "imports": 0,
+    "exports": 11,
+    "gzip_bytes": 133513,
+    "gzip_display": "130.4 KiB",
+    "phases": [
+      {
+        "name": "read file (OS cache)",
+        "ms": 0.217,
+        "display": "0.217 ms"
+      },
+      {
+        "name": "compile (new WebAssembly.Module)",
+        "ms": 0.744,
+        "display": "0.74 ms",
+        "highlight": true
+      },
+      {
+        "name": "instantiate (zero imports)",
+        "ms": 0.112,
+        "display": "0.11 ms",
+        "highlight": true
+      },
+      {
+        "name": "__wasm_call_ctors()",
+        "ms": 0.027,
+        "display": "0.027 ms"
+      }
+    ],
+    "first_call_us": 33.5,
+    "warm_call_us": 15.5,
+    "throughput": [
+      {
+        "name": "evm_run_monad_fib(100)",
+        "ns": 9286.8,
+        "per_sec": 107680,
+        "display": "9.29 µs",
+        "rate": "107.7k ops/s",
+        "highlight": true
+      },
+      {
+        "name": "evm_run_monad_fib(255)",
+        "ns": 24913.6,
+        "per_sec": 40139,
+        "display": "24.9 µs",
+        "rate": "40.1k ops/s"
+      },
+      {
+        "name": "evm_run_cancun_fib(100)",
+        "ns": 10237.4,
+        "per_sec": 97681,
+        "display": "10.2 µs",
+        "rate": "97.7k ops/s"
+      },
+      {
+        "name": "monad_exec_bytecode (fib 100 bytecode)",
+        "ns": 11960.9,
+        "per_sec": 83606,
+        "display": "11.96 µs",
+        "rate": "83.6k ops/s",
+        "highlight": true
+      },
+      {
+        "name": "evm_exec_bytecode (fib 100 bytecode)",
+        "ns": 10420.7,
+        "per_sec": 95963,
+        "display": "10.4 µs",
+        "rate": "96.0k ops/s"
+      }
+    ],
+    "note": "Final module 356,374 B = 348.0 KiB: WebAssembly.Module.imports(mod) === []; 11 exports including evm_run_monad_fib, evm_run_cancun_fib, evm_exec_bytecode, monad_exec_bytecode, monad_simulate_json, monad_bloodwork_json (offline Bloodwork scanner), blood_alloc/blood_free and __blood_last_trap_ptr. Phase timings and throughput loops: median of 7 fresh Node processes, 1,000 timed iterations after warm-up — measured on the 10:02 snapshot (292,410 B), Node 22 / V8 12.4 on this laptop; not re-timed on the final 356,374 B build. Native cyte bench fib_100 = 6.12 µs, so Wasm was 1.52× slower on fib(100) and 1.96× on monad_exec_bytecode. The Lab tab and the BLOODWORK offline bytecode scan run the final embedded module live in your browser."
+  },
+  "inProcess": {
+    "note": "cyte bench (frozen 10:02 CLI snapshot, 7 runs, single thread) — Cancun spec, NOT MonadTen; not re-timed on the final binary. Each row is one transaction execution inside a pre-built Evm.",
+    "rows": [
+      {
+        "name": "fib_100",
+        "tx_gas": 26549,
+        "exec_gas": 5549,
+        "ns": 6117,
+        "display": "6.1 µs",
+        "mgas_s": 907.1
+      },
+      {
+        "name": "mulmod_64",
+        "tx_gas": 26810,
+        "exec_gas": 5810,
+        "ns": 12210,
+        "display": "12.2 µs",
+        "mgas_s": 475.8
+      },
+      {
+        "name": "keccak_32x64b",
+        "tx_gas": 24544,
+        "exec_gas": 3544,
+        "ns": 9893,
+        "display": "9.9 µs",
+        "mgas_s": 358.2
+      },
+      {
+        "name": "cancun_storage_mcopy",
+        "tx_gas": 120710,
+        "exec_gas": 99710,
+        "ns": 7346,
+        "display": "7.3 µs",
+        "mgas_s": 13573.4
+      },
+      {
+        "name": "nested_call_16x",
+        "tx_gas": 68014,
+        "exec_gas": 47014,
+        "ns": 7899,
+        "display": "7.9 µs",
+        "mgas_s": 5951.9
+      },
+      {
+        "name": "fib_50000 (50k-iter loop)",
+        "tx_gas": 2771049,
+        "exec_gas": 2750049,
+        "ns": 2771550,
+        "display": "2.77 ms",
+        "mgas_s": 992.2,
+        "highlight": true
+      },
+      {
+        "name": "bn254_ecpairing_2p",
+        "tx_gas": 134210,
+        "exec_gas": 113210,
+        "ns": 881805,
+        "display": "881.8 µs",
+        "mgas_s": 128.4
+      },
+      {
+        "name": "kzg_point_eval",
+        "tx_gas": 71177,
+        "exec_gas": 50177,
+        "ns": 2019090,
+        "display": "2.02 ms",
+        "mgas_s": 24.9
+      }
+    ]
+  },
+  "parallelAnalyzer": {
+    "note": "analyze_parallel on synthetic blocks (N/2 senders × 2 txs, one SSTORE each, MonadTen): an analysis pass that runs a serial reference, an optimistic recording phase and a commit/re-execute phase — three EVM executions per tx plus deep copies. Analysis cost, NOT a parallel speed-up claim.",
+    "rows": [
+      {
+        "txs": 64,
+        "ns": 162384,
+        "ms": 0.162,
+        "us_per_tx": 2.54,
+        "p95_ms": 0.177,
+        "allocs": 1808,
+        "heap_bytes": 558720,
+        "peak_rss": "4.50 MiB"
+      },
+      {
+        "txs": 128,
+        "ns": 330422.7,
+        "ms": 0.33,
+        "us_per_tx": 2.58,
+        "p95_ms": 0.347,
+        "allocs": 3391,
+        "heap_bytes": 1068712,
+        "peak_rss": "4.62 MiB"
+      },
+      {
+        "txs": 256,
+        "ns": 598162.5,
+        "ms": 0.598,
+        "us_per_tx": 2.34,
+        "p95_ms": 0.625,
+        "allocs": 6552,
+        "heap_bytes": 2115588,
+        "peak_rss": "5.37 MiB"
+      }
+    ]
+  },
+  "claims": {
+    "can": [
+      {
+        "title": "Small footprint — final build",
+        "text": "cyte.exe 1,778,688 B = 1.70 MiB (838.2 KiB gzip, sha256 563dffa9…) — 26.1× smaller than anvil.exe (44.3 MiB), 42.4× smaller than cast.exe, 58.2× smaller than forge.exe. monocyte.wasm 356,374 B = 348.0 KiB (130.4 KiB gzip, sha256 51806f5d…) — 130.3× smaller than anvil.exe (130×). Foundry binaries are full developer toolchains; the ratio is packaging-footprint context, not feature equivalence."
+      },
+      {
+        "title": "Fast one-shot CLI startup on this laptop",
+        "text": "Measured on the 10:02 benchmark snapshot: cyte-bench.exe run 600054 --spec monad completes in 9.92 ms median (min 7.61 ms, p90 13.10 ms, cold first-run outlier 50.56 ms); the 45,012-gas program takes 9.54 ms median — ~53× faster to ready than anvil node startup (530.3 ms median to first eth_blockNumber, 3 runs). This is process startup + tiny execution, not an EVM engine benchmark; not re-timed on the final 1.70 MiB binary."
+      },
+      {
+        "title": "Anvil baseline for context",
+        "text": "anvil --network monad --chain-id 143 startup-to-first-RPC = 530.3 ms median; persistent-HTTP eth_call round trip = 0.372 ms median (75 calls, min 0.253 ms, p90 0.648 ms); cast call process-level = 43.1 ms median (20 calls). Anvil was stopped after every run."
+      },
+      {
+        "title": "Zero-import WebAssembly, verified",
+        "text": "Final module 356,374 B = 348.0 KiB: WebAssembly.Module.imports(mod) === []; 11 exports including evm_run_monad_fib, evm_run_cancun_fib, evm_exec_bytecode, monad_exec_bytecode, monad_simulate_json and monad_bloodwork_json (offline Bloodwork), blood_alloc/blood_free, __blood_last_trap_ptr. Phase and throughput timings come from the 10:02 snapshot (292,410 B): compiled in 0.74 ms, instantiated in 0.11 ms, evm_run_monad_fib(100) at 9.29 µs/op (107.7k ops/s), monad_exec_bytecode fib(100) at 11.96 µs/op (83.6k ops/s) in Node 22 / V8 12.4 — with 5,546 gas on Monad and the same output bytes as the native CLI."
+      },
+      {
+        "title": "caps: [] core, zero host imports",
+        "text": "monocyte/package.blood declares caps: []; wasm/package.blood declares caps: [] (its ffi block only declares Blood export symbols); cli/package.blood declares [.Stdio, .Env, .Fs] with no net. WebAssembly.Module.imports(mod) is empty — zero C, zero FFI, zero floats, no WASI, no host functions."
+      },
+      {
+        "title": "The 0-mismatch wall",
+        "text": "303 / 303 native tests (0 failed, 0 lint findings, 362 demo checks, 14 static + 1 dynamic Bloodwork rules) · 81 / 81 executed differential cases vs anvil --network monad (83 run, 2 tx-level skipped, 0 MISMATCH) · 1,494 / 1,500 differential fuzz cases (0 engine mismatches, 6 KNOWN_ORACLE_DIVERGENCE, 0 FLAKY, 0 HARNESS_ERROR, seed 20261231) · 781 EIP-7951 P256 vectors (0 mismatches) · 61 / 61 Ethereum VMTests · BLS12-381 precompiles anvil-checked · cyte audit 58 / 58 blocks clean (1,304 / 1,304 txs across MonadEight, MonadNine, MonadTen) · mainnet 268 / 268 non-system txs across 8 blocks."
+      },
+      {
+        "title": "Real Monad mainnet: 268/268 txs across 8 blocks, 6/6 traces",
+        "text": "Eight sampled mainnet blocks replay exact on status + logs with serial_equivalent: yes on all eight: the five recent blocks — 0x8156574 46/46 (48 conflicts, 33 re-executions, critical path 7 → up to 6.5×), 0x815ba71 24/24 (161 / 20 / 21 → 1.1×), 0x815ba78 14/14 (15 / 8 / 6 → 2.3×), 0x815ba7d 12/12 (37 / 9 / 9 → 1.3×), 0x815ba7c 7/7 (10 / 4 / 5 → 1.4×) — plus MON unlock day 0x771254d 98/98 (478 conflicts, 85 re-executions, critical path 26 → up to 3.7×, 541 pages, 39.3% storage gas), $EMO launch day 0x23fccbd 53/53 (23 / 10 / 5 → 10.6×, 334 pages, 56.7%) and MONAD_TEN activation 0x60a842d 14/14 (6 / 6 / 2 → 7.0×, 330 pages, 56.1%): 268 / 268 non-system transactions, 276 total (8 system skipped). Historical revisions are implemented — MonadEight (from 2025-11-20), MonadNine (from 2026-03-19), MonadTen (from 2026-09-02) — so the historical blocks replay under their own spec (research/historical-replay.md). Block 0x8156574: 387,986 opcodes / 6.61M gas in 57–58 ms engine replay. All 6/6 demo transactions trace exact, including the DEX aggregator via staking 0x1000 (getProposerValId())."
+      },
+      {
+        "title": "In-process throughput (Cancun, single thread)",
+        "text": "cyte bench (frozen 10:02 snapshot, 7 runs): fib_100 6.1 µs, nested_call_16x 7.9 µs, storage_mcopy 7.3 µs, keccak_32x64b 9.9 µs, mulmod_64 12.2 µs, fib_50000 2.77 ms (~0.99 Ggas/s equivalent, ~270M opcodes/s), BN254 pairing 2-pair 882 µs, KZG point eval 2.02 ms. blood bench (source copy, -O3) agrees within ~10–25 % and adds bn254_ecadd 8.2 µs, ecmul 59.4 µs, pairing 1-pair 688 µs / 2-pairs 896 µs; peak RSS ~4–4.2 MiB."
+      },
+      {
+        "title": "Parallel analyzer throughput (MonadTen, synthetic blocks)",
+        "text": "analyze_parallel: 64 txs → 0.162 ms/block (2.54 µs/tx), 128 txs → 0.330 ms (2.58 µs/tx), 256 txs → 0.598 ms (2.34 µs/tx); single-threaded, 4.5–5.4 MiB peak RSS. Expected analysis results verified: reexecutions = N/2, conflict_edges = N/2, critical_path = 2, serial_equivalent = true."
+      },
+      {
+        "title": "Process-level CLI ceiling",
+        "text": "One-shot cyte-bench.exe run for fib(100) = 100.05 tx/s (554,869 gas/s); fib(50000) = 75.71 tx/s (208.2 Mgas/s) — explicitly startup-dominated, not VM throughput."
+      },
+      {
+        "title": "Every block in the audit corpus is clean — all eras",
+        "text": "cyte audit replayed 58 mainnet blocks / 1,304 non-system transactions: 58 / 58 blocks clean, 1,304 / 1,304 matched, zero mismatches, zero fetch errors. MonadTen, MonadNine and MonadEight eras are all exact — the 77 pre-MONAD_TEN log-data divergences from the first audit are fixed by implemented historical specs (research/historical-replay.md). Post-MONAD_TEN subset: 32 / 32 blocks, 814 / 814 txs. Recent window = the original 15-block sample (133 txs); a fresh --latest 15 at final run time (112 txs) is clean too."
+      },
+      {
+        "title": "Real OS threads: the measured pipeline beats serial (serial_equivalent verified)",
+        "text": "cyte par (pipelined executor: recorded-delta commit + parallel state decode, default 4 workers): on 0x8156574 the full pipeline runs in 26.76 ms vs 42.28 ms serial = 1.39× (setup 1.42 / optimistic 2.28 / commit 23.04 ms; 33 dependent txs re-execute, 13 clean txs apply deltas); on unlock day 0x771254d 60.88 ms vs 61.96 ms serial = 1.06× — near its serial-dependency floor (84 / 98 txs re-execute). Synthetic heavy-SSTORE blocks reach 2.01× vs serial (128 txs) and 2.72× vs 1 worker (64 txs). Every measured row verified serial_equivalent: yes."
+      },
+      {
+        "title": "The dashboard server is a Blood binary",
+        "text": "cyte serve replaces the Node proxy on the default path: pure Blood on the official http package, binds 127.0.0.1 only, serves dashboard/ + fixtures, and runs trace/block/pages replays and Bloodwork in-process with identical CLI JSON plus _meta. cyte serve --live spawns the live ingestor. Open Monocyte Dashboard.bat launches the final 1.70 MiB build/cyte.exe serve --live and falls back to node dashboard/serve.mjs when it is absent."
+      },
+      {
+        "title": "Traces now carry a call tree, decoded logs and revert reasons",
+        "text": "cyte trace --json adds selector / selector_name / selector_signature, revert_reason_kind / revert_reason (Error(string), Panic(uint256) named codes, raw, empty), call_tree_frames / call_tree[] and log_decodes[] — additive fields, raw logs unchanged. Saved fixtures: USDC 3 frames / 2 decoded logs, DEX swap 21 frames / 2 decoded logs, aggregator 33 frames / 3 decoded logs. Decoders cover ERC-20/721/1155, WETH, Uniswap V2/V3, EIP-3009, ownership/roles and Paused."
+      },
+      {
+        "title": "LIVE: every block and transaction, decoded in Blood",
+        "text": "cyte live polls Monad mainnet in one batched JSON-RPC request per tick and decodes every block in Blood: tx types, selectors, decoded log kinds, ERC-20 transfers, contract activity and per-tx rows (txs[]), plus deep replays (match, steps, conflicts, critical path, parallelism, pages) every 16th block. Measured 60 s run: 196 blocks = 3.27 blocks/s, avg lag ~1.6 s, deep replay avg 757 ms (373–1,135 ms, 12 runs, all matched), 0.69 HTTP requests/block, feed fresh p50 465 ms (research/live.md)."
+      },
+      {
+        "title": "BLOODWORK: contract scanner — static + live",
+        "text": "14 static rules grounded in verified Monad-vs-Ethereum differences plus 1 dynamic traced page-packing rule; score = max(0, 100 − 15·bleed − 5·warn − 1·info); findings sorted BLEED → WARN → INFO. Reference results: USDC tx 65/100 (1 bleed, 4 warn), USDC contract 80/100 (0/4/0), bytecode demo 85/100 (0/3/0), CLZ on Cancun 98/100 (0/0/2). Surfaces: cyte bloodwork <hex|@file> | --tx | --address, GET /api/bloodwork?code|tx|address, wasm export monad_bloodwork_json (offline, identical report bytes) and the dashboard BLOODWORK tab (research/bloodwork.md)."
+      }
+    ],
+    "cannot": [
+      {
+        "title": "No head-to-head runtime benchmark exists",
+        "text": "Nothing in our data measures Monocyte against monad-revm, revm, or anvil's EVM execution on the same bytecode. The anvil numbers are node startup (530 ms), JSON-RPC round trip (0.37 ms, including HTTP + a 13-gas contract) and cast CLI process latency (43 ms) — none is an EVM-execution comparison. The 9.9 ms cyte run is process launch + parsing, not an EVM speed claim either."
+      },
+      {
+        "title": "“Blood is X× faster than Rust” is not established",
+        "text": "The only Blood-vs-Rust engine numbers are inherited blood-evm v0.2.0 vs revm v19.7.0 Cancun results on an Apple M4 Max. They are mixed — faster on 5 of 8 workloads (incl. BN254 pairing 2.79×, nested_call_16x 1.97×), slower on fib_50000 by 16 %, mulmod_64 by 25 %, KZG by 1.44× — not from this machine, not MonadTen, and not the current snapshot. The honest framing is “faster than Rust revm on 5 of 8 microbenchmarks, slower on 3”."
+      },
+      {
+        "title": "“Faster than Monad's node” is a different game",
+        "text": "A Monad node does consensus, networking, state DB and more. Monocyte is a pocket execution replica for replay, tracing and teaching — comparing its millisecond replay to a validator is not a like-for-like claim."
+      },
+      {
+        "title": "Do not attribute the inherited scorecard to Monad",
+        "text": "The fork scorecard is Cancun-spec data from a different machine. Since then Monocyte changed gas rules, added precompiles, P256, BLS, the parallel analyzer, EIP-7702, reserve and staking support, historical specs (MonadEight / MonadNine), live ingest, Bloodwork and more, and its snapshot grew (final 1.70 MiB CLI / 348.0 KiB Wasm vs fork 665.4 KiB / 165.3 KiB)."
+      },
+      {
+        "title": "In-process benchmarks are Cancun, not MonadTen",
+        "text": "cyte bench and all monocyte.bench_* functions call Evm.new(SpecId.Cancun) + transact_readonly(). MonadTen in-process was only measured via monad_exec_bytecode in Wasm (fib(100): 5,546 gas) and the synthetic parallel-analysis blocks. Do not present Cancun numbers as Monad gas-schedule throughput."
+      },
+      {
+        "title": "Process-level tx/s and gas/s are not VM throughput",
+        "text": "cyte run fib(100) at 100 tx/s reflects ~9.7 ms process startup vs ~6 µs execution; fib(50000)'s 208 Mgas/s is an amortized startup + execution number."
+      },
+      {
+        "title": "Parallel analyzer numbers are analysis cost, not speed-up",
+        "text": "analyze_parallel executes each tx three times serially plus deep copies on a synthetic one-SSTORE-per-tx block, single-threaded. No speed-up claim vs serial execution or vs anvil/monad-revm, and no production block-time claim. “Up to 6.5×” on block 0x8156574 is the critical-path bound 46 ÷ 7, not a measured wall-clock speed-up; cyte par is the measured counterpart (1.39× full pipeline vs serial)."
+      },
+      {
+        "title": "Wasm timings are Node 22 / V8 12.4 on this laptop only",
+        "text": "The benchmark suite did not measure Safari, Firefox or mobile, and the numbers are from the 292,410 B snapshot — not re-timed on the final 356,374 B module. The Lab tab and the BLOODWORK offline scan run the final module live in your browser as a demo, not a benchmark."
+      },
+      {
+        "title": "Snapshot and shared-machine caveats",
+        "text": "Speed timings were measured on the 10:02 benchmark snapshot (cyte-bench.exe 1,178,112 B, monocyte-bench.wasm 292,410 B) during a session where other agents were rebuilding binaries; noise of ±10–30 % is possible. Final artifacts differ (cyte.exe 1,778,688 B = 1.70 MiB, monocyte.wasm 356,374 B = 348.0 KiB); sizes, ratios and correctness receipts here are from the final build, speed timings (startup, wasm loops, in-process bench) were not re-run on it."
+      },
+      {
+        "title": "Verification results come from the project's own runs",
+        "text": "Tests, fuzz, diff harness, mainnet replays and traces are reported in STATS.md, REPORT.md and research/ — they were not independently reproduced by the benchmark pass. Monocyte is pre-alpha and unaudited: a pocket replica for tracing and learning, not a node, not for consensus or real-money custody."
+      },
+      {
+        "title": "“Up to 6.5×” is a conflict-wave upper bound, not wall-clock",
+        "text": "cyte block's speedup_up_to (6.5× on 0x8156574, 3.7× on unlock day, 10.6× on $EMO launch day, 7.0× on activation) is tx_count ÷ critical_path from the conflict-graph analysis. cyte par measures the real pipeline: 1.39× vs serial on 0x8156574 (42.28 → 26.76 ms) and 1.06× on unlock day (61.96 → 60.88 ms) — unlock day is near its serial-dependency floor (84 / 98 txs re-execute). No production block-time claim."
+      },
+      {
+        "title": "Audit corpus is a 58-block sample across three eras, not all of history",
+        "text": "58 blocks / 1,304 txs are clean across MonadTen, MonadNine and MonadEight. Revisions before MonadEight (2025-11-20) are not implemented, system transactions are skipped, and the recent window is a 15-block `--latest` sample (112 txs at run time) — not a full-history sweep and not a node."
+      },
+      {
+        "title": "cyte serve is single-threaded and the dashboard is not a node",
+        "text": "http.serve is one poll loop: a live replay blocks other requests for ~1–4 s (the live feed runs in its own child process). It serves local files, fixtures, replays, live feed reads and Bloodwork only — not a node, no consensus, no custody, no signing. Node serve.mjs remains the fallback server."
+      }
+    ]
+  },
+  "sources": [
+    {
+      "label": "STATS.md",
+      "note": "final stat sheet: artifacts, exactness wall, 5-block table, can/cannot wording"
+    },
+    {
+      "label": "REPORT.md",
+      "note": "full verification report + limitations & gaps (§9)"
+    },
+    {
+      "label": "research/benchmarks.md",
+      "note": "footprint · startup · wasm · in-process · parallel analyzer · claims"
+    },
+    {
+      "label": "research/fuzz-report.md",
+      "note": "1,500-case differential fuzz: 1,494 match, 0 engine mismatches, 6 known oracle divergences (seed 20261231)"
+    },
+    {
+      "label": "research/diff-cyte-vs-anvil.md",
+      "note": "83-case differential harness + rerun addendum (81 / 0 / 2)"
+    },
+    {
+      "label": "research/trace-demo.md",
+      "note": "live Monad mainnet replays via cyte trace (6 / 6)"
+    },
+    {
+      "label": "research/block-demo.md",
+      "note": "live block replay, parallel analysis, pages + addenda (268 / 268 across 8 blocks)"
+    },
+    {
+      "label": "research/rpc-capabilities.md",
+      "note": "Monad RPC endpoint matrix and method probes"
+    },
+    {
+      "label": "scratch/bench/bench-results.json",
+      "note": "raw benchmark JSON (212 KiB)"
+    },
+    {
+      "label": "scratch/fuzz/fuzz-results.json",
+      "note": "raw fuzz results (all 800 cases)"
+    },
+    {
+      "label": "research/audit-report.md",
+      "note": "cyte audit corpus: 58 blocks / 1,304 txs, 58/58 blocks clean across MonadEight, MonadNine, MonadTen"
+    },
+    {
+      "label": "research/parallel-measured.md",
+      "note": "cyte par: pipelined executor measured on real OS threads (1.39× / 1.06×) + synthetic scaling"
+    },
+    {
+      "label": "research/serve-blood.md",
+      "note": "cyte serve Blood HTTP server: routes, parity, caveats"
+    },
+    {
+      "label": "cli/calltree.blood",
+      "note": "trace call tree, log decoders, revert reasons, selector names"
+    },
+    {
+      "label": "research/live.md",
+      "note": "cyte live ingestor: RPC batching, 196 blocks/60 s, deep replay avg 757 ms, feed schema, /api/live"
+    },
+    {
+      "label": "research/bloodwork.md",
+      "note": "Bloodwork: 14 static + 1 dynamic rules, score formula, JSON schema, CLI + wasm + /api/bloodwork"
+    },
+    {
+      "label": "research/historical-replay.md",
+      "note": "MonadEight / MonadNine / MonadTen historical specs; 77 pre-MONAD_TEN divergences fixed"
+    }
+  ],
+  "reproduce": [
+    "cyte verify-vectors",
+    "blood test --release --engine native",
+    "cyte audit --latest 15 --json",
+    "cyte block 0x8156574",
+    "cyte par 0x8156574 --rpc https://rpc2.monad.xyz --runs 5",
+    "cyte serve",
+    "scratch/fuzz/fuzz.ps1",
+    "scratch/bench/bench.ps1",
+    "cyte bloodwork 0x3260013b506000545060c8545000",
+    "cyte live --once"
+  ],
+  "finePrint": "not a node · not custody · unaudited pre-alpha · simulation & tooling only · no head-to-head vs monad-revm yet · speed timings from the 10:02 snapshot on one Windows laptop · 31 Dec 2026 final build · every report in research/",
+  "wall": [
+    {
+      "id": "fuzz",
+      "kicker": "DIFFERENTIAL FUZZ",
+      "big": "1,494",
+      "sep": "/",
+      "rest": "1,500",
+      "detail": "random programs vs <b>anvil --network monad</b> · <b>0 engine mismatches</b> · 6 known oracle divergences",
+      "source": "research/fuzz-report.md"
+    },
+    {
+      "id": "diff",
+      "kicker": "DIFFERENTIAL HARNESS",
+      "big": "81",
+      "sep": "/",
+      "rest": "81",
+      "detail": "curated edge cases · 83 run · 0 mismatches · 2 covered by unit tests",
+      "source": "research/diff-cyte-vs-anvil.md"
+    },
+    {
+      "id": "mainnet",
+      "kicker": "REAL MAINNET REPLAY",
+      "big": "268",
+      "sep": "/",
+      "rest": "268",
+      "detail": "txs replayed exact across <b>8 blocks</b> (status + logs) · incl. unlock day 98/98 · historical eras exact",
+      "source": "research/block-demo.md"
+    },
+    {
+      "id": "p256",
+      "kicker": "P256 VECTORS · EIP-7951",
+      "big": "781",
+      "sep": "/",
+      "rest": "781",
+      "detail": "official vectors cross-checked · pure-Blood secp256r1 verifier at 0x0100",
+      "source": "monocyte/README.md · p256.blood"
+    },
+    {
+      "id": "tests",
+      "kicker": "TEST SUITE · FINAL BUILD",
+      "big": "303",
+      "sep": "/",
+      "rest": "303",
+      "detail": "passed on the final build · <b>0 lint findings</b> · 362 demo checks · 14 static + 1 dynamic Bloodwork rules · <b>editable in receipts.json</b>",
+      "source": "blood test · blood lint · demo/test_wasm.mjs"
+    },
+    {
+      "id": "size",
+      "kicker": "SIZE · vs FOUNDRY'S ANVIL",
+      "big": "130",
+      "sep": "×",
+      "rest": "",
+      "detail": "<b>348 KB</b> zero-import wasm vs 44.3 MB anvil.exe · CLI 1.70 MB is 26× smaller",
+      "source": "research/benchmarks.md"
+    },
+    {
+      "id": "speed",
+      "kicker": "TIME TO AN ANSWER",
+      "big": "53",
+      "sep": "×",
+      "rest": "",
+      "detail": "<b>9.9 ms</b> cyte run vs <b>530 ms</b> anvil boot · 807 txs/s with full opcode tracing <span style='color:var(--muted-2)'>· 10:02 snapshot</span>",
+      "source": "research/benchmarks.md"
+    },
+    {
+      "id": "purity",
+      "kicker": "THE PURITY CLAUSE",
+      "big": "0 C",
+      "sep": "·",
+      "rest": "0 FFI",
+      "detail": "<b>caps: []</b> · 0 wasm imports · 0 floats · 100% pure Blood · ~270M opcodes/s in-process",
+      "source": "package.blood · wasm_embed.js"
+    }
+  ],
+  "audit": {
+    "title": "The corpus",
+    "kicker": "CYTE AUDIT · MONAD MAINNET CORPUS · THREE SPECS",
+    "headline": "58/58",
+    "headlineLabel": "blocks clean · 1,304/1,304 txs matched",
+    "text": "cyte audit replayed 58 mainnet blocks (1,304 non-system transactions) across every era on the final build — MonadEight (from 2025-11-20), MonadNine (from 2026-03-19) and MonadTen (from 2026-09-02). Every block is clean: 58 / 58 blocks, 1,304 / 1,304 transactions, zero mismatches, zero fetch errors. The 77 pre-MONAD_TEN log-data divergences from the first audit are gone: historical revisions are now implemented and replayed under their own spec (research/historical-replay.md). The post-MONAD_TEN subset is still 32 / 32 blocks and 814 / 814 txs. The recent window is the original 15-block sample (133 txs); a fresh --latest 15 at final run time (112 txs) is clean as well.",
+    "stats": [
+      {
+        "v": "58",
+        "k": "BLOCKS CLEAN · ALL ERAS"
+      },
+      {
+        "v": "1,304/1,304",
+        "k": "TXS EXACT · 0 MISMATCHES"
+      },
+      {
+        "v": "32/32",
+        "k": "POST-MONAD_TEN BLOCKS · 814/814"
+      },
+      {
+        "v": "3",
+        "k": "SPEC ERAS · MONADEIGHT · NINE · TEN"
+      }
+    ],
+    "eras": [
+      {
+        "era": "Recent · latest 15",
+        "range": "135,677,615..135,677,629",
+        "blocks": 15,
+        "clean": 15,
+        "checked": 133,
+        "matched": 133,
+        "mismatches": 0,
+        "group": "post",
+        "note": "MonadTen · original 15-block window (a fresh --latest 15 is also clean: 112/112)"
+      },
+      {
+        "era": "Unlock day",
+        "range": "124,855,628..124,855,632",
+        "blocks": 5,
+        "clean": 5,
+        "checked": 487,
+        "matched": 487,
+        "mismatches": 0,
+        "group": "post",
+        "note": "MonadTen"
+      },
+      {
+        "era": "Era ~120M",
+        "range": "120,000,000..120,000,007",
+        "blocks": 8,
+        "clean": 8,
+        "checked": 108,
+        "matched": 108,
+        "mismatches": 0,
+        "group": "post",
+        "note": "MonadTen"
+      },
+      {
+        "era": "Activation boundary",
+        "range": "101,352,490..101,352,496",
+        "blocks": 7,
+        "clean": 7,
+        "checked": 134,
+        "matched": 134,
+        "mismatches": 0,
+        "group": "post",
+        "note": "4 MonadTen + 3 MonadNine blocks — exact"
+      },
+      {
+        "era": "Era ~89.525M",
+        "range": "89,525,000..89,525,007",
+        "blocks": 8,
+        "clean": 8,
+        "checked": 111,
+        "matched": 111,
+        "mismatches": 0,
+        "group": "post",
+        "note": "MonadNine · 49 divergences fixed by historical replay"
+      },
+      {
+        "era": "Era ~60M",
+        "range": "60,000,000..60,000,007",
+        "blocks": 8,
+        "clean": 8,
+        "checked": 46,
+        "matched": 46,
+        "mismatches": 0,
+        "group": "post",
+        "note": "MonadNine · 6 divergences fixed"
+      },
+      {
+        "era": "$EMO launch day",
+        "range": "37,735,610..37,735,616",
+        "blocks": 7,
+        "clean": 7,
+        "checked": 285,
+        "matched": 285,
+        "mismatches": 0,
+        "group": "post",
+        "note": "MonadEight · 22 divergences fixed"
+      }
+    ]
+  },
+  "parallel": {
+    "title": "Measured threads",
+    "buildComparison": {
+      "workers": 4, "runs": 15, "pairs": 5,
+      "baselineSha256": "b2bd783121f7af1ca8c94ebaba454626c600a259f1282c9cdcb02297201f2fe7",
+      "candidateSha256": "6ac54641012dfddfc303a87aea0b6daca130f5f180883aca0cea283a27ad7862",
+      "blocks": [
+        { "block": 135619956, "txs": 46, "reruns": 33, "before": [30.32, 21.57], "after": [22.26, 16.83], "vsSerial": 1.33 },
+        { "block": 124855629, "txs": 98, "reruns": 84, "before": [53.86, 56.23], "after": [39.31, 42.14], "vsSerial": 0.93 }
+      ]
+    },
+    "kicker": "CYTE PAR · PIPELINED OPTIMISTIC EXECUTOR ON REAL OS THREADS",
+    "headline": "1.39×",
+    "headlineLabel": "measured full pipeline vs serial · 0x8156574 · 42.28 ms → 26.76 ms · 4 workers",
+    "intro": "The second-pass executor applies recorded deltas instead of re-executing clean txs and decodes the block-start state in parallel workers. On 0x8156574 (46 txs) the full pipeline now beats serial: 42.28 ms → 26.76 ms = 1.39× (setup 1.42 / optimistic pass 2.28 / commit 23.04 ms, 4 workers; only 33 dependent txs re-execute, 13 clean txs apply deltas). Unlock day 0x771254d (98 txs): 61.96 → 60.88 ms = 1.06× — near its serial-dependency floor (84 / 98 txs re-execute; 90.8% of gas sits in those re-executions). Synthetic blocks reach 2.01× vs serial (128 txs) and 2.72× vs 1 worker (64 txs). Every measured row verifies serial_equivalent: yes.",
+    "real": [
+      {
+        "name": "0x8156574 · 46 txs · 4 workers (default)",
+        "fixture": "block-demo",
+        "serial": "42.28 ms",
+        "setup": "1.42 ms",
+        "parallel": "2.28 ms",
+        "commit": "23.04 ms",
+        "total": "26.76 ms",
+        "vsSerial": "1.39×",
+        "workers": 4,
+        "reexec": "33 dependent txs re-execute · 13 clean txs apply deltas · 48 conflict edges",
+        "note": "Setup 69.86 → 1.42 ms and commit 105.32 → 23.04 ms vs the first-pass baseline, which ran 0.59× full wall-clock. Min total 23.55 ms vs min serial 28.12 ms."
+      },
+      {
+        "name": "0x771254d · 98 txs · unlock day · 4 workers (default)",
+        "fixture": "block-unlock",
+        "serial": "61.96 ms",
+        "setup": "1.74 ms",
+        "parallel": "2.59 ms",
+        "commit": "57.00 ms",
+        "total": "60.88 ms",
+        "vsSerial": "1.06×",
+        "workers": 4,
+        "reexec": "84 dependent txs re-execute · 476 conflict edges",
+        "note": "90.8% of this block's gas sits in the 84 dependent re-executions (22 optimistically invalid + 56 gas-changed + 6 same-gas read-dirty) — the pipeline can only win the ~9% clean-delta saving minus overhead. Median 1.06×, min run 0.97×."
+      }
+    ],
+    "scales": [
+      {
+        "label": "real · 0x8156574 · 46 txs · 4 workers",
+        "a": 42.28,
+        "b": 26.76,
+        "aLabel": "serial",
+        "bLabel": "pipeline",
+        "x": "1.39×"
+      },
+      {
+        "label": "real · 0x771254d · 98 txs · 4 workers",
+        "a": 61.96,
+        "b": 60.88,
+        "aLabel": "serial",
+        "bLabel": "pipeline",
+        "x": "1.06×"
+      },
+      {
+        "label": "synthetic · N=128 · 4 workers",
+        "a": 47.02,
+        "b": 23.5,
+        "aLabel": "serial",
+        "bLabel": "pipeline",
+        "x": "2.01×"
+      }
+    ],
+    "synthetic": {
+      "headline": "2.01×",
+      "label": "pipeline total vs serial · N=128 txs × 1,000 SSTOREs · 4 workers · 47.02 → 23.50 ms · 2.72× vs 1 worker at N=64 (29.80 → 10.93 ms)",
+      "rows": [
+        {
+          "n": 64,
+          "iters": 1000,
+          "bestW": 4,
+          "serial": "21.53 ms",
+          "pipeline": "10.93 ms",
+          "x": "1.95×",
+          "vs1w": "2.72×"
+        },
+        {
+          "n": 128,
+          "iters": 1000,
+          "bestW": 4,
+          "serial": "47.02 ms",
+          "pipeline": "23.50 ms",
+          "x": "2.01×",
+          "vs1w": "2.30×"
+        },
+        {
+          "n": 256,
+          "iters": 1000,
+          "bestW": 8,
+          "serial": "79.20 ms",
+          "pipeline": "55.52 ms",
+          "x": "1.47×",
+          "vs1w": "1.80×"
+        }
+      ]
+    },
+    "caveat": "Honest caveats: 0x771254d is close to its serial-dependency floor (84 / 98 txs re-execute; median 1.06×, min run 0.97×) — the win there is thin by construction. Raw milliseconds are not apples-to-apples with the first-pass numbers (default workers 32 → 4, --opt z --lto full, and core EVM/rpc files changed during the session); the within-run serial ÷ total ratio and the phase split are the comparable signals. Conflict-wave speedups from analyze_parallel (6.5× on 0x8156574, 3.7× unlock day, 10.6× $EMO launch day, 7.0× activation) remain analysis upper bounds, not wall-clock. serial_equivalent = yes on every measured row. Wasm has one task thread. Intel i9-14900HX · 32 logical processors · medians over 5–7 runs · 2026-12-31."
+  },
+  "serve": {
+    "title": "One Blood binary",
+    "kicker": "CYTE SERVE · THE DASHBOARD SERVER, ENTIRELY IN BLOOD",
+    "headline": "cyte serve",
+    "headlineLabel": "dashboard + API + engine in a single native executable",
+    "points": [
+      {
+        "k": "SAME CONTRACT",
+        "v": "GET /api/health · /api/fixtures · /api/trace · /api/block · /api/pages · /api/live · /api/live/blocks · /api/live/status · /api/bloodwork — same keys, same validation errors, CLI JSON plus _meta."
+      },
+      {
+        "k": "IN-PROCESS",
+        "v": "Calls cmd_trace / cmd_block / cmd_pages / bloodwork directly with stdout captured — no subprocess per request, and new CLI fields show up automatically."
+      },
+      {
+        "k": "LOCAL ONLY",
+        "v": "Binds 127.0.0.1 only, serves dashboard/ static files + saved fixtures, blocks /vendor and dotfiles, 405 on non-GET. cyte serve --live spawns the ingestor; Node serve.mjs stays as the fallback."
+      },
+      {
+        "k": "ONE POLL LOOP",
+        "v": "http.serve is single-threaded: a live replay blocks other requests for ~1–4 s while the live feed streams from its own child process. Fine for a single local user — stated in the gaps."
+      }
+    ]
+  },
+  "traceFields": {
+    "kicker": "CYTE TRACE · ADDITIVE FIELDS",
+    "title": "A call tree, decoded logs and the revert reason",
+    "frames": [
+      {
+        "label": "USDC transferWithAuthorization",
+        "fixture": "trace-usdc",
+        "frames": 3,
+        "steps": 1674,
+        "selector": "0xe3ee160e · transferWithAuthorization",
+        "decoded": 2
+      },
+      {
+        "label": "DEX swap",
+        "fixture": "trace-swap",
+        "frames": 21,
+        "steps": 9482,
+        "selector": "0xdd8d36ab · unknown selector",
+        "decoded": 2
+      },
+      {
+        "label": "DEX aggregator",
+        "fixture": "trace-aggregator",
+        "frames": 33,
+        "steps": 19628,
+        "selector": "0x0c7abd22 · unknown selector",
+        "decoded": 3
+      }
+    ],
+    "note": "call_tree[] carries depth, parent, entry/exit step, steps, gas in/out and outcome per frame. log_decodes[] references the unchanged raw logs[]; revert_reason_kind is error | panic | raw | empty. Decoders: ERC-20 Transfer/Approval, ERC-721/1155, WETH, Uniswap V2/V3, EIP-3009, ownership/roles, Paused."
+  }
+}

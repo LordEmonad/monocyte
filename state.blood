@@ -1,0 +1,1009 @@
+namespace monocyte
+
+/// Storage slot key `(address, slot)` for persistent storage, tx-original snapshots,
+/// transient storage (EIP-1153), and EIP-2929 warm storage tracking.
+@derive(Copy, Eq, Hash)
+pub struct StorageKey {
+    pub address: Address
+    pub slot: blood_u256.U256
+}
+
+/// A single unit of world state accessed by a transaction. Recorded on `WorldState` while
+/// `access_enabled` is true (see `WorldState.begin_access_log` / `end_access_log`), used by the
+/// optimistic parallel executor / conflict analyzer (`monad_parallel.blood`).
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessKey {
+    Storage { address: Address, slot: blood_u256.U256 },
+    Balance { address: Address },
+    Nonce { address: Address },
+    Code { address: Address },
+}
+
+/// Reads and (non-reverted) writes collected for one transaction's access log.
+@derive(Eq, Show)
+pub struct TxAccess {
+    pub reads: Vec<AccessKey>
+    pub writes: Vec<AccessKey>
+}
+
+/// Two access keys conflict when they name the same state cell (`AccessKey` equality).
+@inline
+pub fn AccessKey.conflicts_with(a: AccessKey, b: AccessKey) -> bool {
+    a == b
+}
+
+/// Account state stored in `WorldState`'s flat arena.
+pub struct Account {
+    pub address: Address
+    pub balance: blood_u256.U256
+    pub nonce: u64
+    pub code: Vec<u8>
+    pub code_hash: B256
+    pub jumpdests: Vec<u8>
+    pub created_in_tx: bool
+    pub exists: bool
+}
+
+/// Computes the `JUMPDEST` validity table (`1` = valid `JUMPDEST`, `0` = invalid or PUSH immediate).
+pub fn analyze_jumpdests(code: [u8]) -> Vec<u8> {
+    let n: u64 = code.len()
+    let map: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let pc: u64 = 0
+    while pc < n {
+        let op: u8 = code[pc]
+        if op == 0x5Bu8 {
+            map[pc] = 1u8
+            pc += 1
+        } else if op >= 0x60u8 && op <= 0x7Fu8 {
+            let push_bytes: u64 = (op - 0x5Fu8).to_u64()
+            pc += 1 + push_bytes
+        } else {
+            pc += 1
+        }
+    }
+    map
+}
+
+pub fn Account.empty(address: Address) -> Account {
+    Account {
+        address,
+        balance: blood_u256.ZERO,
+        nonce: 0,
+        code: Vec.new<u8>(),
+        code_hash: EMPTY_CODE_HASH,
+        jumpdests: Vec.new<u8>(),
+        created_in_tx: false,
+        exists: false,
+    }
+}
+
+pub fn Account.with_code(address: Address, balance: blood_u256.U256, nonce: u64, code: [u8]) -> Account {
+    let code_vec: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    code_vec.push_bytes(code)
+    let code_hash: B256 = if code.len() == 0 {
+        EMPTY_CODE_HASH
+    } else {
+        B256.from_bytes32(keccak256(code))
+    }
+    let jumpdests: Vec<u8> = analyze_jumpdests(code)
+    Account {
+        address,
+        balance,
+        nonce,
+        code: move code_vec,
+        code_hash,
+        jumpdests: move jumpdests,
+        created_in_tx: false,
+        exists: true,
+    }
+}
+
+/// Per-(address, page) bookkeeping for Monad's page-based `SSTORE` schedule (MIP-8):
+/// whether a value-changing store already hit the page, the net change in nonzero slots since
+/// tx start, and its high-water mark.
+@derive(Copy, Eq, Show)
+pub struct PageState {
+    pub written: bool,
+    pub net: i64,
+    pub high: i64,
+}
+
+/// Returns the storage-access warmth key for `(address, slot)` under `spec`: the exact slot on
+/// Ethereum and pre-MIP-8 Monad (`MonadEight`/`MonadNine`), or the 128-slot page base
+/// (`slot & ~127`, MIP-8) on `MonadTen` (`monad-revm` `journal.rs` `page_access_enabled` is
+/// gated on `MonadTen.is_enabled_in(spec)`).
+@inline
+pub fn storage_warm_key(spec: SpecId, address: Address, slot: blood_u256.U256) -> StorageKey {
+    if spec.has_monad_ten() {
+        return StorageKey {
+            address,
+            slot: blood_u256.U256 {
+                w0: slot.w0 & 0xFFFF_FFFF_FFFF_FF80u64,
+                w1: slot.w1,
+                w2: slot.w2,
+                w3: slot.w3,
+            },
+        }
+    }
+    StorageKey { address, slot }
+}
+
+/// Reversible state mutation recorded in the transactional journal.
+pub enum JournalEntry {
+    AccountExistence { idx: u64, prev_exists: bool, prev_created: bool },
+    BalanceChange { idx: u64, prev: blood_u256.U256 },
+    NonceChange { idx: u64, prev: u64 },
+    CodeChange { idx: u64, prev_code: Vec<u8>, prev_hash: B256, prev_jumpdests: Vec<u8> },
+    StorageChange { key: StorageKey, prev: blood_u256.U256, had_key: bool },
+    TransientChange { key: StorageKey, prev: blood_u256.U256, had_key: bool },
+    WarmAddressAdded { address: Address },
+    WarmStorageAdded { key: StorageKey },
+    PageStateChange { key: StorageKey, prev: PageState, had_key: bool },
+    SelfDestructAdded { address: Address },
+    TouchedAdded { address: Address },
+}
+
+/// Opaque snapshot handle for nested frame rollback (`REVERT` / exceptional halt).
+@derive(Copy, Eq)
+pub struct Checkpoint {
+    pub journal_len: u64
+    pub logs_len: u64
+    pub refund: i64
+    /// Length of `WorldState.access_writes` at the checkpoint: writes recorded in a reverted
+    /// child frame are truncated away (reads are kept as a conservative over-approximation).
+    pub access_writes_len: u64
+}
+
+/// Complete mutable EVM world state with flat storage, EIP-2929 warm tracking,
+/// EIP-1153 transient storage, EIP-6780 selfdestruct set, and transactional rollback journal.
+pub struct WorldState {
+    pub accounts: Vec<Account>
+    pub account_index: Map<Address, u64>
+    pub storage: Map<StorageKey, blood_u256.U256>
+    pub tx_original_storage: Map<StorageKey, blood_u256.U256>
+    pub transient: Map<StorageKey, blood_u256.U256>
+    pub warm_addresses: Set<Address>
+    pub warm_storage: Set<StorageKey>
+    /// Monad (`MONAD_TEN`) page-based SSTORE bookkeeping, keyed by `storage_warm_key`.
+    pub page_states: Map<StorageKey, PageState>
+    pub selfdestructs: Set<Address>
+    pub touched_accounts: Set<Address>
+    /// Pre-transaction original balances captured on first balance touch in a tx.
+    pub tx_original_balances: Map<Address, blood_u256.U256>
+    /// Monad reserve-balance tracker state for the active transaction.
+    pub reserve_active: bool
+    pub reserve_sender: Address
+    pub reserve_sender_gas_fees: blood_u256.U256
+    pub reserve_sender_can_dip: bool
+    /// Whether the MonadNine+ init-selfdestruct reserve-balance exemption is active
+    /// (`monad-revm` `reserve_balance/tracker.rs`: `allow_init_selfdestruct_exemption`).
+    pub reserve_allow_init_selfdestruct: bool
+    pub reserve_known: Set<Address>
+    pub reserve_thresholds: Map<Address, blood_u256.U256>
+    pub reserve_failed: Set<Address>
+    pub reserve_reverted_violation: bool
+    pub journal: Vec<JournalEntry>
+    pub logs: Vec<Log>
+    pub refund: i64
+    /// When true, state reads/writes are appended to `access_reads` / `access_writes`.
+    /// Off by default: zero behaviour change for normal execution.
+    pub access_enabled: bool
+    pub access_reads: Vec<AccessKey>
+    pub access_writes: Vec<AccessKey>
+}
+
+pub fn WorldState.new() -> WorldState {
+    WorldState {
+        accounts: Vec.new<Account>(),
+        account_index: Map.new<Address, u64>(),
+        storage: Map.new<StorageKey, blood_u256.U256>(),
+        tx_original_storage: Map.new<StorageKey, blood_u256.U256>(),
+        transient: Map.new<StorageKey, blood_u256.U256>(),
+        warm_addresses: Set.new<Address>(),
+        warm_storage: Set.new<StorageKey>(),
+        page_states: Map.new<StorageKey, PageState>(),
+        selfdestructs: Set.new<Address>(),
+        touched_accounts: Set.new<Address>(),
+        tx_original_balances: Map.new<Address, blood_u256.U256>(),
+        reserve_active: false,
+        reserve_sender: ZERO_ADDRESS,
+        reserve_sender_gas_fees: blood_u256.ZERO,
+        reserve_sender_can_dip: false,
+        reserve_allow_init_selfdestruct: false,
+        reserve_known: Set.new<Address>(),
+        reserve_thresholds: Map.new<Address, blood_u256.U256>(),
+        reserve_failed: Set.new<Address>(),
+        reserve_reverted_violation: false,
+        journal: Vec.new<JournalEntry>(),
+        logs: Vec.new<Log>(),
+        refund: 0i64,
+        access_enabled: false,
+        access_reads: Vec.new<AccessKey>(),
+        access_writes: Vec.new<AccessKey>(),
+    }
+}
+
+/// Enables per-transaction access recording and clears any previous reads/writes.
+pub fn WorldState.begin_access_log(mut state: WorldState) {
+    state.access_enabled = true
+    state.access_reads.clear()
+    state.access_writes.clear()
+}
+
+/// Disables access recording, returning copies of the collected reads/writes and clearing the log.
+pub fn WorldState.end_access_log(mut state: WorldState) -> TxAccess {
+    state.access_enabled = false
+    let reads: Vec<AccessKey> = Vec.with_capacity<AccessKey>(state.access_reads.len())
+    for i in 0..state.access_reads.len() {
+        reads.push(state.access_reads[i])
+    }
+    let writes: Vec<AccessKey> = Vec.with_capacity<AccessKey>(state.access_writes.len())
+    for i in 0..state.access_writes.len() {
+        writes.push(state.access_writes[i])
+    }
+    state.access_reads.clear()
+    state.access_writes.clear()
+    TxAccess { reads: move reads, writes: move writes }
+}
+
+/// Appends `key` to the access-log read set when access recording is enabled.
+pub fn WorldState.record_access_read(mut state: WorldState, key: AccessKey) {
+    if state.access_enabled {
+        state.access_reads.push(key)
+    }
+}
+
+/// Appends `key` to the access-log write set when access recording is enabled.
+pub fn WorldState.record_access_write(mut state: WorldState, key: AccessKey) {
+    if state.access_enabled {
+        state.access_writes.push(key)
+    }
+}
+
+/// Ensures an arena slot exists for `address` (with `exists = false` if new) and returns its index.
+pub fn WorldState.ensure_slot(mut state: WorldState, address: Address) -> u64 {
+    if state.account_index.get_view(address) is .Some(idx_v) {
+        return idx_v
+    }
+    let idx: u64 = state.accounts.len()
+    state.accounts.push(Account.empty(address))
+    state.account_index.insert(address, idx)
+    idx
+}
+
+/// Sets or replaces an account directly (for pre-state setup outside a transaction).
+pub fn WorldState.set_account(
+    mut state: WorldState,
+    address: Address,
+    balance: blood_u256.U256,
+    nonce: u64,
+    code: [u8],
+) {
+    let idx: u64 = state.ensure_slot(address)
+    let acc: Account = Account.with_code(address, balance, nonce, code)
+    state.accounts[idx] = move acc
+}
+
+/// Sets a persistent storage slot directly (for pre-state setup outside a transaction).
+pub fn WorldState.set_storage(
+    mut state: WorldState,
+    address: Address,
+    slot: blood_u256.U256,
+    value: blood_u256.U256,
+) {
+    let _idx = state.ensure_slot(address)
+    let key: StorageKey = StorageKey { address, slot }
+    if value.is_zero() {
+        let _old = state.storage.remove(key)
+    } else {
+        state.storage.insert(key, value)
+    }
+}
+
+/// Reads an account's balance (`ZERO` if absent). Records `Balance{address}` read when logging.
+@inline
+pub fn WorldState.balance_of(mut state: WorldState, address: Address) -> blood_u256.U256 {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Balance { address })
+    }
+    if state.account_index.get_view(address) is .Some(idx) {
+        return state.accounts[idx].balance
+    }
+    blood_u256.ZERO
+}
+
+/// Reads an account's nonce (`0` if absent). Records `Nonce{address}` read when logging.
+@inline
+pub fn WorldState.nonce_of(mut state: WorldState, address: Address) -> u64 {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Nonce { address })
+    }
+    if state.account_index.get_view(address) is .Some(idx) {
+        return state.accounts[idx].nonce
+    }
+    0
+}
+
+/// Returns the byte length of an account's deployed code (`0` if absent). Records `Code{address}` read.
+@inline
+pub fn WorldState.code_len(mut state: WorldState, address: Address) -> u64 {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Code { address })
+    }
+    if state.account_index.get_view(address) is .Some(idx) {
+        return state.accounts[idx].code.len()
+    }
+    0
+}
+
+/// Returns `EXTCODEHASH` per EIP-1052: `ZERO` for non-existent/empty accounts, else `keccak256(code)`.
+/// Records `Code{address}` read when logging.
+pub fn WorldState.code_hash_of(mut state: WorldState, address: Address) -> blood_u256.U256 {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Code { address })
+    }
+    if state.account_index.get_view(address) is .Some(idx) {
+        let acc = state.accounts[idx]
+        if !acc.exists || (acc.nonce == 0 && acc.balance.is_zero() && acc.code.is_empty()) {
+            return blood_u256.ZERO
+        }
+        return acc.code_hash.value
+    }
+    blood_u256.ZERO
+}
+
+/// Returns `true` if `address` is non-existent or EIP-161 empty (`nonce == 0 && balance == 0 && code.is_empty()`).
+/// Records conservative `Balance`/`Nonce`/`Code` reads when logging (emptiness depends on all three).
+pub fn WorldState.is_empty_account(mut state: WorldState, address: Address) -> bool {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Balance { address })
+        state.access_reads.push(AccessKey.Nonce { address })
+        state.access_reads.push(AccessKey.Code { address })
+    }
+    if state.account_index.get_view(address) is .Some(idx) {
+        let acc = state.accounts[idx]
+        return !acc.exists || (acc.nonce == 0 && acc.balance.is_zero() && acc.code.is_empty())
+    }
+    true
+}
+
+/// Returns `true` if `address` has collision-preventing state per EIP-684 + EIP-7610
+/// (`nonce != 0 || !code.is_empty()` or any non-zero persistent storage slot).
+/// Records conservative `Nonce`/`Code` reads when logging.
+pub fn WorldState.has_create_collision(mut state: WorldState, address: Address) -> bool {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Nonce { address })
+        state.access_reads.push(AccessKey.Code { address })
+    }
+    if state.account_index.get_view(address) is .Some(idx) {
+        let acc = state.accounts[idx]
+        if acc.nonce != 0 || !acc.code.is_empty() {
+            return true
+        }
+    }
+    let keys: [StorageKey] = state.storage.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].address == address {
+            if state.storage.get_view(keys[i]) is .Some(v) {
+                if !v.is_zero() {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Copies an account's code bytes into a fresh `Vec<u8>`. Records `Code{address}` read when logging.
+pub fn WorldState.copy_code(mut state: WorldState, address: Address) -> Vec<u8> {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Code { address })
+    }
+    if state.account_index.get_view(address) is .Some(idx) {
+        let out: Vec<u8> = Vec.with_capacity<u8>(state.accounts[idx].code.len())
+        out.push_bytes(state.accounts[idx].code)
+        return out
+    }
+    Vec.new<u8>()
+}
+
+/// Returns `true` iff `address`'s current code is a valid EIP-7702 delegation designator.
+pub fn WorldState.is_delegated_account(state: WorldState, address: Address) -> bool {
+    if state.account_index.get_view(address) is .Some(idx) {
+        return is_delegation_designator(state.accounts[idx].code.view_of())
+    }
+    false
+}
+
+/// Returns the delegate target if `address` holds a valid EIP-7702 designator.
+pub fn WorldState.delegated_target_of(state: WorldState, address: Address) -> Option<Address> {
+    if state.account_index.get_view(address) is .Some(idx) {
+        return delegation_target(state.accounts[idx].code.view_of())
+    }
+    .None
+}
+
+/// Returns `true` iff `address` has no code or a valid EIP-7702 delegation designator.
+pub fn WorldState.is_code_empty_or_delegation(state: WorldState, address: Address) -> bool {
+    if state.account_index.get_view(address) is .Some(idx) {
+        let code: [u8] = state.accounts[idx].code.view_of()
+        if code.len() == 0 {
+            return true
+        }
+        return is_delegation_designator(code)
+    }
+    true
+}
+
+/// Journaled code replacement used by EIP-7702 authorization processing (does not mark the
+/// account as created in this transaction).
+pub fn WorldState.set_code_authorization(mut state: WorldState, address: Address, code: [u8]) {
+    if state.access_enabled {
+        state.access_writes.push(AccessKey.Code { address })
+    }
+    let idx: u64 = state.touch_account(address, false)
+    let prev_code: Vec<u8> = Vec.with_capacity<u8>(state.accounts[idx].code.len())
+    prev_code.push_bytes(state.accounts[idx].code)
+    let prev_hash: B256 = state.accounts[idx].code_hash
+    let prev_jd: Vec<u8> = Vec.with_capacity<u8>(state.accounts[idx].jumpdests.len())
+    prev_jd.push_bytes(state.accounts[idx].jumpdests)
+    state.journal.push(JournalEntry.CodeChange {
+        idx,
+        prev_code: move prev_code,
+        prev_hash,
+        prev_jumpdests: move prev_jd,
+    })
+    let new_code: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    new_code.push_bytes(code)
+    let new_hash: B256 = if code.len() == 0 {
+        EMPTY_CODE_HASH
+    } else {
+        B256.from_bytes32(keccak256(code))
+    }
+    let new_jd: Vec<u8> = analyze_jumpdests(code)
+    state.accounts[idx].code = move new_code
+    state.accounts[idx].code_hash = new_hash
+    state.accounts[idx].jumpdests = move new_jd
+    let is_contract: bool = code.len() != 0 && !is_delegation_designator(code)
+    reserve_on_set_code(mut state, address, is_contract)
+}
+
+/// Reads a persistent storage slot (`ZERO` if unset). Records `Storage{address, slot}` read when logging.
+@inline
+pub fn WorldState.sload(mut state: WorldState, address: Address, slot: blood_u256.U256) -> blood_u256.U256 {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Storage { address, slot })
+    }
+    let key: StorageKey = StorageKey { address, slot }
+    if state.storage.get_view(key) is .Some(v) {
+        return blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+    }
+    blood_u256.ZERO
+}
+
+/// Returns the tx-start original value of `(address, slot)` for EIP-2200/3529 gas calculation.
+@inline
+pub fn WorldState.original_storage(mut state: WorldState, address: Address, slot: blood_u256.U256) -> blood_u256.U256 {
+    let key: StorageKey = StorageKey { address, slot }
+    if state.tx_original_storage.get_view(key) is .Some(orig) {
+        return blood_u256.U256 { w0: orig.w0, w1: orig.w1, w2: orig.w2, w3: orig.w3 }
+    }
+    state.sload(address, slot)
+}
+
+/// Journaled persistent storage write. Snapshots tx-original value on first write in a tx.
+/// Records `Storage{address, slot}` write when logging (the interpreter's `SSTORE` reads via
+/// `sload` first, so the slot read is recorded too).
+pub fn WorldState.sstore(
+    mut state: WorldState,
+    address: Address,
+    slot: blood_u256.U256,
+    new_val: blood_u256.U256,
+) {
+    if state.access_enabled {
+        state.access_writes.push(AccessKey.Storage { address, slot })
+    }
+    let key: StorageKey = StorageKey { address, slot }
+    let had_key: bool = state.storage.contains(key)
+    let cur: blood_u256.U256 = if state.storage.get_view(key) is .Some(v) {
+        blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+    } else {
+        blood_u256.ZERO
+    }
+    if !state.tx_original_storage.contains(key) {
+        state.tx_original_storage.insert(key, cur)
+    }
+    if cur == new_val && had_key == (!new_val.is_zero()) {
+        return
+    }
+    state.journal.push(JournalEntry.StorageChange { key, prev: cur, had_key })
+    if new_val.is_zero() {
+        let _old = state.storage.remove(key)
+    } else {
+        state.storage.insert(key, new_val)
+    }
+}
+
+/// Reads a transient storage slot (EIP-1153).
+@inline
+pub fn WorldState.tload(state: WorldState, address: Address, slot: blood_u256.U256) -> blood_u256.U256 {
+    let key: StorageKey = StorageKey { address, slot }
+    if state.transient.get_view(key) is .Some(v) {
+        return blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+    }
+    blood_u256.ZERO
+}
+
+/// Journaled transient storage write (EIP-1153). Reverted if the enclosing frame reverts.
+pub fn WorldState.tstore(
+    mut state: WorldState,
+    address: Address,
+    slot: blood_u256.U256,
+    new_val: blood_u256.U256,
+) {
+    let key: StorageKey = StorageKey { address, slot }
+    let had_key: bool = state.transient.contains(key)
+    let cur: blood_u256.U256 = if state.transient.get_view(key) is .Some(v) {
+        blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+    } else {
+        blood_u256.ZERO
+    }
+    state.journal.push(JournalEntry.TransientChange { key, prev: cur, had_key })
+    if new_val.is_zero() {
+        let _old = state.transient.remove(key)
+    } else {
+        state.transient.insert(key, new_val)
+    }
+}
+
+/// Marks `address` warm under EIP-2929. Returns `true` if it was ALREADY warm.
+/// When access logging is enabled, records a conservative `Code{address}` read: `warm_address` is
+/// called by every CALL-family opcode and BALANCE/EXTCODE* operation, all of which resolve the
+/// target account (and CALL-family opcodes read its code).
+pub fn WorldState.warm_address(mut state: WorldState, address: Address) -> bool {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Code { address })
+    }
+    if state.warm_addresses.contains(address) {
+        return true
+    }
+    let _inserted = state.warm_addresses.insert(address)
+    state.journal.push(JournalEntry.WarmAddressAdded { address })
+    false
+}
+
+/// Marks `(address, slot)` warm under EIP-2929 (on Monad: its whole 128-slot page, MIP-8).
+/// Returns `true` if it was ALREADY warm.
+pub fn WorldState.warm_storage_slot(
+    mut state: WorldState,
+    spec: SpecId,
+    address: Address,
+    slot: blood_u256.U256,
+) -> bool {
+    let key: StorageKey = storage_warm_key(spec, address, slot)
+    if state.warm_storage.contains(key) {
+        return true
+    }
+    let _inserted = state.warm_storage.insert(key)
+    state.journal.push(JournalEntry.WarmStorageAdded { key })
+    false
+}
+
+/// Reads a page's Monad SSTORE bookkeeping (default: not written, net 0, high 0).
+pub fn WorldState.page_state(state: WorldState, key: StorageKey) -> PageState {
+    if state.page_states.get_view(key) is .Some(ps) {
+        return PageState { written: ps.written, net: ps.net, high: ps.high }
+    }
+    PageState { written: false, net: 0i64, high: 0i64 }
+}
+
+/// Journaled update of a page's Monad SSTORE bookkeeping (rolled back with the enclosing frame).
+pub fn WorldState.set_page_state(mut state: WorldState, key: StorageKey, next: PageState) {
+    let prev: PageState = state.page_state(key)
+    if prev == next {
+        return
+    }
+    let had_key: bool = state.page_states.contains(key)
+    state.journal.push(JournalEntry.PageStateChange { key, prev, had_key })
+    state.page_states.insert(key, next)
+}
+
+/// Marks an account as existing (and optionally created in the current tx for EIP-6780)
+/// and tracks it in `touched_accounts` for EIP-161 empty-account pruning at `finalize_tx`.
+pub fn WorldState.touch_account(mut state: WorldState, address: Address, created_in_tx: bool) -> u64 {
+    let idx: u64 = state.ensure_slot(address)
+    if !state.touched_accounts.contains(address) {
+        let _ins = state.touched_accounts.insert(address)
+        state.journal.push(JournalEntry.TouchedAdded { address })
+    }
+    let prev_exists: bool = state.accounts[idx].exists
+    let prev_created: bool = state.accounts[idx].created_in_tx
+    if !prev_exists || (created_in_tx && !prev_created) {
+        state.journal.push(JournalEntry.AccountExistence { idx, prev_exists, prev_created })
+        state.accounts[idx].exists = true
+        if created_in_tx {
+            state.accounts[idx].created_in_tx = true
+        }
+    }
+    idx
+}
+
+/// Journaled balance transfer from `from` to `to`. Returns `false` if `from` lacks balance.
+/// A non-zero value transfer records `Balance{from}` / `Balance{to}` writes (and `transfer`
+/// reads `from`'s balance via `balance_of`); zero-value transfers move no balance.
+pub fn WorldState.transfer(
+    mut state: WorldState,
+    from: Address,
+    to: Address,
+    value: blood_u256.U256,
+) -> bool {
+    if value.is_zero() {
+        let _idx = state.touch_account(to, false)
+        return true
+    }
+    if state.access_enabled {
+        state.access_writes.push(AccessKey.Balance { address: from })
+        if from != to {
+            state.access_writes.push(AccessKey.Balance { address: to })
+        }
+    }
+    capture_tx_original(mut state, from)
+    if from != to {
+        capture_tx_original(mut state, to)
+    }
+    let from_bal: blood_u256.U256 = state.balance_of(from)
+    if blood_u256.lt(from_bal, value) {
+        return false
+    }
+    if from == to {
+        return true
+    }
+    let from_idx: u64 = state.ensure_slot(from)
+    state.journal.push(JournalEntry.BalanceChange { idx: from_idx, prev: from_bal })
+    state.accounts[from_idx].balance = blood_u256.wrapping_sub(from_bal, value)
+
+    let to_idx: u64 = state.touch_account(to, false)
+    let to_bal: blood_u256.U256 = state.accounts[to_idx].balance
+    state.journal.push(JournalEntry.BalanceChange { idx: to_idx, prev: to_bal })
+    state.accounts[to_idx].balance = blood_u256.wrapping_add(to_bal, value)
+    reserve_on_debit(mut state, from)
+    reserve_on_credit(mut state, to)
+    true
+}
+
+/// Journaled balance credit (used for coinbase fees, gas refunds, or balance adjustment).
+/// Records `Balance{address}` write when logging (even for zero amounts, so fee settlement is
+/// always visible in the access log).
+pub fn WorldState.add_balance(mut state: WorldState, address: Address, amount: blood_u256.U256) {
+    if state.access_enabled {
+        state.access_writes.push(AccessKey.Balance { address })
+    }
+    if amount.is_zero() {
+        return
+    }
+    capture_tx_original(mut state, address)
+    let idx: u64 = state.touch_account(address, false)
+    let prev: blood_u256.U256 = state.accounts[idx].balance
+    state.journal.push(JournalEntry.BalanceChange { idx, prev })
+    state.accounts[idx].balance = blood_u256.wrapping_add(prev, amount)
+    reserve_on_credit(mut state, address)
+}
+
+/// Journaled balance debit (used for upfront transaction gas deduction).
+/// Records `Balance{address}` write when logging (even for zero amounts).
+pub fn WorldState.sub_balance(mut state: WorldState, address: Address, amount: blood_u256.U256) {
+    if state.access_enabled {
+        state.access_writes.push(AccessKey.Balance { address })
+    }
+    // Capture pre-tx balance even for a zero fee (the sender is reserve-tracked).
+    capture_tx_original(mut state, address)
+    if amount.is_zero() {
+        return
+    }
+    let idx: u64 = state.touch_account(address, false)
+    let prev: blood_u256.U256 = state.accounts[idx].balance
+    state.journal.push(JournalEntry.BalanceChange { idx, prev })
+    state.accounts[idx].balance = blood_u256.wrapping_sub(prev, amount)
+    reserve_on_debit(mut state, address)
+}
+
+/// Journaled balance zeroing (used by `SELFDESTRUCT` when beneficiary == self in EIP-6780 created-in-tx or pre-Cancun).
+/// Records `Balance{address}` write when logging.
+pub fn WorldState.zero_balance(mut state: WorldState, address: Address) {
+    if state.access_enabled {
+        state.access_writes.push(AccessKey.Balance { address })
+    }
+    capture_tx_original(mut state, address)
+    let idx: u64 = state.ensure_slot(address)
+    let prev: blood_u256.U256 = state.accounts[idx].balance
+    if !prev.is_zero() {
+        state.journal.push(JournalEntry.BalanceChange { idx, prev })
+        state.accounts[idx].balance = blood_u256.ZERO
+        reserve_on_debit(mut state, address)
+    }
+}
+
+/// Journaled nonce increment (`nonce += 1`), returning the PREVIOUS nonce.
+/// Records `Nonce{address}` read + write when logging.
+pub fn WorldState.inc_nonce(mut state: WorldState, address: Address) -> u64 {
+    if state.access_enabled {
+        state.access_reads.push(AccessKey.Nonce { address })
+        state.access_writes.push(AccessKey.Nonce { address })
+    }
+    let idx: u64 = state.touch_account(address, false)
+    let prev: u64 = state.accounts[idx].nonce
+    state.journal.push(JournalEntry.NonceChange { idx, prev })
+    state.accounts[idx].nonce = prev.wrapping_add(1)
+    prev
+}
+
+/// Journaled code deployment for `CREATE` / `CREATE2`.
+/// Records `Code{address}` write when logging.
+pub fn WorldState.deploy_code(mut state: WorldState, address: Address, code: [u8]) {
+    if state.access_enabled {
+        state.access_writes.push(AccessKey.Code { address })
+    }
+    let idx: u64 = state.touch_account(address, true)
+    let prev_code: Vec<u8> = Vec.with_capacity<u8>(state.accounts[idx].code.len())
+    prev_code.push_bytes(state.accounts[idx].code)
+    let prev_hash: B256 = state.accounts[idx].code_hash
+    let prev_jd: Vec<u8> = Vec.with_capacity<u8>(state.accounts[idx].jumpdests.len())
+    prev_jd.push_bytes(state.accounts[idx].jumpdests)
+
+    state.journal.push(JournalEntry.CodeChange {
+        idx,
+        prev_code: move prev_code,
+        prev_hash,
+        prev_jumpdests: move prev_jd,
+    })
+
+    let new_code: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    new_code.push_bytes(code)
+    let new_hash: B256 = if code.len() == 0 {
+        EMPTY_CODE_HASH
+    } else {
+        B256.from_bytes32(keccak256(code))
+    }
+    let new_jd: Vec<u8> = analyze_jumpdests(code)
+    state.accounts[idx].code = move new_code
+    state.accounts[idx].code_hash = new_hash
+    state.accounts[idx].jumpdests = move new_jd
+    let is_contract: bool = code.len() != 0 && !is_delegation_designator(code)
+    reserve_on_set_code(mut state, address, is_contract)
+}
+
+/// Records an account for end-of-transaction destruction (`SELFDESTRUCT`).
+pub fn WorldState.mark_selfdestruct(mut state: WorldState, address: Address) {
+    if !state.selfdestructs.contains(address) {
+        let _ins = state.selfdestructs.insert(address)
+        state.journal.push(JournalEntry.SelfDestructAdded { address })
+    }
+    // Re-evaluate reserve status so the created-and-selfdestructed exemption can clear a dip.
+    reserve_update_account(mut state, address)
+}
+
+/// Returns whether `address` was newly created in the current transaction (EIP-6780).
+@inline
+pub fn WorldState.was_created_in_tx(state: WorldState, address: Address) -> bool {
+    if state.account_index.get_view(address) is .Some(idx) {
+        return state.accounts[idx].created_in_tx
+    }
+    false
+}
+
+/// Emits a log entry into the transaction's log buffer.
+pub fn WorldState.push_log(mut state: WorldState, move entry: Log) {
+    state.logs.push(move entry)
+}
+
+/// Creates a reversible state checkpoint.
+@inline
+pub fn WorldState.checkpoint(state: WorldState) -> Checkpoint {
+    Checkpoint {
+        journal_len: state.journal.len(),
+        logs_len: state.logs.len(),
+        refund: state.refund,
+        access_writes_len: state.access_writes.len(),
+    }
+}
+
+priv fn push_reverted_address(mut v: Vec<Address>, addr: Address) {
+    for i in 0..v.len() {
+        if v[i] == addr {
+            return
+        }
+    }
+    v.push(addr)
+}
+
+/// Rolls back every state mutation, log, warm entry, transient write, and refund since `cp`.
+pub fn WorldState.revert(mut state: WorldState, cp: Checkpoint) {
+    let affected: Vec<Address> = Vec.new<Address>()
+    while state.journal.len() > cp.journal_len {
+        let entry: JournalEntry = state.journal.pop() ?? break
+        match move entry {
+            .AccountExistence { idx, prev_exists, prev_created } => {
+                state.accounts[idx].exists = prev_exists
+                state.accounts[idx].created_in_tx = prev_created
+            }
+            .BalanceChange { idx, prev } => {
+                push_reverted_address(mut affected, state.accounts[idx].address)
+                state.accounts[idx].balance = prev
+            }
+            .NonceChange { idx, prev } => {
+                state.accounts[idx].nonce = prev
+            }
+            .CodeChange { idx, prev_code, prev_hash, prev_jumpdests } => {
+                push_reverted_address(mut affected, state.accounts[idx].address)
+                state.accounts[idx].code = move prev_code
+                state.accounts[idx].code_hash = prev_hash
+                state.accounts[idx].jumpdests = move prev_jumpdests
+            }
+            .StorageChange { key, prev, had_key } => {
+                if had_key {
+                    state.storage.insert(key, prev)
+                } else {
+                    let _r = state.storage.remove(key)
+                }
+            }
+            .TransientChange { key, prev, had_key } => {
+                if had_key {
+                    state.transient.insert(key, prev)
+                } else {
+                    let _r = state.transient.remove(key)
+                }
+            }
+            .WarmAddressAdded { address } => {
+                let _r = state.warm_addresses.remove(address)
+            }
+            .WarmStorageAdded { key } => {
+                let _r = state.warm_storage.remove(key)
+            }
+            .PageStateChange { key, prev, had_key } => {
+                if had_key {
+                    state.page_states.insert(key, prev)
+                } else {
+                    let _r = state.page_states.remove(key)
+                }
+            }
+            .SelfDestructAdded { address } => {
+                push_reverted_address(mut affected, address)
+                let _r = state.selfdestructs.remove(address)
+            }
+            .TouchedAdded { address } => {
+                let _r = state.touched_accounts.remove(address)
+            }
+        }
+    }
+    state.logs.truncate(cp.logs_len)
+    state.refund = cp.refund
+    // Access-log writes in reverted child frames are not observable outputs; reads are kept.
+    state.access_writes.truncate(cp.access_writes_len)
+    if state.reserve_active {
+        for i in 0..affected.len() {
+            reserve_on_revert_address(mut state, affected[i])
+        }
+    }
+}
+
+/// Prepares per-transaction ephemeral buffers and EIP-2929/2930/3651 initial warm sets.
+/// Deliberately leaves the access log (`access_enabled` / `access_reads` / `access_writes`)
+/// untouched: `transact_recording` enables logging before `begin_tx` and collects it after.
+pub fn WorldState.begin_tx(
+    mut state: WorldState,
+    spec: SpecId,
+    caller: Address,
+    target: Address,
+    coinbase: Address,
+    access_list: [AccessListItem],
+) {
+    state.tx_original_storage.clear()
+    state.tx_original_balances.clear()
+    state.reserve_active = false
+    state.reserve_sender = ZERO_ADDRESS
+    state.reserve_sender_gas_fees = blood_u256.ZERO
+    state.reserve_sender_can_dip = false
+    state.reserve_allow_init_selfdestruct = false
+    state.reserve_known.clear()
+    state.reserve_thresholds.clear()
+    state.reserve_failed.clear()
+    state.reserve_reverted_violation = false
+    state.transient.clear()
+    state.warm_addresses.clear()
+    state.warm_storage.clear()
+    state.page_states.clear()
+    state.selfdestructs.clear()
+    state.touched_accounts.clear()
+    state.journal.clear()
+    state.logs.clear()
+    state.refund = 0i64
+    for i in 0..state.accounts.len() {
+        state.accounts[i].created_in_tx = false
+    }
+    if spec.has_cancun() {
+        let _a = state.warm_addresses.insert(caller)
+        let _b = state.warm_addresses.insert(target)
+        let _c = state.warm_addresses.insert(coinbase)
+        // Warm standard precompile addresses. Cancun: `0x01..=0x0a`. Monad (`MONAD_TEN`):
+        // every Fusaka precompile `0x01..=0x11` plus P256 (`0x0100`) and the staking /
+        // reserve-balance precompiles (`0x1000`, `0x1001`).
+        let p_last: u64 = if spec.has_monad() { 17 } else { 10 }
+        let p: u64 = 1
+        while p <= p_last {
+            let _w = state.warm_addresses.insert(Address.from_u64(p))
+            p += 1
+        }
+        if spec.has_monad() {
+            let _w1 = state.warm_addresses.insert(Address.from_u64(0x100))
+            let _w2 = state.warm_addresses.insert(Address.from_u64(0x1000))
+            // Reserve-balance precompile `0x1001` (MIP-4) exists and is warm only on MonadNine+.
+            if spec.has_monad_nine() {
+                let _w3 = state.warm_addresses.insert(Address.from_u64(0x1001))
+            }
+        }
+        // Pre-warm EIP-2930 access list entries (on Monad a storage key warms its whole page).
+        for ai in 0..access_list.len() {
+            let addr: Address = access_list[ai].address
+            let _wa = state.warm_addresses.insert(addr)
+            for ki in 0..access_list[ai].storage_keys.len() {
+                let key: StorageKey = storage_warm_key(spec, addr, access_list[ai].storage_keys[ki])
+                let _ws = state.warm_storage.insert(key)
+            }
+        }
+    }
+}
+
+/// Finalizes end-of-transaction selfdestructs, EIP-161 empty-account pruning, and clears ephemeral tx buffers.
+/// Leaves the access log untouched (`transact_recording` collects it after `finalize_tx`).
+/// Note: account destruction by `SELFDESTRUCT` is not itself recorded as key writes.
+pub fn WorldState.finalize_tx(mut state: WorldState, spec: SpecId) {
+    let victims: Vec<Address> = state.selfdestructs.items()
+    for vi in 0..victims.len() {
+        let addr: Address = victims[vi]
+        if state.account_index.get_view(addr) is .Some(idx) {
+            state.accounts[idx].balance = blood_u256.ZERO
+            state.accounts[idx].nonce = 0
+            state.accounts[idx].code = Vec.new<u8>()
+            state.accounts[idx].code_hash = EMPTY_CODE_HASH
+            state.accounts[idx].jumpdests = Vec.new<u8>()
+            state.accounts[idx].exists = false
+            state.accounts[idx].created_in_tx = false
+        }
+        // Remove all persistent storage belonging to the destroyed contract.
+        let keys: Vec<StorageKey> = state.storage.keys()
+        for ki in 0..keys.len() {
+            if keys[ki].address == addr {
+                let _r = state.storage.remove(keys[ki])
+            }
+        }
+    }
+    if spec.has_spurious_dragon() {
+        let touched: Vec<Address> = state.touched_accounts.items()
+        for ti in 0..touched.len() {
+            let addr: Address = touched[ti]
+            if state.account_index.get_view(addr) is .Some(idx) {
+                let acc = state.accounts[idx]
+                if acc.exists && acc.nonce == 0 && acc.balance.is_zero() && acc.code.is_empty() {
+                    state.accounts[idx].exists = false
+                    state.accounts[idx].created_in_tx = false
+                }
+            }
+        }
+    }
+    state.selfdestructs.clear()
+    state.touched_accounts.clear()
+    state.transient.clear()
+    state.tx_original_storage.clear()
+    state.tx_original_balances.clear()
+    state.reserve_active = false
+    state.reserve_sender = ZERO_ADDRESS
+    state.reserve_sender_gas_fees = blood_u256.ZERO
+    state.reserve_sender_can_dip = false
+    state.reserve_allow_init_selfdestruct = false
+    state.reserve_known.clear()
+    state.reserve_thresholds.clear()
+    state.reserve_failed.clear()
+    state.reserve_reverted_violation = false
+    state.page_states.clear()
+    state.journal.clear()
+}

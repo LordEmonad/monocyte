@@ -1,0 +1,210 @@
+/* Workspace chrome */
+.sidebar {
+  background:linear-gradient(170deg,#17161c 0,#111217 18%,#101116 100%);
+}
+.wordmark { font-weight:675; }
+.wordmark svg { filter:drop-shadow(0 3px 9px #ee314b24); }
+.nav-label { color:#9296a6; font-size:10px; letter-spacing:.13em; }
+.tabs .tab { position:relative; }
+.tabs .tab[aria-selected=true] {
+  color:#ff6b7e;
+  background:linear-gradient(100deg,#ff405923,#ff405914);
+  box-shadow:inset 0 0 0 1px #ff40591c;
+}
+.tabs .tab[aria-selected=true]::before {
+  content:""; position:absolute; left:-14px; height:21px; width:3px; border-radius:0 3px 3px 0;
+  background:#ff506a; box-shadow:0 0 13px #ff405944;
+}
+body:not(.rail) .tabs .tab:is(:hover,:focus-visible) kbd {
+  position:absolute; right:8px; font:11px var(--body);
+}
+.nav-bottom #health-pill { background:linear-gradient(120deg,#1c1d24,#17181e); }
+.nav-bottom #health-pill:hover { border-color:#ffffff38; }
+.foundation img { opacity:1; }
+.crumb,.topbar .kbtn { color:#a1a5b3; }
+.topbar .kbtn { transition:background .15s,border-color .15s; }
+.topbar .kbtn:hover { color:#dddfe7; background:#1e1f26; border-color:#ffffff32; }
+.topbar .chain svg { filter:drop-shadow(0 0 7px #9872ff33); }
+:is(.sidebar,.topbar,#panel-overview) :focus-visible {
+  outline:2px solid #ff8193; outline-offset:2px;
+}
+:is(.sidebar,.topbar,#panel-overview) :is(select,.block-line):focus-visible { outline-offset:-2px; }
+
+/* Put both live views within reach on every viewport. */
+#ov-clock { color:#a0a4b2; }
+#ov-pulse,#ov-live-banner { height:37px; padding:0 13px; gap:8px; }
+#ov-pulse {
+  background:linear-gradient(105deg,#9674fb1f,#9776ff11);
+  color:#ddd3ff; border-color:#ab94ff45;
+}
+#ov-pulse .ic { width:17px; height:17px; color:#b599ff; }
+#ov-pulse:hover { background:#a38cff27; border-color:#b69fff77; color:#fff; }
+#ov-live-banner {
+  background:linear-gradient(180deg,#fe4560,#e52b46);
+  box-shadow:inset 0 1px #ffffff17,0 3px 14px #e52b4615;
+}
+#ov-live-banner:hover { filter:brightness(1.1); }
+
+/* The same signals and colors are used in the tiles, chart and block rows. */
+#panel-overview .panel {
+  background-color:#15161c;
+  border-color:#ffffff17;
+  box-shadow:inset 0 1px #ffffff03,0 2px 6px #00000014;
+}
+#panel-overview .metric {
+  background-image:radial-gradient(ellipse 65% 120% at 100% 80%,color-mix(in srgb,var(--tone) 8%,transparent),transparent);
+}
+.metric strong,.metric-note,.ring strong,.event-list,#plot-tip,#ov-activity-total {
+  font-variant-numeric:tabular-nums;
+}
+.metric strong { font-weight:610; }
+.metric-label { color:#c7cad5; }
+.metric-note,.oa-d,.events-range,.plot-grid span,.x-axis span { color:#9fa3b3; }
+.metric .mini-plot { overflow:visible; }
+.metric :is(.height-mark,.mini-plot,.gauge) {
+  filter:drop-shadow(0 2px 7px color-mix(in srgb,var(--tone) 17%,transparent));
+}
+.activity { --signal:var(--accent); }
+.activity[data-metric="gas_used"] { --signal:#ab91ff; }
+.activity[data-metric="log_count"] { --signal:#46dbb0; }
+.activity .ov-row h2 { margin:0; }
+#ov-activity-total {
+  font-size:12px; line-height:14px; color:var(--signal);
+  border-left:1px solid var(--line-strong); padding-left:11px; white-space:nowrap;
+}
+#ov-activity-total:empty { display:none; }
+.activity .metric-pick { margin-left:auto; }
+.metric-pick button { color:#acb1bf; }
+.metric-pick button[aria-pressed=true] {
+  background:color-mix(in srgb,var(--signal) 14%,#18191e);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--signal) 20%,transparent);
+}
+#plot { color:var(--signal); cursor:pointer; touch-action:pan-y pinch-zoom; }
+#plot .endpoint,#plot-cursor::after {
+  border-color:color-mix(in srgb,currentColor 42%,white);
+  box-shadow:0 0 0 5px color-mix(in srgb,currentColor 18%,transparent),0 0 12px color-mix(in srgb,currentColor 35%,transparent);
+}
+#plot-tip {
+  min-width:173px; padding:10px 12px; gap:3px;
+  background:#22232afc; border-color:#ffffff25; box-shadow:0 6px 20px #0006;
+}
+#plot-tip b,#plot-tip span { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+#plot-tip b { margin-bottom:2px; font-size:13px; }
+#plot-tip b .ic { color:var(--signal); width:15px; }
+#plot-tip span { color:#bfc2cc; }
+#plot-tip .current { color:color-mix(in srgb,var(--signal) 75%,white); }
+#plot-tip strong { font-weight:550; }
+#ov-actions button .oa-icon {
+  flex:none;
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 11%,transparent);
+  transition:background .16s;
+}
+#ov-actions button:hover .oa-icon { background:color-mix(in srgb,currentColor 20%,transparent); }
+.latest-blocks .block-labels { background:#ffffff03; color:#a5a9b7; }
+.latest-blocks button.block-line:is(:hover,:focus-visible,.at-point) { background:#ffffff06; }
+.latest-blocks button.block-line:is(:hover,:focus-visible,.at-point) > span:first-child .ic,
+.latest-blocks button.block-line:is(:hover,:focus-visible,.at-point) > span:first-child { color:#ff7588; }
+.block-line b { background:linear-gradient(90deg,#8064f2,#b098ff); }
+.ring svg circle { transition:opacity .14s,stroke-width .14s; }
+#ov-events:has(circle:hover) circle:not(:hover),
+#ov-events:has(.event-key:hover) circle { opacity:.3; }
+#ov-events:has(.event-key:nth-child(1):hover) circle:nth-child(1),
+#ov-events:has(.event-key:nth-child(2):hover) circle:nth-child(2),
+#ov-events:has(.event-key:nth-child(3):hover) circle:nth-child(3),
+#ov-events:has(.event-key:nth-child(4):hover) circle:nth-child(4),
+#ov-events circle:hover { stroke-width:16px; opacity:1; }
+#ov-events:has(circle:nth-child(1):hover) .event-key:nth-child(1),
+#ov-events:has(circle:nth-child(2):hover) .event-key:nth-child(2),
+#ov-events:has(circle:nth-child(3):hover) .event-key:nth-child(3),
+#ov-events:has(circle:nth-child(4):hover) .event-key:nth-child(4),
+#ov-events .event-key:hover { color:#fff; background:#ffffff06; border-radius:5px; }
+
+/* Reserve enough width for the plot labels and both control groups. */
+@container (min-width:425px) and (max-width:620px) {
+  #ov-activity-total { display:none; }
+}
+@container (min-width:425px) and (max-width:505px) {
+  .activity .metric-pick button { padding-inline:7px; }
+  .activity .ov-row { gap:7px; padding-inline:12px; }
+  .activity .ov-row h2 { flex-basis:auto; }
+  .activity .range-pick select { padding-inline:7px 23px; }
+}
+@container (max-width:424px) {
+  .activity .ov-row { display:grid; grid-template-columns:1fr auto; }
+  .activity .ov-row h2 { margin-right:auto; }
+  #ov-activity-total { border:0; padding:0; }
+  .activity .metric-pick { grid-column:1; margin:0; justify-self:start; }
+  .activity .ov-row :is(.range-pick,#ov-activity-total) { justify-self:end; }
+  .activity .range-pick { margin-left:auto; }
+  #plot-tip { font-size:11px; min-width:142px; padding:7px 8px; }
+  #plot-tip b { font-size:12px; }
+}
+@container (max-width:165px) {
+  .network-metrics .metric .mini-plot { width:27%; }
+  .network-metrics .metric:not(:first-child) strong { font-size:min(14.3cqw,22px); }
+}
+@container (max-width:390px) {
+  #plot-tip { font-size:10px; min-width:0; }
+  #plot-tip b,#plot-tip span { gap:6px; }
+}
+@media (min-width:1001px) and (max-height:754px) {
+  #panel-overview { padding-top:12px; --gap:11px; }
+  .overview-heading { margin-bottom:11px; }
+  .metric { padding-block:10px; }
+  .activity,.ov-quick { min-height:230px; }
+  .latest-blocks .block-line { height:33px; }
+  .latest-blocks .block-labels { height:28px; }
+  .event-key { height:21px; }
+}
+@media (min-width:761px) and (max-width:950px) {
+  #ov-clock { display:none; }
+  #ov-pulse { margin-left:auto; }
+  body:not(.rail) .overview-heading { gap:8px; }
+  body:not(.rail) .overview-heading :is(#ov-pulse,#ov-live-banner) { font-size:12px; padding:0 10px; gap:5px; }
+}
+@media (min-width:951px) and (max-width:1110px) {
+  body:not(.rail) #ov-clock { display:none; }
+  body:not(.rail) #ov-pulse { margin-left:auto; }
+}
+@media (min-width:761px) and (max-width:849px) {
+  body:not(.rail) #ov-pulse span { display:none; }
+  body:not(.rail) .chain,body:not(.rail) .crumb { padding-left:10px; }
+}
+@media (min-width:761px) and (max-width:1000px) {
+  .metric :is(.height-mark,.gauge) { max-width:72px; }
+  .metric .mini-plot { max-width:122px; }
+}
+@media (max-width:760px) {
+  .topbar-inner:has(.jump[hidden]) .mobile-brand { display:flex; gap:6px; align-items:center; width:auto; color:#fff; text-decoration:none; }
+  .topbar-inner:has(.jump[hidden]) .mobile-brand svg { width:21px; }
+  .topbar-inner:has(.jump[hidden]) .mobile-brand::after { content:"Monocyte"; font-size:17px; letter-spacing:-.04em; font-weight:655; }
+  #ov-clock { display:none; }
+  #ov-pulse { margin-left:auto; }
+  #ov-live-banner { margin-left:0; }
+  #ov-pulse,#ov-live-banner { height:35px; font-size:12px; padding:0 10px; gap:6px; }
+}
+@media (max-width:660px) {
+  .overview-heading { display:grid; grid-template-columns:1fr auto auto; gap:9px; }
+  .overview-heading h1 { grid-column:1/3; }
+  #ov-live-pill { justify-self:end; }
+  #ov-clock { display:block; order:initial; font-size:10px; line-height:1.5; }
+  #ov-pulse,#ov-live-banner { margin:0; }
+  #ov-live-banner .ic:last-child { display:none; }
+}
+@media (max-width:415px) {
+  #ov-live-banner,#ov-pulse { padding-inline:8px; gap:5px; }
+  .overview-heading { gap:8px; }
+  .latest-blocks button.block-line { height:44px; }
+}
+@media (max-width:365px) {
+  #ov-clock { display:none; }
+  .overview-heading { grid-template-columns:1fr auto; }
+  .overview-heading h1 { grid-column:1; }
+  .overview-heading #ov-live-banner { min-width:105px; }
+  .activity .metric-pick button { padding-inline:6px; }
+  .activity .range-pick select { padding-right:20px; }
+  .activity .range-pick svg { right:4px; }
+  .topbar-inner:has(.jump[hidden]) .mobile-brand::after { font-size:15px; }
+  .metric-label { font-size:10.5px; }
+}
+

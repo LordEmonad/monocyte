@@ -1,0 +1,705 @@
+namespace monocyte
+
+/// Typed error for hexadecimal/address decoding helpers.
+@derive(Copy, Eq, Hash, Show)
+pub enum ParseError {
+    InvalidHex,
+    InvalidLength,
+}
+
+/// 20-byte Ethereum address packed into three big-endian primitive limbs for zero-overhead
+/// `Copy`, `Eq`, and `Hash`:
+/// - `hi`: bytes `0..4`
+/// - `mid`: bytes `4..12`
+/// - `lo`: bytes `12..20`
+@derive(Copy, Eq, Hash)
+pub struct Address {
+    pub hi: u32
+    pub mid: u64
+    pub lo: u64
+}
+
+pub const ZERO_ADDRESS: Address = Address { hi: 0u32, mid: 0, lo: 0 }
+
+/// 32-byte Ethereum hash/word (`B256`) backed by `blood_u256.U256`.
+@derive(Copy, Eq, Hash)
+pub struct B256 {
+    pub value: blood_u256.U256
+}
+
+pub const ZERO_B256: B256 = B256 { value: blood_u256.ZERO }
+
+/// Keccak-256 of the empty byte slice (`0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470`).
+pub const EMPTY_CODE_HASH: B256 = B256 {
+    value: blood_u256.U256 {
+        w3: 0xc5d2_4601_86f7_233cu64,
+        w2: 0x927e_7db2_dcc7_03c0u64,
+        w1: 0xe500_b653_ca82_273bu64,
+        w0: 0x7bfa_d804_5d85_a470u64,
+    },
+}
+
+/// EVM hardfork specification identifier.
+@derive(Copy, Eq, Hash, Show)
+pub enum SpecId {
+    Frontier,
+    Constantinople,
+    Cancun,
+    /// Monad mainnet launch revision `MONAD_EIGHT` (mainnet 2025-11-20 14:30 UTC): Prague-era
+    /// EVM foundation (EIP-7702, EIP-2537 BLS12-381, EIP-7623 floor) plus Monad launch rules:
+    /// cold account 10,100 / cold storage 8,100, repriced precompiles, 128 KB code, 256 KB
+    /// initcode, 30M tx gas cap, charge-on-limit with zero refunds, reserve-balance enforcement.
+    /// Memory is Ethereum quadratic (`3w + w^2/512`), SSTORE is per-slot EIP-2200/3529 with
+    /// Monad cold pricing, MODEXP uses EIP-2565, CLZ (0x1E) is inactive, `0x1001` is absent.
+    MonadEight,
+    /// Monad mainnet revision `MONAD_NINE` (mainnet 2026-03-19 14:30 UTC, reference `MonadHardfork`):
+    /// Osaka-era EVM foundation adds MIP-3 linear memory (`w/2`, 8 MiB pooled cap), MIP-4
+    /// reserve-balance precompile `0x1001` + init-selfdestruct reserve exemption, MIP-5 / Osaka
+    /// EIP-7823 + EIP-7883 MODEXP and EIP-7939 CLZ. Storage is still per-slot EIP-2200/3529
+    /// SSTORE with Monad cold pricing (no MIP-8 pages).
+    MonadNine,
+    /// Monad mainnet revision `MONAD_TEN`: Fusaka-era EVM feature set plus Monad's changes
+    /// (MIP-8 128-slot storage pages, repriced cold access, linear 8 MB memory, repriced
+    /// precompiles, 128 KB max code, P256 precompile at `0x0100`).
+    MonadTen,
+}
+
+@inline
+pub fn SpecId.has_homestead(s: SpecId) -> bool {
+    match s {
+        .Frontier => false
+        _ => true
+    }
+}
+
+@inline
+pub fn SpecId.has_eip150(s: SpecId) -> bool {
+    match s {
+        .Frontier => false
+        _ => true
+    }
+}
+
+@inline
+pub fn SpecId.has_spurious_dragon(s: SpecId) -> bool {
+    match s {
+        .Frontier => false
+        _ => true
+    }
+}
+
+@inline
+pub fn SpecId.has_byzantium(s: SpecId) -> bool {
+    match s {
+        .Frontier => false
+        _ => true
+    }
+}
+
+@inline
+pub fn SpecId.has_constantinople(s: SpecId) -> bool {
+    match s {
+        .Frontier => false
+        _ => true
+    }
+}
+
+/// Cancun-era EVM features (TLOAD/TSTORE/MCOPY/PUSH0, EIP-2929 warm/cold tracking, EIP-3860,
+/// EIP-3541, EIP-6780, EIP-1153, EIP-4844 opcodes, access lists). Every Monad revision is built
+/// on a Cancun-or-later Ethereum foundation (Prague / Osaka), so this is true for all Monad specs.
+@inline
+pub fn SpecId.has_cancun(s: SpecId) -> bool {
+    match s {
+        .Cancun => true
+        .MonadEight => true
+        .MonadNine => true
+        .MonadTen => true
+        _ => false
+    }
+}
+
+/// `true` for every Monad mainnet revision (`MonadEight`, `MonadNine`, `MonadTen`): Monad-wide
+/// rules shared by all forks (cold account 10,100 / cold storage 8,100 pricing, repriced
+/// precompiles, 128 KB code / 256 KB initcode, 30M tx cap, charge-on-limit + zero refunds,
+/// EIP-7702 with delegated CREATE ban, reserve-balance enforcement, staking `0x1000`).
+@inline
+pub fn SpecId.has_monad(s: SpecId) -> bool {
+    match s {
+        .MonadEight => true
+        .MonadNine => true
+        .MonadTen => true
+        _ => false
+    }
+}
+
+/// `true` for Monad revisions at/after `MONAD_NINE` (`MonadNine`, `MonadTen`): MIP-3 linear
+/// memory + 8 MiB pooled cap, MIP-4 reserve-balance precompile `0x1001` and init-selfdestruct
+/// reserve exemption, MIP-5 / Osaka EIP-7823 + EIP-7883 MODEXP, EIP-7939 CLZ.
+@inline
+pub fn SpecId.has_monad_nine(s: SpecId) -> bool {
+    match s {
+        .MonadNine => true
+        .MonadTen => true
+        _ => false
+    }
+}
+
+/// `true` only for `MONAD_TEN`: MIP-8 page-level storage warming and page-based SSTORE gas
+/// accounting (`monad-revm` `instructions.rs` MonadTen gates `page_opcode::sstore` and
+/// `journal.rs` `page_access_enabled`).
+@inline
+pub fn SpecId.has_monad_ten(s: SpecId) -> bool {
+    match s {
+        .MonadTen => true
+        _ => false
+    }
+}
+
+/// Feature alias: MIP-3 linear memory model + 8 MiB pooled limit (MonadNine+).
+@inline
+pub fn SpecId.has_mip3_memory(s: SpecId) -> bool {
+    s.has_monad_nine()
+}
+
+/// Feature alias: MIP-4 reserve-balance introspection precompile `0x1001` + init-selfdestruct
+/// exemption (MonadNine+).
+@inline
+pub fn SpecId.has_mip4_reserve(s: SpecId) -> bool {
+    s.has_monad_nine()
+}
+
+/// Feature alias: MIP-8 storage pages (MonadTen only).
+@inline
+pub fn SpecId.has_mip8_pages(s: SpecId) -> bool {
+    s.has_monad_ten()
+}
+
+/// Feature alias: EIP-7939 `CLZ` opcode `0x1E` (MonadNine+, Osaka foundation).
+@inline
+pub fn SpecId.has_clz(s: SpecId) -> bool {
+    s.has_monad_nine()
+}
+
+/// Feature alias: EIP-7702 set-code delegation (Prague foundation; all Monad revisions).
+@inline
+pub fn SpecId.has_eip7702(s: SpecId) -> bool {
+    s.has_monad()
+}
+
+/// Feature alias: EIP-2537 BLS12-381 precompiles `0x0b..=0x11` (Prague foundation; all Monad).
+@inline
+pub fn SpecId.has_eip2537(s: SpecId) -> bool {
+    s.has_monad()
+}
+
+/// Feature alias: EIP-7623 calldata floor validity check (Prague foundation; all Monad).
+@inline
+pub fn SpecId.has_eip7623(s: SpecId) -> bool {
+    s.has_monad()
+}
+
+/// Feature alias: EIP-7951 P256VERIFY at `0x0100` (`monad-revm` explicitly extends every Monad
+/// fork's precompile set with `P256VERIFY_OSAKA`).
+@inline
+pub fn SpecId.has_eip7951(s: SpecId) -> bool {
+    s.has_monad()
+}
+
+/// Monad mainnet hardfork activation timestamps (unix seconds), from `monad-revm` `spec.rs`
+/// (`mainnet_activation_timestamp`).
+pub const MONAD_EIGHT_MAINNET_TIMESTAMP: u64 = 1_763_649_000
+pub const MONAD_NINE_MAINNET_TIMESTAMP: u64 = 1_773_930_600
+pub const MONAD_TEN_MAINNET_TIMESTAMP: u64 = 1_788_359_400
+
+/// Resolves the active Monad mainnet revision for a block header timestamp (unix seconds).
+/// Mirrors `monad-revm` `spec.rs::MonadHardfork::from_mainnet_timestamp`:
+/// - `ts >= 1_788_359_400` (2026-09-02 14:30 UTC) -> `MonadTen`
+/// - `ts >= 1_773_930_600` (2026-03-19 14:30 UTC) -> `MonadNine`
+/// - otherwise                                       -> `MonadEight` (older revisions collapse to Eight)
+pub fn monad_spec_for_timestamp(ts: u64) -> SpecId {
+    if ts >= MONAD_TEN_MAINNET_TIMESTAMP {
+        return .MonadTen
+    }
+    if ts >= MONAD_NINE_MAINNET_TIMESTAMP {
+        return .MonadNine
+    }
+    .MonadEight
+}
+
+/// Alias for `monad_spec_for_timestamp`: block header timestamp -> Monad mainnet spec.
+pub fn spec_for_block_timestamp(ts: u64) -> SpecId {
+    monad_spec_for_timestamp(ts)
+}
+
+/// EVM block execution environment.
+pub struct BlockEnv {
+    pub coinbase: Address
+    pub timestamp: blood_u256.U256
+    pub number: blood_u256.U256
+    pub prevrandao: blood_u256.U256
+    pub gas_limit: blood_u256.U256
+    pub chain_id: blood_u256.U256
+    pub basefee: blood_u256.U256
+    pub blob_basefee: blood_u256.U256
+    pub block_hashes: Map<u64, B256>
+    pub synthetic_block_hashes: bool
+}
+
+pub fn BlockEnv.default() -> BlockEnv {
+    BlockEnv {
+        coinbase: ZERO_ADDRESS,
+        timestamp: blood_u256.U256.from_u64(1),
+        number: blood_u256.U256.from_u64(1),
+        prevrandao: blood_u256.ZERO,
+        gas_limit: blood_u256.U256.from_u64(30_000_000),
+        chain_id: blood_u256.ONE,
+        basefee: blood_u256.ZERO,
+        blob_basefee: blood_u256.ONE,
+        block_hashes: Map.new<u64, B256>(),
+        synthetic_block_hashes: false,
+    }
+}
+
+/// EIP-2930 transaction access list entry (`address` and pre-warmed storage slots).
+@derive(Eq)
+pub struct AccessListItem {
+    pub address: Address
+    pub storage_keys: Vec<blood_u256.U256>
+}
+
+/// EIP-7702 authorization tuple (unsigned payload signed by the authority).
+@derive(Eq, Show)
+pub struct Authorization {
+    pub chain_id: blood_u256.U256
+    pub address: Address
+    pub nonce: u64
+    pub y_parity: u8
+    pub r: blood_u256.U256
+    pub s: blood_u256.U256
+}
+
+/// EVM transaction environment.
+pub struct TxEnv {
+    pub origin: Address
+    pub caller: Address
+    pub to: Option<Address>
+    pub value: blood_u256.U256
+    pub data: Vec<u8>
+    pub gas_limit: u64
+    pub gas_price: blood_u256.U256
+    pub max_priority_fee_per_gas: Option<blood_u256.U256>
+    pub max_fee_per_blob_gas: Option<blood_u256.U256>
+    pub is_type4_tx: bool
+    pub nonce: u64
+    pub access_list: Vec<AccessListItem>
+    pub blob_hashes: Vec<B256>
+    pub auth_list: Vec<Authorization>
+}
+
+pub fn TxEnv.default() -> TxEnv {
+    TxEnv {
+        origin: ZERO_ADDRESS,
+        caller: ZERO_ADDRESS,
+        to: .None,
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 30_000_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+}
+
+/// Emitted EVM event log (`LOG0`..`LOG4`).
+@derive(Eq)
+pub struct Log {
+    pub address: Address
+    pub topics: Vec<B256>
+    pub data: Vec<u8>
+}
+
+/// Normal termination reason for an EVM execution frame.
+@derive(Copy, Eq, Hash, Show)
+pub enum SuccessReason {
+    Stop,
+    Return,
+    SelfDestruct,
+}
+
+/// Exceptional halt reason for an EVM execution frame.
+@derive(Copy, Eq, Hash, Show)
+pub enum HaltReason {
+    OutOfGas,
+    StackOverflow,
+    StackUnderflow,
+    InvalidOpcode,
+    InvalidJump,
+    InvalidFEOpcode,
+    StateChangeDuringStaticCall,
+    CallNotAllowedInsideStatic,
+    CreateContractSizeLimit,
+    CreateInitCodeSizeLimit,
+    InvalidCodePrefix,
+    CallDepthExceeded,
+    MemoryLimitOOG,
+    PrecompileError,
+    CreateCollision,
+    InvalidTransaction,
+    /// Monad: `CREATE`/`CREATE2` attempted while executing in a delegated EOA storage context.
+    NotActivated,
+    /// Monad: execution ended below an account's protected reserve balance.
+    ReserveBalanceViolation,
+}
+
+/// Outcome of executing a frame or transaction.
+@derive(Eq)
+pub enum ExecutionOutcome {
+    Success { reason: SuccessReason, output: Vec<u8> },
+    Revert { output: Vec<u8> },
+    Halt { reason: HaltReason },
+}
+
+/// Single step recorded when opcode tracing is enabled.
+@derive(Eq)
+pub struct TraceStep {
+    pub pc: u64
+    pub opcode: u8
+    pub gas_remaining: u64
+    pub stack_depth: u64
+    pub top: Option<blood_u256.U256>
+    pub mem_size: u64
+    pub depth: u64
+    /// Current executing storage-context address (`frame.address`). For `DELEGATECALL`/`CALLCODE`
+    /// frames this is the caller's storage context, which is what storage-page analysis needs.
+    pub address: Address
+}
+
+/// Full result returned by `execute_frame` and `transact`.
+pub struct ExecutionResult {
+    pub outcome: ExecutionOutcome
+    pub tx_invalid: bool
+    pub gas_used: u64
+    pub gas_refunded: u64
+    pub gas_remaining: u64
+    pub logs: Vec<Log>
+    pub created_address: Option<Address>
+    pub trace: Vec<TraceStep>
+}
+
+// =============================================================================
+// Hexadecimal Codecs
+// =============================================================================
+
+@inline
+priv fn hex_val(ch: u8) -> u8 fails { ParseError } {
+    if ch >= '0' && ch <= '9' {
+        return ch - '0'
+    }
+    if ch >= 'a' && ch <= 'f' {
+        return (ch - 'a') + 10u8
+    }
+    if ch >= 'A' && ch <= 'F' {
+        return (ch - 'A') + 10u8
+    }
+    fail ParseError.InvalidHex
+}
+
+/// Decodes a hex string (with optional `0x`/`0X` prefix) into bytes.
+/// Accepts empty `"0x"` / `""` -> empty `Vec<u8>`. Fails on odd length or non-hex bytes.
+pub fn hex_decode(s: str) -> Vec<u8> fails { ParseError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let start: u64 = 0
+    if n >= 2 && bytes[0] == '0' && (bytes[1] == 'x' || bytes[1] == 'X') {
+        start = 2
+    }
+    let rem: u64 = n - start
+    if (rem % 2) != 0 {
+        fail ParseError.InvalidLength
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(rem / 2)
+    let i: u64 = start
+    while i < n {
+        let hi: u8 = hex_val(bytes[i])?
+        let lo: u8 = hex_val(bytes[i + 1])?
+        out.push((hi << 4u8) | lo)
+        i += 2
+    }
+    out
+}
+
+/// Encodes a byte slice as lowercase hexadecimal without `0x` prefix.
+pub fn hex_encode(data: [u8]) -> str {
+    let digits: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        buf.push_byte(digits[(b >> 4u8).to_u64()])
+        buf.push_byte(digits[(b & 0x0Fu8).to_u64()])
+    }
+    buf.to_str() ?? ""
+}
+
+/// Encodes a byte slice as lowercase hexadecimal with `"0x"` prefix.
+pub fn hex_encode_prefixed(data: [u8]) -> str {
+    let digits: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2 + data.len() * 2)
+    buf.push_byte('0')
+    buf.push_byte('x')
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        buf.push_byte(digits[(b >> 4u8).to_u64()])
+        buf.push_byte(digits[(b & 0x0Fu8).to_u64()])
+    }
+    buf.to_str() ?? "0x"
+}
+
+// =============================================================================
+// Address Methods
+// =============================================================================
+
+@inline
+pub fn Address.from_u64(v: u64) -> Address {
+    Address { hi: 0u32, mid: 0, lo: v }
+}
+
+@inline
+pub fn Address.is_zero(a: Address) -> bool {
+    a.hi == 0u32 && a.mid == 0 && a.lo == 0
+}
+
+@inline
+pub fn Address.from_u256(v: blood_u256.U256) -> Address {
+    Address {
+        hi: (v.w2 & 0xFFFF_FFFFu64).to_u32(),
+        mid: v.w1,
+        lo: v.w0,
+    }
+}
+
+@inline
+pub fn Address.to_u256(a: Address) -> blood_u256.U256 {
+    blood_u256.U256 {
+        w0: a.lo,
+        w1: a.mid,
+        w2: a.hi.to_u64(),
+        w3: 0,
+    }
+}
+
+pub fn Address.from_bytes20(b: [u8; 20]) -> Address {
+    let hi: u32 = (b[0].to_u32() << 24u32)
+        | (b[1].to_u32() << 16u32)
+        | (b[2].to_u32() << 8u32)
+        | b[3].to_u32()
+    let mid: u64 = (b[4].to_u64() << 56)
+        | (b[5].to_u64() << 48)
+        | (b[6].to_u64() << 40)
+        | (b[7].to_u64() << 32)
+        | (b[8].to_u64() << 24)
+        | (b[9].to_u64() << 16)
+        | (b[10].to_u64() << 8)
+        | b[11].to_u64()
+    let lo: u64 = (b[12].to_u64() << 56)
+        | (b[13].to_u64() << 48)
+        | (b[14].to_u64() << 40)
+        | (b[15].to_u64() << 32)
+        | (b[16].to_u64() << 24)
+        | (b[17].to_u64() << 16)
+        | (b[18].to_u64() << 8)
+        | b[19].to_u64()
+    Address { hi, mid, lo }
+}
+
+pub fn Address.from_bytes(b: [u8]) -> Address fails { ParseError } {
+    if b.len() != 20 {
+        fail ParseError.InvalidLength
+    }
+    let arr: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        arr[i] = b[i]
+    }
+    Address.from_bytes20(arr)
+}
+
+pub fn Address.to_bytes(a: Address) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    out[0] = ((a.hi >> 24u32) & 0xFFu32).to_u8()
+    out[1] = ((a.hi >> 16u32) & 0xFFu32).to_u8()
+    out[2] = ((a.hi >> 8u32) & 0xFFu32).to_u8()
+    out[3] = (a.hi & 0xFFu32).to_u8()
+    out[4] = ((a.mid >> 56) & 0xFFu64).to_u8()
+    out[5] = ((a.mid >> 48) & 0xFFu64).to_u8()
+    out[6] = ((a.mid >> 40) & 0xFFu64).to_u8()
+    out[7] = ((a.mid >> 32) & 0xFFu64).to_u8()
+    out[8] = ((a.mid >> 24) & 0xFFu64).to_u8()
+    out[9] = ((a.mid >> 16) & 0xFFu64).to_u8()
+    out[10] = ((a.mid >> 8) & 0xFFu64).to_u8()
+    out[11] = (a.mid & 0xFFu64).to_u8()
+    out[12] = ((a.lo >> 56) & 0xFFu64).to_u8()
+    out[13] = ((a.lo >> 48) & 0xFFu64).to_u8()
+    out[14] = ((a.lo >> 40) & 0xFFu64).to_u8()
+    out[15] = ((a.lo >> 32) & 0xFFu64).to_u8()
+    out[16] = ((a.lo >> 24) & 0xFFu64).to_u8()
+    out[17] = ((a.lo >> 16) & 0xFFu64).to_u8()
+    out[18] = ((a.lo >> 8) & 0xFFu64).to_u8()
+    out[19] = (a.lo & 0xFFu64).to_u8()
+    out
+}
+
+pub fn Address.from_hex(s: str) -> Address fails { ParseError } {
+    let raw: Vec<u8> = hex_decode(s)?
+    Address.from_bytes(raw)?
+}
+
+pub fn Address.to_hex(a: Address) -> str {
+    let b: [u8; 20] = a.to_bytes()
+    hex_encode_prefixed(b)
+}
+
+impl std.Show for Address {
+    pub fn show(a: Address, mut out: str) {
+        out.push(a.to_hex())
+    }
+}
+
+// =============================================================================
+// B256 Methods
+// =============================================================================
+
+@inline
+pub fn B256.from_u256(v: blood_u256.U256) -> B256 {
+    B256 { value: v }
+}
+
+@inline
+pub fn B256.from_bytes32(b: [u8; 32]) -> B256 {
+    let v: blood_u256.U256 = blood_u256.U256.from_be_bytes(b) ?? blood_u256.ZERO
+    B256 { value: v }
+}
+
+pub fn B256.to_bytes(h: B256) -> [u8; 32] {
+    h.value.to_be_bytes()
+}
+
+pub fn B256.to_hex(h: B256) -> str {
+    h.value.to_hex_padded()
+}
+
+pub fn B256.from_hex(s: str) -> B256 fails { ParseError } {
+    let raw: Vec<u8> = hex_decode(s)?
+    if raw.len() != 32 {
+        fail ParseError.InvalidLength
+    }
+    let v: blood_u256.U256 = blood_u256.U256.from_be_bytes(raw) ?? blood_u256.ZERO
+    B256 { value: v }
+}
+
+impl std.Show for B256 {
+    pub fn show(h: B256, mut out: str) {
+        out.push(h.to_hex())
+    }
+}
+
+// =============================================================================
+// Ethereum RLP-Keccak Logs Hash & Contract Address Derivation
+// =============================================================================
+
+priv fn logs_push_rlp_header(mut out: Vec<u8>, payload_len: u64, short_base: u8) {
+    if payload_len < 56 {
+        out.push(short_base + payload_len.to_u8())
+    } else {
+        let len_bytes: Vec<u8> = blood_eth_abi.encode_u64_minimal(payload_len)
+        out.push((short_base + 55u8) + len_bytes.len().to_u8())
+        out.push_bytes(len_bytes)
+    }
+}
+
+priv fn logs_push_rlp_bytes(mut out: Vec<u8>, data: [u8]) {
+    let n: u64 = data.len()
+    if n == 1 && data[0] < 0x80u8 {
+        out.push(data[0])
+    } else {
+        logs_push_rlp_header(mut out, n, 0x80u8)
+        out.push_bytes(data)
+    }
+}
+
+/// Computes the canonical Ethereum logs hash:
+/// `keccak256(rlp([[address_20, [topic_32, ...], data], ...]))` with no arbitrary size cap.
+pub fn compute_logs_hash(logs: [Log]) -> [u8; 32] {
+    let outer_payload: Vec<u8> = Vec.new<u8>()
+    for i in 0..logs.len() {
+        let addr_arr: [u8; 20] = logs[i].address.to_bytes()
+        let topics_payload: Vec<u8> = Vec.with_capacity<u8>(logs[i].topics.len() * 33)
+        for ti in 0..logs[i].topics.len() {
+            let tb: [u8; 32] = logs[i].topics[ti].to_bytes()
+            logs_push_rlp_bytes(mut topics_payload, tb)
+        }
+        let log_payload: Vec<u8> = Vec.with_capacity<u8>(24 + topics_payload.len() + logs[i].data.len() + 16)
+        logs_push_rlp_bytes(mut log_payload, addr_arr)
+        logs_push_rlp_header(mut log_payload, topics_payload.len(), 0xC0u8)
+        log_payload.push_bytes(topics_payload)
+        logs_push_rlp_bytes(mut log_payload, logs[i].data)
+
+        logs_push_rlp_header(mut outer_payload, log_payload.len(), 0xC0u8)
+        outer_payload.push_bytes(log_payload)
+    }
+    let encoded: Vec<u8> = Vec.with_capacity<u8>(outer_payload.len() + 9)
+    logs_push_rlp_header(mut encoded, outer_payload.len(), 0xC0u8)
+    encoded.push_bytes(outer_payload)
+    keccak256(encoded)
+}
+
+/// Computes `CREATE` contract address: `keccak256(rlp([sender_20, nonce]))[12..32]`.
+pub fn compute_create_address(sender: Address, nonce: u64) -> Address {
+    let addr_arr: [u8; 20] = sender.to_bytes()
+    let addr_vec: Vec<u8> = Vec.with_capacity<u8>(20)
+    addr_vec.push_bytes(addr_arr)
+    let nonce_vec: Vec<u8> = blood_eth_abi.encode_u64_minimal(nonce)
+    let items: Vec<blood_eth_abi.RlpItem> = Vec.with_capacity<blood_eth_abi.RlpItem>(2)
+    items.push(blood_eth_abi.RlpItem.Bytes(move addr_vec))
+    items.push(blood_eth_abi.RlpItem.Bytes(move nonce_vec))
+    let rlp: Vec<u8> = blood_eth_abi.encode_rlp(blood_eth_abi.RlpItem.List(move items)) ?? Vec.new<u8>()
+    let h: [u8; 32] = keccak256(rlp)
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = h[12 + i]
+    }
+    Address.from_bytes20(out)
+}
+
+/// Computes `CREATE2` contract address: `keccak256(0xff || sender_20 || salt_32 || keccak256(init_code))[12..32]`.
+pub fn compute_create2_address(sender: Address, salt: blood_u256.U256, init_code: [u8]) -> Address {
+    let buf: [u8; 85] = [0u8; 85]
+    buf[0] = 0xFFu8
+    let addr_arr: [u8; 20] = sender.to_bytes()
+    for i in 0..20 {
+        buf[1 + i] = addr_arr[i]
+    }
+    let salt_arr: [u8; 32] = salt.to_be_bytes()
+    for i in 0..32 {
+        buf[21 + i] = salt_arr[i]
+    }
+    let init_hash: [u8; 32] = keccak256(init_code)
+    for i in 0..32 {
+        buf[53 + i] = init_hash[i]
+    }
+    let h: [u8; 32] = keccak256(buf)
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = h[12 + i]
+    }
+    Address.from_bytes20(out)
+}

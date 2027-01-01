@@ -1,0 +1,469 @@
+﻿namespace cyte
+
+// =============================================================================
+// `cyte par` â€” measured optimistic parallel block executor (real OS threads)
+//
+//   cyte par <block> [--workers N] [--max N] [--rpc URL] [--runs R] [--json]
+//   cyte par --synth N [--workers W] [--max N] [--synth-iters K] [--runs R] [--json]
+//
+// Real block mode mirrors `cyte block`: fetch via cli/rpc.blood, reconstruct the
+// block-start WorldState from per-tx prestateTracer snapshots (skipping keys
+// written by earlier txs), skip system txs, then run `run_parallel_measured`
+// (cli/par_exec.blood) R times and report medians + min.
+//
+// Synthetic mode builds N independent sender->contract txs running a heavy
+// SSTORE loop (no RPC) and reports a scaling table at workers 1/2/4/8/16 (or a
+// single --workers value).
+// =============================================================================
+
+fn par_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: cyte par <block> [--workers N] [--max N] [--rpc URL] [--runs R] [--json]")
+    std.sys.Stdio.eprintln("       cyte par --synth N [--workers W] [--max N] [--synth-iters K] [--runs R] [--json]")
+    std.sys.Stdio.eprintln("  <block>        block number, 0x hex number, 32-byte hash, or latest")
+    std.sys.Stdio.eprintln("  --workers N    worker count (default: min(4, std.tasks.Tasks.width()); max ${PAR_MAX_WORKERS})")
+    std.sys.Stdio.eprintln("  --max N        analyze at most the first N transactions")
+    std.sys.Stdio.eprintln("  --rpc URL      pin one JSON-RPC endpoint (default: fallback list)")
+    std.sys.Stdio.eprintln("  --runs R       measured repetitions, median + min reported (default ${PAR_DEFAULT_RUNS})")
+    std.sys.Stdio.eprintln("  --synth N      synthetic scaling benchmark with N independent heavy txs (no RPC)")
+    std.sys.Stdio.eprintln("  --synth-iters K  SSTORE iterations per synthetic tx (default ${PAR_DEFAULT_ITERS}; max ${PAR_MAX_ITERS})")
+    std.sys.Stdio.eprintln("  --json         print a JSON object")
+}
+
+pub fn par_default_workers() -> u64 needs { std.tasks.Tasks } {
+    let w: u64 = par_pool_width()
+    if w > 4u64 {
+        return 4u64
+    }
+    w
+}
+
+priv fn par_pool_width() -> u64 needs { std.tasks.Tasks } {
+    let w: u64 = std.tasks.Tasks.width()
+    if w < 1u64 {
+        return 1u64
+    }
+    if w > PAR_MAX_WORKERS {
+        return PAR_MAX_WORKERS
+    }
+    w
+}
+
+priv fn par_worker_list(workers: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let out: Vec<u64> = Vec.new<u64>()
+    if workers > 0u64 {
+        out.push(workers)
+        return out
+    }
+    let pw: u64 = par_pool_width()
+    let candidates: Vec<u64> = Vec.new<u64>()
+    candidates.push(1u64)
+    candidates.push(2u64)
+    candidates.push(4u64)
+    candidates.push(8u64)
+    let top: u64 = if pw < 16u64 { pw } else { 16u64 }
+    candidates.push(top)
+    for ci in 0..candidates.len() {
+        let w: u64 = candidates[ci]
+        if w > pw {
+            continue
+        }
+        let seen: bool = false
+        for oi in 0..out.len() {
+            if out[oi] == w {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(w)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn par_opt_centi(ok: bool, centi: u64) -> str {
+    if ok {
+        return par_fmt_centi(centi)
+    }
+    "null"
+}
+
+pub fn format_par_synth_json(
+    synth_txs: u64,
+    synth_iters: u64,
+    runs: u64,
+    has_base: bool,
+    sums: [ParSummary],
+) -> str {
+    let all_ok: bool = true
+    for i in 0..sums.len() {
+        if !sums[i].serial_equivalent {
+            all_ok = false
+        }
+    }
+    let base_idx: u64 = 0
+    for i in 0..sums.len() {
+        if sums[i].workers == 1u64 {
+            base_idx = i
+        }
+    }
+    let pool_w: u64 = if sums.len() > 0u64 { sums[0].pool_width } else { 0u64 }
+    let j: str = "{"
+    j.push("\"ok\":${block_json_bool(all_ok)}")
+    j.push(",\"command\":\"par\"")
+    j.push(",\"mode\":\"synth\"")
+    j.push(",\"tx_count\":${synth_txs}")
+    j.push(",\"synth_iters\":${synth_iters}")
+    j.push(",\"runs\":${runs}")
+    j.push(",\"pool_width\":${pool_w}")
+    j.push(",\"scaling\":[")
+    for i in 0..sums.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        let s = sums[i]
+        let opt_x100: u64 = if has_base && s.parallel_ns > 0u64 {
+            (sums[base_idx].parallel_ns * 100u64) / s.parallel_ns
+        } else {
+            0u64
+        }
+        let vs1_x100: u64 = if has_base && s.parallel_total_ns > 0u64 {
+            (sums[base_idx].parallel_total_ns * 100u64) / s.parallel_total_ns
+        } else {
+            0u64
+        }
+        j.push("{\"workers\":${s.workers}")
+        j.push(",\"serial_ms\":${par_fmt_ms(s.serial_ns)}")
+        j.push(",\"setup_ms\":${par_fmt_ms(s.setup_ns)}")
+        j.push(",\"parallel_ms\":${par_fmt_ms(s.parallel_ns)}")
+        j.push(",\"commit_ms\":${par_fmt_ms(s.commit_ns)}")
+        j.push(",\"parallel_total_ms\":${par_fmt_ms(s.parallel_total_ns)}")
+        j.push(",\"speedup\":${par_fmt_centi(s.speedup_x100)}")
+        j.push(",\"opt_speedup\":${par_opt_centi(has_base, opt_x100)}")
+        j.push(",\"speedup_vs_1w\":${par_opt_centi(has_base, vs1_x100)}")
+        j.push(",\"min_parallel_total_ms\":${par_fmt_ms(s.min_parallel_total_ns)}")
+        j.push(",\"reexecutions\":${s.reexecutions}")
+        j.push(",\"conflict_edges\":${s.conflict_edges}")
+        j.push(",\"serial_equivalent\":${block_json_bool(s.serial_equivalent)}")
+        j.push("}")
+    }
+    j.push("]}")
+    j
+}
+
+priv fn par_run_synth(
+    synth_n: u64,
+    synth_iters: u64,
+    workers: u64,
+    max_txs: u64,
+    runs: u64,
+    json_out: bool,
+) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
+    let n: u64 = if max_txs > 0u64 && max_txs < synth_n { max_txs } else { synth_n }
+    let case: ParSynthCase = par_build_synth(n, synth_iters)
+    let ws: Vec<u64> = par_worker_list(workers)
+    // Interleave worker counts across repetitions (alternating order) so a
+    // transient host-load spike hits every row of the scaling table, not one.
+    let reports_per_w: Vec<Vec<ParRunReport>> = Vec.with_capacity<Vec<ParRunReport>>(ws.len())
+    for _ in 0..ws.len() {
+        reports_per_w.push(Vec.with_capacity<ParRunReport>(runs))
+    }
+    let rep_idx: u64 = 0u64
+    while rep_idx < runs {
+        for wk in 0..ws.len() {
+            let wi: u64 = if (rep_idx % 2u64) == 0u64 {
+                wk
+            } else {
+                ws.len() - 1u64 - wk
+            }
+            let w: u64 = ws[wi]
+            let rep: ParRunReport = run_parallel_measured(
+                monocyte.SpecId.MonadTen,
+                case.block,
+                case.base,
+                case.txs,
+                w,
+            )
+            reports_per_w[wi].push(move rep)
+        }
+        rep_idx += 1u64
+    }
+    let sums: Vec<ParSummary> = Vec.with_capacity<ParSummary>(ws.len())
+    for wi in 0..ws.len() {
+        let s: ParSummary = par_aggregate(reports_per_w[wi])
+        sums.push(move s)
+    }
+
+    let base_idx: u64 = 0
+    let has_base: bool = false
+    let all_ok: bool = true
+    for i in 0..sums.len() {
+        if sums[i].workers == 1u64 {
+            base_idx = i
+            has_base = true
+        }
+        if !sums[i].serial_equivalent {
+            all_ok = false
+        }
+    }
+
+    if json_out {
+        block_write_line(format_par_synth_json(n, synth_iters, runs, has_base, sums))
+    } else {
+        let pool_w: u64 = if sums.len() > 0u64 { sums[0].pool_width } else { 0u64 }
+        block_write_line("synth: txs=${n} iters=${synth_iters} (${n * synth_iters} SSTOREs total)  pool_width=${pool_w}  runs=${runs}")
+        let hdr: str = "${block_pad_left("workers", 7)}  ${block_pad_left("serial_ms", 10)}  ${block_pad_left("setup_ms", 9)}  ${block_pad_left("parallel_ms", 11)}  ${block_pad_left("commit_ms", 10)}  ${block_pad_left("total_ms", 10)}  ${block_pad_left("opt_x", 6)}  ${block_pad_left("speedup", 8)}  ${block_pad_left("vs_1w", 7)}  ${block_pad_left("reexec", 6)}  equiv"
+        block_write_line(hdr)
+        for i in 0..sums.len() {
+            let s = sums[i]
+            let opt_s: str = if has_base && s.parallel_ns > 0u64 {
+                let ox: u64 = (sums[base_idx].parallel_ns * 100u64) / s.parallel_ns
+                "${par_fmt_centi(ox)}x"
+            } else {
+                "-"
+            }
+            let vs1_s: str = if has_base && s.parallel_total_ns > 0u64 {
+                let vx: u64 = (sums[base_idx].parallel_total_ns * 100u64) / s.parallel_total_ns
+                "${par_fmt_centi(vx)}x"
+            } else {
+                "-"
+            }
+            let row: str = "${block_pad_left("${s.workers}", 7)}  ${block_pad_left(par_fmt_ms(s.serial_ns), 10)}  ${block_pad_left(par_fmt_ms(s.setup_ns), 9)}  ${block_pad_left(par_fmt_ms(s.parallel_ns), 11)}  ${block_pad_left(par_fmt_ms(s.commit_ns), 10)}  ${block_pad_left(par_fmt_ms(s.parallel_total_ns), 10)}  ${block_pad_left(opt_s, 6)}  ${block_pad_left("${par_fmt_centi(s.speedup_x100)}x", 8)}  ${block_pad_left(vs1_s, 7)}  ${block_pad_left("${s.reexecutions}", 6)}  ${if s.serial_equivalent { "yes" } else { "NO" }}"
+            block_write_line(row)
+        }
+        block_write_line("columns: serial_ms = pure serial baseline; setup/parallel/commit = measured phases; total_ms = setup+parallel+commit (= report parallel_total);")
+        block_write_line("         speedup = serial_ms / total_ms (report speedup_x100); opt_x = parallel_ms(1w) / parallel_ms(W); vs_1w = total_ms(1w) / total_ms(W).")
+        if !all_ok {
+            block_write_line("WARNING: serial_equivalent=no for at least one worker count")
+        }
+    }
+    if all_ok {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+priv fn par_run_block(
+    block_id: str,
+    rpc_url: str,
+    workers: u64,
+    max_txs: u64,
+    runs: u64,
+    json_out: bool,
+) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let data: BlockReplayData = fetch_block_replay_checked(block_id, rpc_url) catch {
+        RpcError { message } => {
+            std.sys.Stdio.eprintln("cyte: ${message}")
+            if json_out {
+                block_write_line("{\"ok\":false,\"command\":\"par\",\"mode\":\"block\",\"block\":\"${rpc_json_escape(block_id)}\",\"error\":\"${rpc_json_escape(message)}\"}")
+            }
+            return 1u8
+        }
+    }
+    let block_number: u64 = monocyte.u256_to_u64_opt(data.block.number) ?? 0u64
+    let block_hex: str = data.block.number.to_hex()
+    let replay_spec: monocyte.SpecId = replay_spec_for_header(data.block.timestamp)
+    let total_txs: u64 = data.txs.len()
+    let limit: u64 = if max_txs > 0u64 && max_txs < total_txs { max_txs } else { total_txs }
+
+    // Reconstruct block-start state from per-tx prestates (same technique as
+    // cli/block_cmd.blood: replay each tx with commit=false, collect its writes,
+    // and skip prestate keys already written by an earlier tx).
+    let base_state: monocyte.WorldState = monocyte.WorldState.new()
+    let earlier_writes: Set<monocyte.AccessKey> = Set.new<monocyte.AccessKey>()
+    let txs_vec: Vec<monocyte.TxEnv> = Vec.with_capacity<monocyte.TxEnv>(limit)
+    let system_skipped: u64 = 0
+    for ti in 0..limit {
+        if is_system_tx(data.txs[ti].tx) {
+            system_skipped += 1
+            continue
+        }
+        let snap: PrestateSnapshot = snapshot_prestate(data.txs[ti].state)
+        let _ms: BaseMergeStats = apply_prestate_snapshot(mut base_state, snap, earlier_writes)
+        let blk_copy: monocyte.BlockEnv = block_copy_block(data.block)
+        let st_copy: monocyte.WorldState = data.txs[ti].state.deep_copy()
+        let evm: monocyte.Evm = monocyte.Evm.with_env(replay_spec, move blk_copy, move st_copy)
+        let rec: monocyte.RecordingResult = evm.transact_recording(block_copy_tx(data.txs[ti].tx), false)
+        for wi in 0..rec.access.writes.len() {
+            let _ins = earlier_writes.insert(rec.access.writes[wi])
+        }
+        txs_vec.push(block_copy_tx(data.txs[ti].tx))
+    }
+
+    let w: u64 = if workers == 0u64 { par_default_workers() } else { workers }
+    let reports: Vec<ParRunReport> = Vec.with_capacity<ParRunReport>(runs)
+    for _ in 0..runs {
+        let rep: ParRunReport = run_parallel_measured(
+            replay_spec,
+            block_copy_block(data.block),
+            base_state,
+            txs_vec,
+            w,
+        )
+        reports.push(move rep)
+    }
+    let sum: ParSummary = par_aggregate(reports)
+
+    if json_out {
+        block_write_line(format_par_block_json(block_number, block_hex, system_skipped, replay_spec, sum))
+    } else {
+        block_write_line("block #${block_number} (${block_hex})  spec=${audit_spec_name(replay_spec)}  txs=${sum.tx_count} (system skipped ${system_skipped})  workers=${sum.workers}  pool_width=${sum.pool_width}  runs=${sum.runs}")
+        let hdr: str = "${block_pad_right("block", 14)}  ${block_pad_left("txs", 5)}  ${block_pad_left("workers", 7)}  ${block_pad_left("serial_ms", 10)}  ${block_pad_left("setup_ms", 9)}  ${block_pad_left("parallel_ms", 11)}  ${block_pad_left("commit_ms", 10)}  ${block_pad_left("total_ms", 10)}  ${block_pad_left("speedup", 8)}  ${block_pad_left("reexec", 6)}  equivalent"
+        block_write_line(hdr)
+        let blk_s: str = "#${block_number}"
+        let row: str = "${block_pad_right(blk_s, 14)}  ${block_pad_left("${sum.tx_count}", 5)}  ${block_pad_left("${sum.workers}", 7)}  ${block_pad_left(par_fmt_ms(sum.serial_ns), 10)}  ${block_pad_left(par_fmt_ms(sum.setup_ns), 9)}  ${block_pad_left(par_fmt_ms(sum.parallel_ns), 11)}  ${block_pad_left(par_fmt_ms(sum.commit_ns), 10)}  ${block_pad_left(par_fmt_ms(sum.parallel_total_ns), 10)}  ${block_pad_left("${par_fmt_centi(sum.speedup_x100)}x", 8)}  ${block_pad_left("${sum.reexecutions}", 6)}  ${if sum.serial_equivalent { "yes" } else { "NO" }}"
+        block_write_line(row)
+        block_write_line("median of ${sum.runs} run(s); min: serial=${par_fmt_ms(sum.min_serial_ns)} ms setup=${par_fmt_ms(sum.min_setup_ns)} ms parallel=${par_fmt_ms(sum.min_parallel_ns)} ms commit=${par_fmt_ms(sum.min_commit_ns)} ms total=${par_fmt_ms(sum.min_parallel_total_ns)} ms; conflict_edges=${sum.conflict_edges}")
+        if !sum.serial_equivalent {
+            block_write_line("WARNING: serial_equivalent=no (parallel commit result differs from the serial reference)")
+        }
+    }
+    if sum.serial_equivalent {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+pub fn cmd_par(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let block_id: str = ""
+    let rpc_url: str = ""
+    let json_out: bool = false
+    let workers: u64 = 0u64
+    let max_txs: u64 = 0u64
+    let runs: u64 = PAR_DEFAULT_RUNS
+    let synth_n: u64 = 0u64
+    let synth_iters: u64 = PAR_DEFAULT_ITERS
+    let is_synth: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rpc" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --rpc")
+                return 2u8
+            }
+            rpc_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--json" {
+            json_out = true
+            i += 1u64
+        } else if arg == "--help" || arg == "-h" {
+            par_usage()
+            return 0u8
+        } else if arg == "--workers" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --workers")
+                return 2u8
+            }
+            let parsed: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --workers value '${args[i + 1u64]}'")
+                    return 2u8
+                }
+            }
+            if parsed < 1u64 || parsed > PAR_MAX_WORKERS {
+                std.sys.Stdio.eprintln("cyte: --workers must be in 1..=${PAR_MAX_WORKERS}, got ${parsed}")
+                return 2u8
+            }
+            workers = parsed
+            i += 2u64
+        } else if arg == "--max" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --max")
+                return 2u8
+            }
+            let parsed: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --max value '${args[i + 1u64]}'")
+                    return 2u8
+                }
+            }
+            if parsed < 1u64 {
+                std.sys.Stdio.eprintln("cyte: --max must be >= 1")
+                return 2u8
+            }
+            max_txs = parsed
+            i += 2u64
+        } else if arg == "--runs" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --runs")
+                return 2u8
+            }
+            let parsed: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --runs value '${args[i + 1u64]}'")
+                    return 2u8
+                }
+            }
+            if parsed < 1u64 || parsed > 1000u64 {
+                std.sys.Stdio.eprintln("cyte: --runs must be in 1..=1000, got ${parsed}")
+                return 2u8
+            }
+            runs = parsed
+            i += 2u64
+        } else if arg == "--synth" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --synth")
+                return 2u8
+            }
+            let parsed: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --synth value '${args[i + 1u64]}'")
+                    return 2u8
+                }
+            }
+            if parsed < 1u64 || parsed > PAR_MAX_SYNTH_TXS {
+                std.sys.Stdio.eprintln("cyte: --synth must be in 1..=${PAR_MAX_SYNTH_TXS}, got ${parsed}")
+                return 2u8
+            }
+            synth_n = parsed
+            is_synth = true
+            i += 2u64
+        } else if arg == "--synth-iters" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --synth-iters")
+                return 2u8
+            }
+            let parsed: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --synth-iters value '${args[i + 1u64]}'")
+                    return 2u8
+                }
+            }
+            if parsed < 1u64 || parsed > PAR_MAX_ITERS {
+                std.sys.Stdio.eprintln("cyte: --synth-iters must be in 1..=${PAR_MAX_ITERS}, got ${parsed}")
+                return 2u8
+            }
+            synth_iters = parsed
+            i += 2u64
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("cyte: unknown flag '${arg}'")
+            par_usage()
+            return 2u8
+        } else if block_id == "" {
+            block_id = arg.clone()
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("cyte: unexpected argument '${arg}'")
+            par_usage()
+            return 2u8
+        }
+    }
+
+    if is_synth {
+        if block_id != "" {
+            std.sys.Stdio.eprintln("cyte: cannot combine --synth with a block id")
+            par_usage()
+            return 2u8
+        }
+        return par_run_synth(synth_n, synth_iters, workers, max_txs, runs, json_out)
+    }
+    if block_id == "" {
+        par_usage()
+        return 2u8
+    }
+    par_run_block(block_id, rpc_url, workers, max_txs, runs, json_out)
+}

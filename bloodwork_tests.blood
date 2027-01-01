@@ -1,0 +1,768 @@
+namespace monocyte
+
+// =============================================================================
+// Monocyte — Bloodwork tests (network-free; hand-assembled bytecode)
+//
+// Positive + negative bytecode for every static rule, disassembler edge cases
+// (PUSH data, truncated PUSH, CBOR metadata), slot scatter stats, JSON schema /
+// ordering / escaping, score bounds, and the dynamic `bloodwork_pages_findings`
+// bridge on a real traced execution.
+// =============================================================================
+
+priv fn bw_code(hex: str) -> Vec<u8> {
+    hex_decode(hex) ?? Vec.new<u8>()
+}
+
+/// `analyze_bytecode` on a hex bytecode string under `MONAD_TEN`.
+priv fn bw_scan(hex: str) -> BloodworkReport {
+    let code: Vec<u8> = bw_code(hex)
+    analyze_bytecode(SpecId.MonadTen, code.view_of())
+}
+
+/// `analyze_bytecode` on a hex bytecode string under an explicit spec.
+priv fn bw_scan_spec(spec: SpecId, hex: str) -> BloodworkReport {
+    let code: Vec<u8> = bw_code(hex)
+    analyze_bytecode(spec, code.view_of())
+}
+
+priv fn bw_contains(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 {
+        return true
+    }
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen
+    let i: u64 = 0
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0
+        while j < nlen && ok {
+            if hb[i + j] != nb[j] {
+                ok = false
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bw_sev(rep: BloodworkReport, id: str) -> Option<BloodworkSeverity> {
+    for i in 0..rep.findings.len() {
+        if rep.findings[i].id == id {
+            return .Some(rep.findings[i].severity)
+        }
+    }
+    .None
+}
+
+priv fn bw_ev(rep: BloodworkReport, id: str) -> str {
+    for i in 0..rep.findings.len() {
+        if rep.findings[i].id == id {
+            return rep.findings[i].evidence.clone()
+        }
+    }
+    ""
+}
+
+priv fn bw_detail(rep: BloodworkReport, id: str) -> str {
+    for i in 0..rep.findings.len() {
+        if rep.findings[i].id == id {
+            return rep.findings[i].detail.clone()
+        }
+    }
+    ""
+}
+
+/// Executes `code` at address 0x42 as a raw frame (no intrinsic gas) with tracing on.
+priv fn bw_exec(spec: SpecId, code: [u8], gas_limit: u64) -> ExecutionResult {
+    let evm: Evm = Evm.new(spec)
+    evm.trace_enabled = true
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let code_vec: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    code_vec.push_bytes(code)
+    let jd: Vec<u8> = analyze_jumpdests(code)
+    let frame: CallFrame = CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: Vec.new<u8>(),
+        code: move code_vec,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<B256>(),
+        gas_limit,
+        is_static: false,
+        depth: 0,
+    }
+    evm.execute_frame(move frame)
+}
+
+// =============================================================================
+// 1. Empty code + stats
+// =============================================================================
+
+test "bloodwork_empty_code" {
+    let rep: BloodworkReport = analyze_bytecode(SpecId.MonadTen, [])
+    assert rep.findings.len() == 0
+    assert rep.score == 100
+    assert rep.bleed_count == 0
+    assert rep.warn_count == 0
+    assert rep.info_count == 0
+    assert rep.bytecode_len == 0
+    assert rep.metadata_len == 0
+    assert rep.opcode_count == 0
+    assert rep.push0_count == 0
+    assert rep.jumpdest_count == 0
+    assert rep.static_slot_count == 0
+    assert rep.static_pages == 0
+    assert rep.static_min_pages == 0
+    assert rep.static_surplus_pages == 0
+    assert rep.static_est_saving_gas == 0
+    assert rep.invalid_opcode_count == 0
+    assert !rep.truncated_push
+    assert rep.summary == "0 bleed, 0 warn, 0 info; score 100/100 (monad)"
+}
+
+// =============================================================================
+// 2. block-number-time
+// =============================================================================
+
+test "bloodwork_block_number_time_math_bleed" {
+    // NUMBER PUSH1 1 SUB STOP  → block.number - 1
+    let rep: BloodworkReport = bw_scan("4360010300")
+    assert rep.findings.len() == 1
+    assert rep.findings[0].id == "block-number-time"
+    assert rep.findings[0].severity == BloodworkSeverity.Bleed
+    let ev: str = rep.findings[0].evidence.clone()
+    assert bw_contains(ev, "NUMBER x1 at pc 0")
+    assert bw_contains(ev, "arithmetic SUB at pc 3")
+    assert rep.score == 85
+    // PUSH1 7 NUMBER SUB STOP: constant pushed first; arithmetic still follows NUMBER.
+    let rep2: BloodworkReport = bw_scan("6007430300")
+    assert bw_sev(rep2, "block-number-time") == .Some(BloodworkSeverity.Bleed)
+    assert bw_contains(bw_ev(rep2, "block-number-time"), "arithmetic SUB at pc 3")
+}
+
+test "bloodwork_block_number_plain_read_warn" {
+    // NUMBER STOP → read without arithmetic → Warn.
+    let rep: BloodworkReport = bw_scan("4300")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "block-number-time") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_detail(rep, "block-number-time"), "Heuristic")
+    assert rep.score == 95
+    // NUMBER PUSH1 0 SSTORE PUSH1 1 PUSH1 2 ADD STOP: the value is stored (a non-neutral
+    // opcode ends the lookahead), so the later unrelated ADD does not upgrade it to Bleed.
+    let rep2: BloodworkReport = bw_scan("43600055600160020100")
+    assert bw_sev(rep2, "block-number-time") == .Some(BloodworkSeverity.Warn)
+}
+
+test "bloodwork_block_number_negative" {
+    // PUSH1 1 PUSH1 2 ADD STOP: arithmetic with no NUMBER.
+    let rep: BloodworkReport = bw_scan("600160020100")
+    assert rep.findings.len() == 0
+    assert bw_sev(rep, "block-number-time") == .None
+    assert rep.score == 100
+}
+
+// =============================================================================
+// 3. Disassembler edge cases
+// =============================================================================
+
+test "bloodwork_push_data_not_opcodes" {
+    // PUSH32 whose immediate is full of hazard opcodes: NUMBER(43) GAS(5a) ORIGIN(32) GASPRICE(3a)
+    // BASEFEE(48) PREVRANDAO(44) COINBASE(41) BLOCKHASH(40) SELFDESTRUCT(ff) SLOAD(54) SSTORE(55)
+    // JUMPDEST(5b) CLZ(1e) CREATE(f0) CREATE2(f5) INVALID(0c) + 16 filler bytes; then STOP.
+    let rep: BloodworkReport = bw_scan("7f435a323a48444140ff54555b1ef0f50c0102030405060708090a0b0c0d0e0f1000")
+    assert rep.findings.len() == 0
+    assert rep.opcode_count == 2
+    assert rep.jumpdest_count == 0
+    assert rep.push0_count == 0
+    assert rep.invalid_opcode_count == 0
+    assert rep.static_slot_count == 0
+    assert rep.score == 100
+    // PUSH2 0x5b5b (immediate bytes are JUMPDEST values) STOP: not real jumpdests.
+    let rep2: BloodworkReport = bw_scan("615b5b00")
+    assert rep2.opcode_count == 2
+    assert rep2.jumpdest_count == 0
+}
+
+test "bloodwork_push0_and_jumpdest_stats" {
+    // PUSH0 JUMPDEST JUMPDEST PUSH0 STOP
+    let rep: BloodworkReport = bw_scan("5f5b5b5f00")
+    assert rep.opcode_count == 5
+    assert rep.push0_count == 2
+    assert rep.jumpdest_count == 2
+    assert rep.invalid_opcode_count == 0
+    // PUSH1 0x5b STOP: 0x5b is immediate data, not a JUMPDEST.
+    let rep2: BloodworkReport = bw_scan("605b00")
+    assert rep2.opcode_count == 2
+    assert rep2.jumpdest_count == 0
+    assert rep2.push0_count == 0
+}
+
+test "bloodwork_truncated_push" {
+    // PUSH2 with only one immediate byte at the end: missing byte reads as zero, no crash.
+    let rep: BloodworkReport = bw_scan("6108")
+    assert rep.truncated_push
+    assert rep.opcode_count == 1
+    assert rep.bytecode_len == 2
+    assert rep.invalid_opcode_count == 0
+    assert rep.findings.len() == 0
+    let j: str = bloodwork_json(rep)
+    assert bw_contains(j, "\"invalid_opcodes\":0,\"truncated_push\":true,\"static_slots\":0")
+    // Bare PUSH1 opcode with zero immediate bytes.
+    let rep2: BloodworkReport = bw_scan("60")
+    assert rep2.truncated_push
+    assert rep2.opcode_count == 1
+    // Complete PUSH2 0x08fc STOP is not truncated.
+    let rep3: BloodworkReport = bw_scan("6108fc00")
+    assert !rep3.truncated_push
+    assert rep3.opcode_count == 2
+}
+
+test "bloodwork_metadata_trimmed" {
+    // Runtime: PUSH1 1 PUSH1 0 SSTORE (slot 0) + fake CBOR metadata [a1 43 5a 32] + length 00 04.
+    // The metadata bytes would decode as NUMBER/GAS/ORIGIN if scanned; trimming avoids that.
+    let rep: BloodworkReport = bw_scan("6001600055a1435a320004")
+    assert rep.bytecode_len == 11
+    assert rep.metadata_len == 6
+    assert rep.opcode_count == 3
+    assert rep.findings.len() == 0
+    assert rep.static_slot_count == 1
+    // Same tail without a CBOR map header (0xb0) is not trimmed → bytes decode as opcodes
+    // (0xb0 invalid, 0x43 NUMBER, 0x5a GAS, 0x32 ORIGIN, 0x00 STOP, 0x04 DIV).
+    let rep2: BloodworkReport = bw_scan("6001600055b0435a320004")
+    assert rep2.metadata_len == 0
+    assert rep2.bytecode_len == 11
+    assert bw_sev(rep2, "block-number-time") == .Some(BloodworkSeverity.Warn)
+    assert bw_sev(rep2, "gas-opcode-assumptions") == .Some(BloodworkSeverity.Warn)
+    assert bw_sev(rep2, "origin-auth") == .Some(BloodworkSeverity.Warn)
+    assert bw_sev(rep2, "invalid-opcode") == .Some(BloodworkSeverity.Info)
+}
+
+// =============================================================================
+// 4. EOA check / GAS / stipend / ORIGIN / fees / randomness / SELFDESTRUCT
+// =============================================================================
+
+test "bloodwork_extcodesize_eoa_warn" {
+    // PUSH1 1 EXTCODESIZE STOP
+    let rep: BloodworkReport = bw_scan("60013b00")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "extcodesize-eoa-check") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep, "extcodesize-eoa-check"), "EXTCODESIZE x1 at pc 2")
+    // ADDRESS EXTCODEHASH STOP
+    let rep2: BloodworkReport = bw_scan("303f00")
+    assert bw_sev(rep2, "extcodesize-eoa-check") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep2, "extcodesize-eoa-check"), "EXTCODEHASH x1 at pc 1")
+    // BALANCE (0x31) is not an EOA-size check → no finding.
+    let rep3: BloodworkReport = bw_scan("60013100")
+    assert rep3.findings.len() == 0
+}
+
+test "bloodwork_gas_opcode_warn" {
+    // GAS STOP
+    let rep: BloodworkReport = bw_scan("5a00")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "gas-opcode-assumptions") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep, "gas-opcode-assumptions"), "GAS x1 at pc 0")
+    assert rep.score == 95
+    // PUSH1 1 POP STOP: no GAS.
+    let rep2: BloodworkReport = bw_scan("60015000")
+    assert rep2.findings.len() == 0
+}
+
+test "bloodwork_stipend_call" {
+    // Solidity transfer()/send() shape: retSize, retOffset, argsSize, argsOffset, value, addr,
+    // gas=2300 (PUSH2 0x08fc), CALL, STOP.
+    let rep: BloodworkReport = bw_scan("6000600060006000600160026108fcf100")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "stipend-call-storage") == .Some(BloodworkSeverity.Warn)
+    let ev: str = bw_ev(rep, "stipend-call-storage")
+    assert bw_contains(ev, "tiny-gas calls x1 (CALL pc=15 gas=2300)")
+    assert bw_contains(ev, "CALL x1 at pc 15")
+    assert bw_contains(bw_detail(rep, "stipend-call-storage"), "Heuristic")
+    // Same call with gas 50,000 (0xc350): not tiny.
+    let rep2: BloodworkReport = bw_scan("60006000600060006001600261c350f100")
+    assert rep2.findings.len() == 0
+    // CALL with gas 0 (PUSH0): still tiny (receives the 2,300 stipend when value != 0).
+    let rep3: BloodworkReport = bw_scan("6000600060006000600160025ff100")
+    assert bw_sev(rep3, "stipend-call-storage") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep3, "stipend-call-storage"), "CALL pc=13 gas=0")
+    // CALL whose gas operand is GAS (dynamic): not flagged as tiny, but the GAS rule fires.
+    let rep4: BloodworkReport = bw_scan("6000600060006000600160025af100")
+    assert bw_sev(rep4, "stipend-call-storage") == .None
+    assert bw_sev(rep4, "gas-opcode-assumptions") == .Some(BloodworkSeverity.Warn)
+    // CALLCODE with tiny gas is flagged as CALLCODE.
+    let rep5: BloodworkReport = bw_scan("6000600060006000600160026108fcf200")
+    assert bw_contains(bw_ev(rep5, "stipend-call-storage"), "tiny-gas calls x1 (CALLCODE pc=15 gas=2300)")
+}
+
+test "bloodwork_origin_warn" {
+    // ORIGIN STOP
+    let rep: BloodworkReport = bw_scan("3200")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "origin-auth") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep, "origin-auth"), "ORIGIN x1 at pc 0")
+    // CALLER is the recommended alternative → no finding.
+    let rep2: BloodworkReport = bw_scan("3300")
+    assert rep2.findings.len() == 0
+}
+
+test "bloodwork_fee_gasprice_basefee" {
+    // GASPRICE STOP
+    let rep: BloodworkReport = bw_scan("3a00")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "fee-model-assumptions") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep, "fee-model-assumptions"), "GASPRICE x1 at pc 0; BASEFEE x0")
+    // BASEFEE STOP
+    let rep2: BloodworkReport = bw_scan("4800")
+    assert bw_sev(rep2, "fee-model-assumptions") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep2, "fee-model-assumptions"), "BASEFEE x1 at pc 0")
+    // GASLIMIT (0x45) is not a fee-model opcode.
+    let rep3: BloodworkReport = bw_scan("4500")
+    assert rep3.findings.len() == 0
+}
+
+test "bloodwork_weak_randomness" {
+    // PREVRANDAO alone → Warn (Monad does not validate/use the prevrandao header field).
+    let rep: BloodworkReport = bw_scan("4400")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "weak-randomness") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep, "weak-randomness"), "PREVRANDAO x1 at pc 0")
+    // COINBASE alone → Info.
+    let rep2: BloodworkReport = bw_scan("4100")
+    assert bw_sev(rep2, "weak-randomness") == .Some(BloodworkSeverity.Info)
+    // PUSH1 0 BLOCKHASH STOP → Info.
+    let rep3: BloodworkReport = bw_scan("60004000")
+    assert bw_sev(rep3, "weak-randomness") == .Some(BloodworkSeverity.Info)
+    assert bw_contains(bw_ev(rep3, "weak-randomness"), "BLOCKHASH x1 at pc 2")
+    // TIMESTAMP is not part of this rule.
+    let rep4: BloodworkReport = bw_scan("4200")
+    assert rep4.findings.len() == 0
+}
+
+test "bloodwork_selfdestruct_warn" {
+    // PUSH1 2 SELFDESTRUCT
+    let rep: BloodworkReport = bw_scan("6002ff")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "selfdestruct-semantics") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep, "selfdestruct-semantics"), "SELFDESTRUCT x1 at pc 2")
+    // STOP only → no finding.
+    let rep2: BloodworkReport = bw_scan("00")
+    assert bw_sev(rep2, "selfdestruct-semantics") == .None
+}
+
+// =============================================================================
+// 5. Static storage pages (MIP-8)
+// =============================================================================
+
+test "bloodwork_static_slots_two_pages_warn" {
+    // PUSH1 0 SLOAD POP PUSH1 200 SLOAD POP → slots 0 (page 0) and 200 (page 1).
+    let rep: BloodworkReport = bw_scan("6000545060c85450")
+    assert rep.findings.len() == 1
+    assert rep.static_slot_count == 2
+    assert rep.static_pages == 2
+    assert rep.static_min_pages == 1
+    assert rep.static_surplus_pages == 1
+    assert rep.static_est_saving_gas == 8_100
+    assert bw_sev(rep, "page-hostile-static-storage") == .Some(BloodworkSeverity.Warn)
+    let ev: str = bw_ev(rep, "page-hostile-static-storage")
+    assert bw_contains(ev, "slots=2 pages=2 min_pages=1 surplus_pages=1 est_saving_gas=8100")
+    assert bw_contains(ev, "const_slot_ops=2")
+    assert bw_contains(ev, "slot_pages=0x0:0x0,0xc8:0x1")
+    assert rep.score == 95
+    // Same bytecode on Cancun: pages are a Monad-only rule → stats only, no finding.
+    let rep_c: BloodworkReport = bw_scan_spec(SpecId.Cancun, "6000545060c85450")
+    assert rep_c.static_pages == 2
+    assert bw_sev(rep_c, "page-hostile-static-storage") == .None
+}
+
+test "bloodwork_static_slots_same_page_ok" {
+    // PUSH1 1 SLOAD POP PUSH1 2 SLOAD POP PUSH1 3 SLOAD POP → slots 1,2,3 all on page 0.
+    let rep: BloodworkReport = bw_scan("600154506002545060035450")
+    assert rep.findings.len() == 0
+    assert rep.static_slot_count == 3
+    assert rep.static_pages == 1
+    assert rep.static_min_pages == 1
+    assert rep.static_surplus_pages == 0
+    assert rep.static_est_saving_gas == 0
+    assert rep.score == 100
+    // Page boundary: slot 127 is page 0, slot 128 is page 1 → 2 pages → Warn.
+    let rep2: BloodworkReport = bw_scan("607f545060805450")
+    assert rep2.static_slot_count == 2
+    assert rep2.static_pages == 2
+    assert bw_sev(rep2, "page-hostile-static-storage") == .Some(BloodworkSeverity.Warn)
+}
+
+test "bloodwork_static_slots_three_pages_bleed" {
+    // PUSH1 0 SLOAD POP PUSH1 128 SLOAD POP PUSH2 0x0100 SLOAD POP → pages 0, 1, 2.
+    let rep: BloodworkReport = bw_scan("60005450608054506101005450")
+    assert rep.findings.len() == 1
+    assert rep.static_slot_count == 3
+    assert rep.static_pages == 3
+    assert rep.static_min_pages == 1
+    assert rep.static_surplus_pages == 2
+    assert rep.static_est_saving_gas == 16_200
+    assert bw_sev(rep, "page-hostile-static-storage") == .Some(BloodworkSeverity.Bleed)
+    assert bw_contains(bw_ev(rep, "page-hostile-static-storage"), "slot_pages=0x0:0x0,0x80:0x1,0x100:0x2")
+    assert rep.score == 85
+}
+
+test "bloodwork_static_slots_130_no_surplus" {
+    // 130 distinct slots (0..129) spanning pages 0 and 1: min_pages = 2 → no avoidable load.
+    let code: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    let s: u64 = 0
+    while s < 130u64 {
+        if s < 128u64 {
+            code.push(0x60u8) // PUSH1 s
+            code.push(s.to_u8())
+        } else {
+            code.push(0x61u8) // PUSH2 s
+            code.push((s >> 8u64).to_u8())
+            code.push((s & 0xFFu64).to_u8())
+        }
+        code.push(0x54u8) // SLOAD
+        code.push(0x50u8) // POP
+        s += 1u64
+    }
+    code.push(0x00u8) // STOP
+    let rep: BloodworkReport = analyze_bytecode(SpecId.MonadTen, code.view_of())
+    assert rep.static_slot_count == 130
+    assert rep.static_pages == 2
+    assert rep.static_min_pages == 2
+    assert rep.static_surplus_pages == 0
+    assert rep.static_est_saving_gas == 0
+    assert rep.findings.len() == 0
+}
+
+test "bloodwork_static_slots_sstore_swap_push32" {
+    // PUSH1 1 PUSH1 0 SWAP1 SSTORE STOP: after SWAP1 the key on top is 1 → static slot 1.
+    let rep: BloodworkReport = bw_scan("60016000905500")
+    assert rep.static_slot_count == 1
+    assert rep.static_pages == 1
+    assert rep.findings.len() == 0
+    assert bw_contains(bloodwork_json(rep), "\"static_slots\":1")
+    // PUSH32 slot 643 (page 5 = 0x5) SLOAD POP, then PUSH0 SLOAD POP (slot 0, page 0) → 2 pages.
+    let code2: Vec<u8> = Vec.new<u8>()
+    code2.push(0x7Fu8) // PUSH32
+    let k: u64 = 0
+    while k < 30u64 {
+        code2.push(0x00u8)
+        k += 1u64
+    }
+    code2.push(0x02u8)
+    code2.push(0x83u8)
+    code2.push(0x54u8) // SLOAD
+    code2.push(0x50u8) // POP
+    code2.push(0x5Fu8) // PUSH0 → slot 0
+    code2.push(0x54u8) // SLOAD
+    code2.push(0x50u8) // POP
+    code2.push(0x00u8) // STOP
+    let rep2: BloodworkReport = analyze_bytecode(SpecId.MonadTen, code2.view_of())
+    assert rep2.static_slot_count == 2
+    assert rep2.static_pages == 2
+    assert rep2.static_est_saving_gas == 8_100
+    assert bw_sev(rep2, "page-hostile-static-storage") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep2, "page-hostile-static-storage"), "slot_pages=0x0:0x0,0x283:0x5")
+    // SSTORE with a KECCAK256 (runtime) key is not counted as a static slot.
+    let rep3: BloodworkReport = bw_scan("600060006000205500")
+    assert rep3.static_slot_count == 0
+    assert rep3.static_pages == 0
+    assert rep3.findings.len() == 0
+}
+
+// =============================================================================
+// 6. CLZ / code size / blob opcodes / CREATE / invalid opcodes
+// =============================================================================
+
+test "bloodwork_clz_info" {
+    // PUSH1 1 CLZ STOP → valid on Monad (Info portability note), invalid on Cancun.
+    let rep: BloodworkReport = bw_scan("60011e00")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "clz-non-portable") == .Some(BloodworkSeverity.Info)
+    assert rep.invalid_opcode_count == 0
+    assert bw_contains(bw_ev(rep, "clz-non-portable"), "CLZ x1 at pc 2")
+    assert rep.score == 99
+    let rep_c: BloodworkReport = bw_scan_spec(SpecId.Cancun, "60011e00")
+    assert bw_sev(rep_c, "clz-non-portable") == .Some(BloodworkSeverity.Info)
+    assert rep_c.invalid_opcode_count == 1
+    assert bw_sev(rep_c, "invalid-opcode") == .Some(BloodworkSeverity.Info)
+    // No CLZ → no finding.
+    let rep2: BloodworkReport = bw_scan("600100")
+    assert rep2.findings.len() == 0
+}
+
+test "bloodwork_code_size_band" {
+    // Exactly 24,576 bytes of STOP: at the Ethereum limit → no finding.
+    let at_limit: Vec<u8> = Vec.filled<u8>(24_576u64, 0x00u8)
+    let rep0: BloodworkReport = analyze_bytecode(SpecId.MonadTen, at_limit.view_of())
+    assert rep0.findings.len() == 0
+    assert rep0.opcode_count == 24_576
+    // 24,577 bytes → in the 24-128 KB band → Info (deployable on Monad, not Ethereum).
+    let over: Vec<u8> = Vec.filled<u8>(24_577u64, 0x00u8)
+    let rep1: BloodworkReport = analyze_bytecode(SpecId.MonadTen, over.view_of())
+    assert rep1.findings.len() == 1
+    assert bw_sev(rep1, "code-size-over-ethereum-limit") == .Some(BloodworkSeverity.Info)
+    assert bw_contains(bw_ev(rep1, "code-size-over-ethereum-limit"), "bytes=24577 ethereum_limit=24576 target_limit=131072")
+    assert rep1.score == 99
+    // 128 KB exactly: still fits Monad → Info; 128 KB + 1 → Bleed (cannot deploy on Monad).
+    let max_ok: Vec<u8> = Vec.filled<u8>(131_072u64, 0x00u8)
+    let rep2: BloodworkReport = analyze_bytecode(SpecId.MonadTen, max_ok.view_of())
+    assert bw_sev(rep2, "code-size-over-ethereum-limit") == .Some(BloodworkSeverity.Info)
+    let too_big: Vec<u8> = Vec.filled<u8>(131_073u64, 0x00u8)
+    let rep3: BloodworkReport = analyze_bytecode(SpecId.MonadTen, too_big.view_of())
+    assert bw_sev(rep3, "code-size-over-ethereum-limit") == .Some(BloodworkSeverity.Bleed)
+    assert bw_contains(bw_ev(rep3, "code-size-over-ethereum-limit"), "target_limit=131072")
+    // On Cancun, 24,577 bytes already exceeds the target limit → Bleed.
+    let rep4: BloodworkReport = analyze_bytecode(SpecId.Cancun, over.view_of())
+    assert bw_sev(rep4, "code-size-over-ethereum-limit") == .Some(BloodworkSeverity.Bleed)
+}
+
+test "bloodwork_invalid_opcode_info" {
+    // PUSH1 1, 0x0c (invalid), STOP.
+    let rep: BloodworkReport = bw_scan("60010c00")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "invalid-opcode") == .Some(BloodworkSeverity.Info)
+    assert rep.invalid_opcode_count == 1
+    assert bw_contains(bw_ev(rep, "invalid-opcode"), "invalid x1: 0x0c at pc 2")
+    assert rep.score == 99
+    // 0xe6 (Amsterdam DUPN) and 0xae (MIP-7 EXTENSION) are not active on MONAD_TEN.
+    let rep2: BloodworkReport = bw_scan("e6ae00")
+    assert rep2.invalid_opcode_count == 2
+    assert bw_contains(bw_ev(rep2, "invalid-opcode"), "0xe6 at pc 0, 0xae at pc 1")
+    // 0xfe (INVALID) is a designated halting opcode, not an unknown opcode byte.
+    let rep3: BloodworkReport = bw_scan("fe")
+    assert rep3.invalid_opcode_count == 0
+    assert rep3.findings.len() == 0
+}
+
+test "bloodwork_blob_opcodes" {
+    // PUSH1 0 BLOBHASH STOP → Warn (blob-data dependency on a chain with no blob txs).
+    let rep: BloodworkReport = bw_scan("60004900")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "blob-opcode-no-blobs") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep, "blob-opcode-no-blobs"), "BLOBHASH x1 at pc 2; BLOBBASEFEE x0")
+    // BLOBBASEFEE alone → Info.
+    let rep2: BloodworkReport = bw_scan("4a00")
+    assert bw_sev(rep2, "blob-opcode-no-blobs") == .Some(BloodworkSeverity.Info)
+    assert bw_contains(bw_ev(rep2, "blob-opcode-no-blobs"), "BLOBBASEFEE x1 at pc 0")
+    // TLOAD (0x5c) is unrelated → no finding.
+    let rep3: BloodworkReport = bw_scan("60015c00")
+    assert rep3.findings.len() == 0
+}
+
+test "bloodwork_create_in_delegated" {
+    // PUSH1 0 ×3, CREATE, STOP
+    let rep: BloodworkReport = bw_scan("600060006000f000")
+    assert rep.findings.len() == 1
+    assert bw_sev(rep, "create-in-delegated-context") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep, "create-in-delegated-context"), "CREATE x1 at pc 6; CREATE2 x0")
+    // CREATE2 with 4 zero args (PUSH0 ×4).
+    let rep2: BloodworkReport = bw_scan("5f5f5f5ff500")
+    assert bw_sev(rep2, "create-in-delegated-context") == .Some(BloodworkSeverity.Warn)
+    assert bw_contains(bw_ev(rep2, "create-in-delegated-context"), "CREATE2 x1 at pc 4")
+    // A plain CALL to a factory with 50,000 gas is not flagged.
+    let rep3: BloodworkReport = bw_scan("60006000600060006000600161c350f100")
+    assert bw_sev(rep3, "create-in-delegated-context") == .None
+    assert rep3.findings.len() == 0
+}
+
+// =============================================================================
+// 7. JSON schema, ordering, escaping, score
+// =============================================================================
+
+test "bloodwork_json_empty_exact" {
+    let rep: BloodworkReport = analyze_bytecode(SpecId.MonadTen, [])
+    let j: str = bloodwork_json(rep)
+    assert j == "{\"schema\":1,\"tool\":\"bloodwork\",\"spec\":\"monad\",\"summary\":\"0 bleed, 0 warn, 0 info; score 100/100 (monad)\",\"score\":100,\"counts\":{\"bleed\":0,\"warn\":0,\"info\":0},\"findings\":[],\"stats\":{\"bytes\":0,\"metadata_bytes\":0,\"opcodes\":0,\"push0\":0,\"jumpdests\":0,\"invalid_opcodes\":0,\"truncated_push\":false,\"static_slots\":0,\"static_pages\":0,\"static_min_pages\":0,\"static_surplus_pages\":0,\"static_est_saving_gas\":0}}"
+}
+
+test "bloodwork_json_order_and_escaping" {
+    // Mixed static findings: Warns ordered by id, then Info.
+    // NUMBER(43) GAS(5a) ORIGIN(32) CLZ(1e) STOP
+    let rep: BloodworkReport = bw_scan("435a321e00")
+    assert rep.findings.len() == 4
+    assert rep.findings[0].id == "block-number-time"
+    assert rep.findings[1].id == "gas-opcode-assumptions"
+    assert rep.findings[2].id == "origin-auth"
+    assert rep.findings[3].id == "clz-non-portable"
+    assert rep.bleed_count == 0
+    assert rep.warn_count == 3
+    assert rep.info_count == 1
+    assert rep.score == 84
+    let j: str = bloodwork_json(rep)
+    assert bw_contains(j, "\"schema\":1,\"tool\":\"bloodwork\",\"spec\":\"monad\",\"summary\":\"0 bleed, 3 warn, 1 info; score 84/100 (monad)\",\"score\":84,\"counts\":{\"bleed\":0,\"warn\":3,\"info\":1},\"findings\":[{\"id\":\"block-number-time\",\"severity\":\"warn\"")
+    assert bw_contains(j, "{\"id\":\"clz-non-portable\",\"severity\":\"info\"")
+    // Hand-built report with out-of-order findings, a Bleed and special characters:
+    // JSON sorts Bleed → Warn → Info, recomputes counts/score and escapes strings.
+    let fs: Vec<BloodworkFinding> = Vec.new<BloodworkFinding>()
+    fs.push(BloodworkFinding { id: "z-info", severity: BloodworkSeverity.Info, title: "t", detail: "d", fix: "f", evidence: "e" })
+    fs.push(BloodworkFinding { id: "a-warn", severity: BloodworkSeverity.Warn, title: "t", detail: "d", fix: "f", evidence: "e" })
+    fs.push(BloodworkFinding { id: "m-bleed", severity: BloodworkSeverity.Bleed, title: "quote \" backslash \\ newline \n tab \t", detail: "d", fix: "f", evidence: "e" })
+    let rep2: BloodworkReport = BloodworkReport {
+        spec: SpecId.MonadTen,
+        findings: fs,
+        bleed_count: 0,
+        warn_count: 0,
+        info_count: 0,
+        score: 100,
+        summary: "",
+        bytecode_len: 0,
+        metadata_len: 0,
+        opcode_count: 0,
+        push0_count: 0,
+        jumpdest_count: 0,
+        static_slot_count: 0,
+        static_pages: 0,
+        static_min_pages: 0,
+        static_surplus_pages: 0,
+        static_est_saving_gas: 0,
+        invalid_opcode_count: 0,
+        truncated_push: false,
+    }
+    let j2: str = bloodwork_json(rep2)
+    assert bw_contains(j2, "\"score\":79,\"counts\":{\"bleed\":1,\"warn\":1,\"info\":1},\"findings\":[{\"id\":\"m-bleed\",\"severity\":\"bleed\"")
+    assert bw_contains(j2, "{\"id\":\"a-warn\",\"severity\":\"warn\"")
+    assert bw_contains(j2, "{\"id\":\"z-info\",\"severity\":\"info\"")
+    assert bw_contains(j2, "quote \\\" backslash \\\\ newline \\n tab \\t")
+}
+
+test "bloodwork_score_and_severity" {
+    assert BloodworkSeverity.Bleed.rank() == 0u64
+    assert BloodworkSeverity.Warn.rank() == 1u64
+    assert BloodworkSeverity.Info.rank() == 2u64
+    assert BloodworkSeverity.Bleed.label() == "bleed"
+    assert BloodworkSeverity.Warn.label() == "warn"
+    assert BloodworkSeverity.Info.label() == "info"
+    assert BloodworkSeverity.Bleed.penalty() == 15u64
+    assert BloodworkSeverity.Warn.penalty() == 5u64
+    assert BloodworkSeverity.Info.penalty() == 1u64
+    assert bloodwork_score(0u64, 0u64, 0u64) == 100u64
+    assert bloodwork_score(1u64, 0u64, 0u64) == 85u64
+    assert bloodwork_score(0u64, 1u64, 0u64) == 95u64
+    assert bloodwork_score(0u64, 0u64, 1u64) == 99u64
+    assert bloodwork_score(2u64, 3u64, 4u64) == 51u64
+    assert bloodwork_score(6u64, 2u64, 0u64) == 0u64
+    assert bloodwork_score(10u64, 10u64, 10u64) == 0u64
+    // Sorting: Bleed first, then Warn, then Info; ties by id.
+    let fs: Vec<BloodworkFinding> = Vec.new<BloodworkFinding>()
+    fs.push(BloodworkFinding { id: "b", severity: BloodworkSeverity.Info, title: "t", detail: "d", fix: "f", evidence: "e" })
+    fs.push(BloodworkFinding { id: "z", severity: BloodworkSeverity.Bleed, title: "t", detail: "d", fix: "f", evidence: "e" })
+    fs.push(BloodworkFinding { id: "a", severity: BloodworkSeverity.Warn, title: "t", detail: "d", fix: "f", evidence: "e" })
+    fs.push(BloodworkFinding { id: "a2", severity: BloodworkSeverity.Bleed, title: "t", detail: "d", fix: "f", evidence: "e" })
+    let sorted: Vec<BloodworkFinding> = bloodwork_sorted_findings(fs.view_of())
+    assert sorted[0].id == "a2"
+    assert sorted[1].id == "z"
+    assert sorted[2].id == "a"
+    assert sorted[3].id == "b"
+    assert bloodwork_count_findings(sorted.view_of()) == (2u64, 1u64, 1u64)
+}
+
+// =============================================================================
+// 8. Dynamic bridge: ContractAdvice -> findings + static/dynamic merge
+// =============================================================================
+
+test "bloodwork_pages_findings_from_trace" {
+    // PUSH1 0 SLOAD POP PUSH1 1 SLOAD POP PUSH1 200 SLOAD POP (slots 0, 1 → page 0; 200 → page 1).
+    let code: Vec<u8> = bw_code("600054506001545060c85450")
+    let res: ExecutionResult = bw_exec(SpecId.MonadTen, code.view_of(), 100_000u64)
+    let adv: Vec<ContractAdvice> = advise_pages_from_result(SpecId.MonadTen, res)
+    assert adv.len() == 1
+    assert adv[0].distinct_slots == 3
+    assert adv[0].distinct_pages == 2
+    assert adv[0].cold_loads == 2
+    assert adv[0].est_saving_gas == 8_100
+    assert adv[0].storage_gas == 16_300
+    let fs: Vec<BloodworkFinding> = bloodwork_pages_findings(adv.view_of())
+    assert fs.len() == 1
+    assert fs[0].id == "page-hostile-traced-storage"
+    assert fs[0].severity == BloodworkSeverity.Bleed
+    let ev: str = fs[0].evidence.clone()
+    assert bw_contains(ev, "address=0x0000000000000000000000000000000000000042")
+    assert bw_contains(ev, "slots=3 pages=2 min_pages=1 cold_loads=2 surplus_pages=1 wasted_cold_loads=1 saving_gas=8100 storage_gas=16300")
+    assert bw_contains(fs[0].detail.clone(), "8100 gas (49% of the 16300 storage gas")
+    // Static scan of the same bytecode flags the 2 constant slots (0, 200) as a Warn.
+    let rep: BloodworkReport = analyze_bytecode(SpecId.MonadTen, code.view_of())
+    assert bw_sev(rep, "page-hostile-static-storage") == .Some(BloodworkSeverity.Warn)
+    // Merging static + dynamic: Bleed first, counts/score/summary recomputed (1 bleed + 1 warn).
+    let merged: BloodworkReport = bloodwork_with_findings(rep, fs.view_of())
+    assert merged.findings.len() == 2
+    assert merged.findings[0].id == "page-hostile-traced-storage"
+    assert merged.findings[0].severity == BloodworkSeverity.Bleed
+    assert merged.findings[1].id == "page-hostile-static-storage"
+    assert merged.findings[1].severity == BloodworkSeverity.Warn
+    assert merged.bleed_count == 1
+    assert merged.warn_count == 1
+    assert merged.score == 80
+    assert merged.summary == "1 bleed, 1 warn, 0 info; score 80/100 (monad)"
+    assert merged.bytecode_len == 12
+    let j: str = bloodwork_json(merged)
+    assert bw_contains(j, "\"score\":80,\"counts\":{\"bleed\":1,\"warn\":1,\"info\":0},\"findings\":[{\"id\":\"page-hostile-traced-storage\",\"severity\":\"bleed\"")
+    assert bw_contains(j, "{\"id\":\"page-hostile-static-storage\",\"severity\":\"warn\"")
+    assert bw_contains(j, "\"stats\":{\"bytes\":12,")
+}
+
+test "bloodwork_pages_findings_warn_and_skip" {
+    let adv: Vec<ContractAdvice> = Vec.new<ContractAdvice>()
+    // Under 10% of storage gas → Warn: saving 8,100 vs storage gas 100,000 (8%).
+    adv.push(ContractAdvice {
+        address: Address.from_u64(0x11),
+        distinct_slots: 2,
+        distinct_pages: 2,
+        min_pages: 1,
+        cold_loads: 2,
+        surplus_pages: 1,
+        est_wasted_cold_loads: 1,
+        est_saving_gas: 8_100,
+        storage_gas: 100_000,
+    })
+    // No avoidable cold load → skipped.
+    adv.push(ContractAdvice {
+        address: Address.from_u64(0x22),
+        distinct_slots: 3,
+        distinct_pages: 1,
+        min_pages: 1,
+        cold_loads: 1,
+        surplus_pages: 0,
+        est_wasted_cold_loads: 0,
+        est_saving_gas: 0,
+        storage_gas: 27_900,
+    })
+    // Exactly 10% (8,100 of 81,000) → Bleed.
+    adv.push(ContractAdvice {
+        address: Address.from_u64(0x33),
+        distinct_slots: 2,
+        distinct_pages: 2,
+        min_pages: 1,
+        cold_loads: 2,
+        surplus_pages: 1,
+        est_wasted_cold_loads: 1,
+        est_saving_gas: 8_100,
+        storage_gas: 81_000,
+    })
+    let fs: Vec<BloodworkFinding> = bloodwork_pages_findings(adv.view_of())
+    assert fs.len() == 2
+    assert fs[0].severity == BloodworkSeverity.Warn
+    assert bw_contains(fs[0].evidence.clone(), "address=0x0000000000000000000000000000000000000011")
+    assert bw_contains(fs[0].detail.clone(), "(8% of the 100000 storage gas")
+    assert fs[1].severity == BloodworkSeverity.Bleed
+    assert bw_contains(fs[1].evidence.clone(), "address=0x0000000000000000000000000000000000000033")
+    assert bw_contains(fs[1].detail.clone(), "(10% of the 81000 storage gas")
+    // Empty advice → no findings.
+    let none: Vec<ContractAdvice> = Vec.new<ContractAdvice>()
+    let fs0: Vec<BloodworkFinding> = bloodwork_pages_findings(none.view_of())
+    assert fs0.len() == 0
+}

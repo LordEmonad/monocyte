@@ -1,0 +1,501 @@
+namespace monocyte
+
+// =============================================================================
+// Optimistic parallel block executor / conflict analyzer (Monad model)
+//
+// Monad executes a block's transactions optimistically in parallel: every transaction
+// first runs against the block-start state, tracking the state it reads (inputs) and
+// writes (outputs). Results are then merged ("committed") in block order; if a
+// transaction optimistically read a key that an earlier transaction wrote, its inputs
+// were stale and it is re-executed once against the committed state.
+// Reference: research/monad-docs/monad-arch__execution__parallel-execution.md
+//
+// This file implements that model as an analysis pass over the exact Monocyte EVM:
+//
+//   analyze_parallel(spec, block, base_state, txs):
+//     (a) serial reference: every tx runs with `Evm.transact` (commit) on a deep copy of
+//         `base_state` — the ground truth;
+//     (b) optimistic phase: every tx runs with `transact_recording(..., commit = false)`
+//         against the block-start state; its recorded reads are the optimistic inputs;
+//     (c) commit phase, in order: for tx i, every optimistic read key that an earlier
+//         committed tx wrote contributes all of that key's writer tx indices to
+//         `conflict_with` (deduped, sorted ascending). A conflicted tx is flagged
+//         `reexecuted`; every tx then runs with `transact_recording(..., commit = true)`
+//         against the committed state to advance it (re-execution for conflicted txs,
+//         plain commit for the rest). Its final writes populate the dirty map, its final
+//         access-log sizes are the reported `reads` / `writes`, and its `gas_used` is
+//         the committed execution's gas.
+//
+// That is three EVM executions per tx (serial, optimistic, commit/re-execute) plus one
+// `deep_copy` per phase; this is an analysis tool, so execution counts are what matter,
+// not wall-clock parity with a production parallel executor.
+//
+// Access granularity: `AccessKey` = Storage{address, slot} (exact slot, NOT the MIP-8
+// 128-slot page), Balance{address}, Nonce{address}, Code{address}. Hooks live in
+// `state.blood` (`sload`, `sstore`, `balance_of`, `transfer`, add/sub/zero_balance,
+// `nonce_of`, `inc_nonce`, `code_len`, `copy_code`, `code_hash_of`, `deploy_code`,
+// `warm_address`, `is_empty_account`, `has_create_collision`). Reverted child-frame
+// writes are discarded via checkpoints (reads are kept, a conservative over-approx).
+// Selfdestruct destruction and touched/empty-account existence flags are not keys of
+// their own. A tx rejected by validation produces no writes (tx_invalid, gas_used 0)
+// and only whatever reads validation performed before rejecting.
+// =============================================================================
+
+/// Copies a `BlockEnv`, duplicating its `block_hashes` map (all other fields are scalars).
+priv fn copy_block_env(b: BlockEnv) -> BlockEnv {
+    let hashes: Map<u64, B256> = Map.new<u64, B256>()
+    let keys: [u64] = b.block_hashes.keys_view()
+    for i in 0..keys.len() {
+        let k: u64 = keys[i]
+        if b.block_hashes.get_view(k) is .Some(v) {
+            hashes.insert(k, B256 { value: v.value })
+        }
+    }
+    BlockEnv {
+        coinbase: b.coinbase,
+        timestamp: b.timestamp,
+        number: b.number,
+        prevrandao: b.prevrandao,
+        gas_limit: b.gas_limit,
+        chain_id: b.chain_id,
+        basefee: b.basefee,
+        blob_basefee: b.blob_basefee,
+        block_hashes: move hashes,
+        synthetic_block_hashes: b.synthetic_block_hashes,
+    }
+}
+
+/// Copies a `TxEnv` with fresh `data`, `access_list`, and `blob_hashes` buffers.
+priv fn copy_tx(tx: TxEnv) -> TxEnv {
+    let data: Vec<u8> = Vec.with_capacity<u8>(tx.data.len())
+    data.push_bytes(tx.data)
+    let al: Vec<AccessListItem> = Vec.with_capacity<AccessListItem>(tx.access_list.len())
+    for i in 0..tx.access_list.len() {
+        let item = tx.access_list[i]
+        let keys: Vec<blood_u256.U256> = Vec.with_capacity<blood_u256.U256>(item.storage_keys.len())
+        for ki in 0..item.storage_keys.len() {
+            keys.push(item.storage_keys[ki])
+        }
+        al.push(AccessListItem { address: item.address, storage_keys: move keys })
+    }
+    let blobs: Vec<B256> = Vec.with_capacity<B256>(tx.blob_hashes.len())
+    for i in 0..tx.blob_hashes.len() {
+        blobs.push(tx.blob_hashes[i])
+    }
+    let auths: Vec<Authorization> = Vec.with_capacity<Authorization>(tx.auth_list.len())
+    for i in 0..tx.auth_list.len() {
+        auths.push(tx.auth_list[i].clone())
+    }
+    TxEnv {
+        origin: tx.origin,
+        caller: tx.caller,
+        to: tx.to,
+        value: tx.value,
+        data: move data,
+        gas_limit: tx.gas_limit,
+        gas_price: tx.gas_price,
+        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+        max_fee_per_blob_gas: tx.max_fee_per_blob_gas,
+        is_type4_tx: tx.is_type4_tx,
+        nonce: tx.nonce,
+        access_list: move al,
+        blob_hashes: move blobs,
+        auth_list: move auths,
+    }
+}
+
+priv fn copy_access_keys(keys: [AccessKey]) -> Vec<AccessKey> {
+    let out: Vec<AccessKey> = Vec.with_capacity<AccessKey>(keys.len())
+    for i in 0..keys.len() {
+        out.push(keys[i])
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn outcomes_equal(a: ExecutionOutcome, b: ExecutionOutcome) -> bool {
+    match a {
+        .Success { reason: ra, output: oa } => {
+            if b is .Success { reason: rb, output: ob } {
+                return ra == rb && bytes_eq(oa, ob)
+            }
+            return false
+        }
+        .Revert { output: oa } => {
+            if b is .Revert { output: ob } {
+                return bytes_eq(oa, ob)
+            }
+            return false
+        }
+        .Halt { reason: ra } => {
+            if b is .Halt { reason: rb } {
+                return ra == rb
+            }
+            return false
+        }
+    }
+}
+
+/// In-place ascending insertion sort for the small conflict-index vectors.
+priv fn sort_u64(mut v: Vec<u64>) {
+    let n: u64 = v.len()
+    let i: u64 = 1
+    while i < n {
+        let x: u64 = v[i]
+        let j: u64 = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+        i += 1
+    }
+}
+
+/// Manual deep copy of a `WorldState`: fresh account arena (with fresh `code` and `jumpdests`
+/// buffers), copied `account_index`, storage / tx-original / transient / page-state maps, warm
+/// sets, selfdestruct / touched sets, logs, and refund. The journal is dropped (a committed
+/// block-start state has none) and the access-logging fields are reset (`access_enabled = false`,
+/// empty reads/writes). Mutating the copy never affects the original.
+pub fn WorldState.deep_copy(state: WorldState) -> WorldState {
+    let out: WorldState = WorldState.new()
+
+    for i in 0..state.accounts.len() {
+        let src = state.accounts[i]
+        let code_copy: Vec<u8> = Vec.with_capacity<u8>(src.code.len())
+        code_copy.push_bytes(src.code)
+        let jd_copy: Vec<u8> = Vec.with_capacity<u8>(src.jumpdests.len())
+        jd_copy.push_bytes(src.jumpdests)
+        out.accounts.push(Account {
+            address: src.address,
+            balance: src.balance,
+            nonce: src.nonce,
+            code: move code_copy,
+            code_hash: src.code_hash,
+            jumpdests: move jd_copy,
+            created_in_tx: src.created_in_tx,
+            exists: src.exists,
+        })
+    }
+
+    let idx_keys: [Address] = state.account_index.keys_view()
+    for i in 0..idx_keys.len() {
+        let addr: Address = idx_keys[i]
+        if state.account_index.get_view(addr) is .Some(v) {
+            out.account_index.insert(addr, v)
+        }
+    }
+
+    let s_keys: [StorageKey] = state.storage.keys_view()
+    for i in 0..s_keys.len() {
+        let k: StorageKey = s_keys[i]
+        if state.storage.get_view(k) is .Some(v) {
+            out.storage.insert(k, blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 })
+        }
+    }
+
+    let o_keys: [StorageKey] = state.tx_original_storage.keys_view()
+    for i in 0..o_keys.len() {
+        let k: StorageKey = o_keys[i]
+        if state.tx_original_storage.get_view(k) is .Some(v) {
+            out.tx_original_storage.insert(k, blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 })
+        }
+    }
+
+    let t_keys: [StorageKey] = state.transient.keys_view()
+    for i in 0..t_keys.len() {
+        let k: StorageKey = t_keys[i]
+        if state.transient.get_view(k) is .Some(v) {
+            out.transient.insert(k, blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 })
+        }
+    }
+
+    let ps_keys: [StorageKey] = state.page_states.keys_view()
+    for i in 0..ps_keys.len() {
+        let k: StorageKey = ps_keys[i]
+        if state.page_states.get_view(k) is .Some(v) {
+            out.page_states.insert(k, PageState { written: v.written, net: v.net, high: v.high })
+        }
+    }
+
+    let wa: Vec<Address> = state.warm_addresses.items()
+    for i in 0..wa.len() {
+        let _a = out.warm_addresses.insert(wa[i])
+    }
+    let ws: Vec<StorageKey> = state.warm_storage.items()
+    for i in 0..ws.len() {
+        let _a = out.warm_storage.insert(ws[i])
+    }
+    let sd: Vec<Address> = state.selfdestructs.items()
+    for i in 0..sd.len() {
+        let _a = out.selfdestructs.insert(sd[i])
+    }
+    let ta: Vec<Address> = state.touched_accounts.items()
+    for i in 0..ta.len() {
+        let _a = out.touched_accounts.insert(ta[i])
+    }
+
+    for i in 0..state.logs.len() {
+        let lg = state.logs[i]
+        let topics: Vec<B256> = Vec.with_capacity<B256>(lg.topics.len())
+        for ti in 0..lg.topics.len() {
+            topics.push(lg.topics[ti])
+        }
+        let data: Vec<u8> = Vec.with_capacity<u8>(lg.data.len())
+        data.push_bytes(lg.data)
+        out.logs.push(Log { address: lg.address, topics: move topics, data: move data })
+    }
+
+    out.refund = state.refund
+    out
+}
+
+/// Semantic state equality: compares every account (balance, nonce, code bytes, `exists` flag —
+/// a missing account slot compares equal to `Account.empty`) and every persistent storage
+/// key/value pair. Ignores the journal, logs, refund, warm sets, transient storage,
+/// tx-original / page-state maps, selfdestruct / touched sets, and access-log fields.
+pub fn states_equal(a: WorldState, b: WorldState) -> bool {
+    let a_keys: [Address] = a.account_index.keys_view()
+    for i in 0..a_keys.len() {
+        let addr: Address = a_keys[i]
+        if a.account_index.get_view(addr) is .Some(a_idx) {
+            let a_acc = a.accounts[a_idx]
+            if b.account_index.get_view(addr) is .Some(b_idx) {
+                let b_acc = b.accounts[b_idx]
+                if a_acc.balance != b_acc.balance
+                    || a_acc.nonce != b_acc.nonce
+                    || a_acc.exists != b_acc.exists
+                    || !bytes_eq(a_acc.code, b_acc.code) {
+                    return false
+                }
+            } else {
+                if a_acc.exists || a_acc.nonce != 0 || !a_acc.balance.is_zero() || !a_acc.code.is_empty() {
+                    return false
+                }
+            }
+        }
+    }
+    let b_keys: [Address] = b.account_index.keys_view()
+    for i in 0..b_keys.len() {
+        let addr: Address = b_keys[i]
+        if !a.account_index.contains(addr) {
+            if b.account_index.get_view(addr) is .Some(b_idx) {
+                let b_acc = b.accounts[b_idx]
+                if b_acc.exists || b_acc.nonce != 0 || !b_acc.balance.is_zero() || !b_acc.code.is_empty() {
+                    return false
+                }
+            }
+        }
+    }
+
+    let a_skeys: [StorageKey] = a.storage.keys_view()
+    let b_skeys: [StorageKey] = b.storage.keys_view()
+    if a_skeys.len() != b_skeys.len() {
+        return false
+    }
+    for i in 0..a_skeys.len() {
+        let k: StorageKey = a_skeys[i]
+        if a.storage.get_view(k) is .Some(av) {
+            if b.storage.get_view(k) is .Some(bv) {
+                if av.w0 != bv.w0 || av.w1 != bv.w1 || av.w2 != bv.w2 || av.w3 != bv.w3 {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Per-transaction entry of a `ParallelReport`.
+@derive(Eq, Show)
+pub struct TxParallelInfo {
+    pub index: u64
+    /// Gas used by the tx's final (commit-phase / replayed) execution.
+    pub gas_used: u64
+    /// `true` iff an earlier tx invalidated this tx's optimistic inputs (it was re-executed).
+    pub reexecuted: bool
+    /// Sorted, deduped earlier tx indices whose writes touched an optimistic read key.
+    pub conflict_with: Vec<u64>
+    /// 0-based dependency level: `0` with no conflicts, else `1 + max(wave[conflict_with])`.
+    pub wave: u64
+    /// Access-log read count of the tx's final (commit-phase) execution.
+    pub reads: u64
+    /// Access-log write count of the tx's final (commit-phase) execution.
+    pub writes: u64
+}
+
+/// Result of `analyze_parallel` for one block.
+@derive(Eq, Show)
+pub struct ParallelReport {
+    pub tx_count: u64
+    /// Number of txs whose optimistic inputs were invalidated (`reexecuted == true`).
+    pub reexecutions: u64
+    /// Total conflict edges: `sum(tx.conflict_with.len())`.
+    pub conflict_edges: u64
+    /// Length of the longest dependency chain: `max(wave) + 1` (`0` for an empty block).
+    pub critical_path_txs: u64
+    /// `true` iff the commit-phase final state equals the pure serial reference state and
+    /// every tx's final result matches its serial result (outcome, gas_used, log count, validity).
+    pub serial_equivalent: bool
+    pub txs: Vec<TxParallelInfo>
+}
+
+/// Runs a block's txs through the optimistic-parallel model and returns the analysis
+/// (see the file header for the serial / optimistic / commit phases).
+pub fn analyze_parallel(
+    spec: SpecId,
+    block: BlockEnv,
+    base_state: WorldState,
+    txs: Vec<TxEnv>,
+) -> ParallelReport {
+    let n: u64 = txs.len()
+
+    // (b) Optimistic phase: every tx runs against the block-start state (commit = false,
+    // recording). One Evm is reused: each non-committing recording tx rolls its state changes
+    // back, so the next optimistic tx starts from the block-start state again.
+    let opt_reads: Vec<Vec<AccessKey>> = Vec.with_capacity<Vec<AccessKey>>(n)
+    let opt_block: BlockEnv = copy_block_env(block)
+    let opt_state: WorldState = base_state.deep_copy()
+    let opt_evm: Evm = Evm.with_env(spec, move opt_block, move opt_state)
+    for i in 0..n {
+        let rec: RecordingResult = opt_evm.transact_recording(copy_tx(txs[i]), false)
+        opt_reads.push(copy_access_keys(rec.access.reads))
+    }
+
+    // (a) Pure serial reference on its own deep copy of the block-start state.
+    let serial_results: Vec<ExecutionResult> = Vec.with_capacity<ExecutionResult>(n)
+    let serial_block: BlockEnv = copy_block_env(block)
+    let serial_state: WorldState = base_state.deep_copy()
+    let serial_evm: Evm = Evm.with_env(spec, move serial_block, move serial_state)
+    for i in 0..n {
+        serial_results.push(serial_evm.transact(copy_tx(txs[i])))
+    }
+
+    // (c) Commit phase, in block order, on a fresh deep copy of the block-start state.
+    let commit_block: BlockEnv = copy_block_env(block)
+    let commit_state: WorldState = base_state.deep_copy()
+    let commit_evm: Evm = Evm.with_env(spec, move commit_block, move commit_state)
+
+    // Dirty map: written key -> index into `writer_lists` (tx indices in commit order).
+    let dirty: Map<AccessKey, u64> = Map.new<AccessKey, u64>()
+    let writer_lists: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let waves: Vec<u64> = Vec.with_capacity<u64>(n)
+    let txs_info: Vec<TxParallelInfo> = Vec.with_capacity<TxParallelInfo>(n)
+
+    let reexecutions: u64 = 0
+    let conflict_edges: u64 = 0
+    let max_wave: u64 = 0
+    let per_tx_equivalent: bool = true
+
+    for i in 0..n {
+        // Conflict: optimistic read keys intersected with earlier committed writes.
+        let conflict_with: Vec<u64> = Vec.new<u64>()
+        let seen_writers: Set<u64> = Set.new<u64>()
+        let opt_tx_reads = opt_reads[i]
+        for ri in 0..opt_tx_reads.len() {
+            let key: AccessKey = opt_tx_reads[ri]
+            if dirty.get_view(key) is .Some(list_idx_v) {
+                let list_idx: u64 = list_idx_v
+                let writers = writer_lists[list_idx]
+                for wi in 0..writers.len() {
+                    let j: u64 = writers[wi]
+                    if !seen_writers.contains(j) {
+                        let _ins = seen_writers.insert(j)
+                        conflict_with.push(j)
+                    }
+                }
+            }
+        }
+        sort_u64(mut conflict_with)
+        let reexecuted: bool = conflict_with.len() > 0
+        if reexecuted {
+            reexecutions += 1
+        }
+        conflict_edges += conflict_with.len()
+
+        // Dependency wave: every writer index is earlier, so its wave is already known.
+        let wave: u64 = 0
+        if reexecuted {
+            let mw: u64 = 0
+            for ci in 0..conflict_with.len() {
+                let wj: u64 = waves[conflict_with[ci]]
+                if wj > mw {
+                    mw = wj
+                }
+            }
+            wave = mw + 1
+        }
+        waves.push(wave)
+        if wave > max_wave {
+            max_wave = wave
+        }
+
+        // Commit (or re-execute) against committed state, recording the tx's final access.
+        let rec: RecordingResult = commit_evm.transact_recording(copy_tx(txs[i]), true)
+        let gas_used: u64 = rec.result.gas_used
+        let reads_n: u64 = rec.access.reads.len()
+        let writes_n: u64 = rec.access.writes.len()
+
+        // Per-tx serial equivalence: outcome, gas used, log count, validity.
+        let ser = serial_results[i]
+        if gas_used != ser.gas_used
+            || rec.result.logs.len() != ser.logs.len()
+            || rec.result.tx_invalid != ser.tx_invalid
+            || !outcomes_equal(rec.result.outcome, ser.outcome) {
+            per_tx_equivalent = false
+        }
+
+        // This tx's final (non-reverted) writes become dirty for all later txs.
+        let final_writes: Vec<AccessKey> = copy_access_keys(rec.access.writes)
+        for wi in 0..final_writes.len() {
+            let key: AccessKey = final_writes[wi]
+            if dirty.get_view(key) is .Some(list_idx_v) {
+                let list_idx: u64 = list_idx_v
+                writer_lists[list_idx].push(i)
+            } else {
+                let list_idx: u64 = writer_lists.len()
+                let wl: Vec<u64> = Vec.with_capacity<u64>(1)
+                wl.push(i)
+                writer_lists.push(move wl)
+                dirty.insert(key, list_idx)
+            }
+        }
+
+        txs_info.push(TxParallelInfo {
+            index: i,
+            gas_used,
+            reexecuted,
+            conflict_with: move conflict_with,
+            wave,
+            reads: reads_n,
+            writes: writes_n,
+        })
+    }
+
+    let final_state_equal: bool = states_equal(commit_evm.state, serial_evm.state)
+    let serial_equivalent: bool = final_state_equal && per_tx_equivalent
+    let critical_path_txs: u64 = if n == 0 { 0 } else { max_wave + 1 }
+    ParallelReport {
+        tx_count: n,
+        reexecutions,
+        conflict_edges,
+        critical_path_txs,
+        serial_equivalent,
+        txs: move txs_info,
+    }
+}

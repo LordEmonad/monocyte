@@ -1,0 +1,662 @@
+namespace monocyte
+
+// =============================================================================
+// Monocyte — access log, recording transact, and optimistic parallel analyzer tests
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+priv fn mpt_has_key(keys: [AccessKey], key: AccessKey) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mpt_count_key(keys: [AccessKey], key: AccessKey) -> u64 {
+    let c: u64 = 0
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            c += 1
+        }
+    }
+    c
+}
+
+priv fn mpt_succeeded(res: ExecutionResult) -> bool {
+    match res.outcome {
+        .Success { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn mpt_dual_code() -> Vec<u8> {
+    // Dispatch on calldata size:
+    //   size == 32: SLOAD(calldata[0..32]); POP; STOP          (read mode)
+    //   size == 64: SSTORE(key = word0, value = word1); STOP   (write mode)
+    // 60 20 36 14 60 0f 57 | 60 20 35 60 00 35 55 00 | 5b 60 00 35 54 50 00
+    hex_decode("60203614600f5760203560003555005b600035545000") ?? Vec.new<u8>()
+}
+
+priv fn mpt_balance_code() -> Vec<u8> {
+    // BALANCE(calldata[0..32]); POP; STOP  => 60 00 35 31 50 00
+    hex_decode("600035315000") ?? Vec.new<u8>()
+}
+
+priv fn mpt_word_data(v: blood_u256.U256) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity<u8>(32)
+    let be: [u8; 32] = v.to_be_bytes()
+    data.push_bytes(be)
+    data
+}
+
+priv fn mpt_tx(
+    sender: Address,
+    to: Address,
+    value: u64,
+    move data: Vec<u8>,
+    nonce: u64,
+    gas_limit: u64,
+    gas_price: u64,
+) -> TxEnv {
+    TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(to),
+        value: blood_u256.U256.from_u64(value),
+        data: move data,
+        gas_limit,
+        gas_price: blood_u256.U256.from_u64(gas_price),
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+}
+
+/// 64-byte calldata: slot word, value word (write mode of `mpt_dual_code`).
+priv fn mpt_tx_write(sender: Address, to: Address, slot: u64, val: u64, nonce: u64) -> TxEnv {
+    let data: Vec<u8> = Vec.with_capacity<u8>(64)
+    let slot_be: [u8; 32] = blood_u256.U256.from_u64(slot).to_be_bytes()
+    let val_be: [u8; 32] = blood_u256.U256.from_u64(val).to_be_bytes()
+    data.push_bytes(slot_be)
+    data.push_bytes(val_be)
+    mpt_tx(sender, to, 0, move data, nonce, 300_000, 0)
+}
+
+/// 32-byte calldata word (read mode of `mpt_dual_code`, or `mpt_balance_code` address word).
+priv fn mpt_tx_word(sender: Address, to: Address, word: blood_u256.U256, nonce: u64) -> TxEnv {
+    let data: Vec<u8> = mpt_word_data(word)
+    mpt_tx(sender, to, 0, move data, nonce, 300_000, 0)
+}
+
+// -----------------------------------------------------------------------------
+// 1. Deep copy independence + states_equal sanity
+// -----------------------------------------------------------------------------
+
+test "parallel_deep_copy_and_states_equal" {
+    let spec: SpecId = SpecId.MonadTen
+    let evm: Evm = Evm.new(spec)
+    let a: Address = Address.from_u64(0x10)
+    let b: Address = Address.from_u64(0x20)
+    let code: Vec<u8> = hex_decode("600160005500")?
+    evm.state.set_account(a, blood_u256.U256.from_u64(1000), 3, code)
+    evm.state.set_account(b, blood_u256.U256.from_u64(77), 0, [0x60u8, 0x00u8])
+    evm.state.set_storage(a, blood_u256.U256.from_u64(1), blood_u256.U256.from_u64(42))
+    evm.state.set_storage(a, blood_u256.U256.from_u64(130), blood_u256.U256.from_u64(7))
+    // Ephemeral state that deep_copy must duplicate but states_equal ignores.
+    evm.state.tstore(a, blood_u256.ZERO, blood_u256.U256.from_u64(5))
+    let _w = evm.state.warm_address(b)
+    let _ws = evm.state.warm_storage_slot(spec, a, blood_u256.ZERO)
+    let _t = evm.state.touch_account(b, false)
+    evm.state.mark_selfdestruct(b)
+    let topics: Vec<B256> = Vec.with_capacity<B256>(1)
+    topics.push(B256.from_u256(blood_u256.U256.from_u64(0xAB)))
+    let ldata: Vec<u8> = Vec.with_capacity<u8>(3)
+    ldata.push(1u8)
+    ldata.push(2u8)
+    ldata.push(3u8)
+    evm.state.push_log(Log { address: a, topics: move topics, data: move ldata })
+    evm.state.refund = 12345i64
+
+    let snap: WorldState = evm.state.deep_copy()
+    assert states_equal(evm.state, snap)
+    assert snap.logs.len() == 1
+    assert snap.logs[0].data.len() == 3
+    assert snap.refund == 12345i64
+    assert snap.tload(a, blood_u256.ZERO) == blood_u256.U256.from_u64(5)
+    assert snap.warm_addresses.contains(b)
+    assert snap.selfdestructs.contains(b)
+    assert !snap.access_enabled
+    assert snap.access_reads.len() == 0 && snap.access_writes.len() == 0
+
+    // Mutate the copy: the original must be untouched.
+    let _ab = snap.sub_balance(a, blood_u256.U256.from_u64(400))
+    let _nn = snap.inc_nonce(a)
+    snap.sstore(a, blood_u256.U256.from_u64(1), blood_u256.U256.from_u64(99))
+    snap.sstore(a, blood_u256.U256.from_u64(2), blood_u256.U256.from_u64(55))
+    snap.deploy_code(b, [0x00u8, 0x01u8, 0x02u8])
+    snap.push_log(Log { address: b, topics: Vec.new<B256>(), data: Vec.new<u8>() })
+    snap.refund = 0i64
+    assert evm.state.balance_of(a) == blood_u256.U256.from_u64(1000)
+    assert evm.state.nonce_of(a) == 3
+    assert evm.state.sload(a, blood_u256.U256.from_u64(1)) == blood_u256.U256.from_u64(42)
+    assert evm.state.sload(a, blood_u256.U256.from_u64(2)).is_zero()
+    assert evm.state.code_len(b) == 2
+    assert evm.state.logs.len() == 1
+    assert evm.state.refund == 12345i64
+    assert !states_equal(evm.state, snap)
+
+    // states_equal ignores logs, warmth, access log, journal.
+    let snap2: WorldState = evm.state.deep_copy()
+    snap2.push_log(Log { address: b, topics: Vec.new<B256>(), data: Vec.new<u8>() })
+    let _wa = snap2.warm_address(a)
+    snap2.begin_access_log()
+    let _rd = snap2.balance_of(a)
+    assert states_equal(evm.state, snap2)
+    // ...but detects a storage value difference.
+    snap2.sstore(a, blood_u256.U256.from_u64(1), blood_u256.U256.from_u64(43))
+    assert !states_equal(evm.state, snap2)
+}
+
+// -----------------------------------------------------------------------------
+// 2. Access recording: bytecode hooks + fee settlement
+// -----------------------------------------------------------------------------
+
+test "parallel_access_recording_bytecode" {
+    let spec: SpecId = SpecId.MonadTen
+    let evm: Evm = Evm.new(spec)
+    let sender: Address = Address.from_u64(0x11)
+    let target: Address = Address.from_u64(0x42)
+    let bal_acct: Address = Address.from_u64(0x77)
+    let coinbase: Address = Address.from_u64(0x99)
+    evm.block.coinbase = coinbase
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000), 0, [])
+    // target code: SSTORE slot 0 = 1; BALANCE 0x77; POP; STOP
+    let code: Vec<u8> = hex_decode("60016000556077315000")?
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    evm.state.set_account(bal_acct, blood_u256.U256.from_u64(500), 0, [])
+
+    let tx: TxEnv = mpt_tx(sender, target, 1000, Vec.new<u8>(), 0, 200_000, 0)
+    let rec: RecordingResult = evm.transact_recording(move tx, true)
+    assert !rec.result.tx_invalid
+    assert mpt_succeeded(rec.result)
+    assert !evm.state.access_enabled
+    assert evm.state.access_reads.len() == 0 && evm.state.access_writes.len() == 0
+
+    let skey: AccessKey = AccessKey.Storage { address: target, slot: blood_u256.ZERO }
+    let skey1: AccessKey = AccessKey.Storage { address: target, slot: blood_u256.ONE }
+    // SSTORE: storage write + read (SSTORE reads the current value first).
+    assert mpt_has_key(rec.access.writes, skey)
+    assert mpt_count_key(rec.access.writes, skey) == 1
+    assert mpt_has_key(rec.access.reads, skey)
+    assert !mpt_has_key(rec.access.writes, skey1)
+    // BALANCE opcode: Balance read of 0x77 (+ Code read via warm_address).
+    assert mpt_has_key(rec.access.reads, AccessKey.Balance { address: bal_acct })
+    assert mpt_has_key(rec.access.reads, AccessKey.Code { address: bal_acct })
+    // Value transfer: Balance writes for sender and recipient, Balance read of sender.
+    assert mpt_has_key(rec.access.reads, AccessKey.Balance { address: sender })
+    assert mpt_has_key(rec.access.writes, AccessKey.Balance { address: sender })
+    assert mpt_has_key(rec.access.writes, AccessKey.Balance { address: target })
+    // Tx-level validation read + nonce write + fee settlement balance write (gas price 0 still logs).
+    assert mpt_has_key(rec.access.reads, AccessKey.Code { address: sender })
+    assert mpt_has_key(rec.access.reads, AccessKey.Code { address: target })
+    assert mpt_has_key(rec.access.reads, AccessKey.Nonce { address: sender })
+    assert mpt_has_key(rec.access.writes, AccessKey.Nonce { address: sender })
+    assert mpt_has_key(rec.access.writes, AccessKey.Balance { address: coinbase })
+    // Key conflict helper.
+    assert skey.conflicts_with(AccessKey.Storage { address: target, slot: blood_u256.ZERO })
+    assert !skey.conflicts_with(skey1)
+    assert !skey.conflicts_with(AccessKey.Balance { address: target })
+    // Committed state.
+    assert evm.state.sload(target, blood_u256.ZERO) == blood_u256.U256.from_u64(1)
+    assert evm.state.balance_of(target) == blood_u256.U256.from_u64(1000)
+    assert evm.state.balance_of(sender) == blood_u256.U256.from_u64(999_000)
+    assert evm.state.nonce_of(sender) == 1
+}
+
+// -----------------------------------------------------------------------------
+// 3. Access recording: reverted child frame CALL SSTORE is NOT an output write
+// -----------------------------------------------------------------------------
+
+test "parallel_access_recording_reverted_child" {
+    let spec: SpecId = SpecId.MonadTen
+    let evm: Evm = Evm.new(spec)
+    let sender: Address = Address.from_u64(0x11)
+    let parent: Address = Address.from_u64(0x42)
+    let child: Address = Address.from_u64(0x50)
+    let coinbase: Address = Address.from_u64(0x99)
+    evm.block.coinbase = coinbase
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000), 0, [])
+    // child: SSTORE slot 0 = 1; REVERT(0, 0)
+    let child_code: Vec<u8> = hex_decode("600160005560006000fd")?
+    evm.state.set_account(child, blood_u256.ZERO, 0, child_code)
+    // parent: SSTORE slot 7 = 9; CALL(gas=0xffff, child, 0, 0, 0, 0, 0); POP; STOP
+    let parent_code: Vec<u8> = hex_decode("600960075560006000600060006000605061fffff15000")?
+    evm.state.set_account(parent, blood_u256.ZERO, 0, parent_code)
+
+    let tx: TxEnv = mpt_tx(sender, parent, 0, Vec.new<u8>(), 0, 300_000, 0)
+    let rec: RecordingResult = evm.transact_recording(move tx, true)
+    assert mpt_succeeded(rec.result)
+    assert !rec.result.tx_invalid
+
+    let parent_key: AccessKey = AccessKey.Storage { address: parent, slot: blood_u256.U256.from_u64(7) }
+    let child_key: AccessKey = AccessKey.Storage { address: child, slot: blood_u256.ZERO }
+    // Parent's own store persists -> write recorded.
+    assert mpt_has_key(rec.access.writes, parent_key)
+    // Child's store was reverted -> write dropped, read kept (conservative).
+    assert !mpt_has_key(rec.access.writes, child_key)
+    assert mpt_has_key(rec.access.reads, child_key)
+    // Fee settlement writes survive the child revert.
+    assert mpt_has_key(rec.access.writes, AccessKey.Balance { address: sender })
+    assert mpt_has_key(rec.access.writes, AccessKey.Nonce { address: sender })
+    assert mpt_has_key(rec.access.writes, AccessKey.Balance { address: coinbase })
+    // State: parent slot committed, child slot reverted.
+    assert evm.state.sload(parent, blood_u256.U256.from_u64(7)) == blood_u256.U256.from_u64(9)
+    assert evm.state.sload(child, blood_u256.ZERO).is_zero()
+}
+
+// -----------------------------------------------------------------------------
+// 4. transact_recording(commit = false): optimistic writes survive rollback,
+//    per-tx clearing, rejected tx handling
+// -----------------------------------------------------------------------------
+
+test "parallel_recording_readonly_and_clear_per_call" {
+    let spec: SpecId = SpecId.MonadTen
+    let evm: Evm = Evm.new(spec)
+    let sender: Address = Address.from_u64(0x11)
+    let target: Address = Address.from_u64(0x42)
+    let coinbase: Address = Address.from_u64(0x99)
+    evm.block.coinbase = coinbase
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000), 0, [])
+    let code: Vec<u8> = hex_decode("600160005500")?
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let before: WorldState = evm.state.deep_copy()
+
+    let tx: TxEnv = mpt_tx(sender, target, 0, Vec.new<u8>(), 0, 100_000, 0)
+    let rec: RecordingResult = evm.transact_recording(move tx, false)
+    assert mpt_succeeded(rec.result)
+    assert !rec.result.tx_invalid
+    // State rolled back to before the tx...
+    assert states_equal(evm.state, before)
+    assert evm.state.nonce_of(sender) == 0
+    assert evm.state.sload(target, blood_u256.ZERO).is_zero()
+    // ...but the optimistic access log still includes execution AND fee-settlement writes.
+    assert mpt_has_key(rec.access.writes, AccessKey.Storage { address: target, slot: blood_u256.ZERO })
+    assert mpt_has_key(rec.access.writes, AccessKey.Balance { address: sender })
+    assert mpt_has_key(rec.access.writes, AccessKey.Nonce { address: sender })
+    assert mpt_has_key(rec.access.writes, AccessKey.Balance { address: coinbase })
+    assert mpt_has_key(rec.access.reads, AccessKey.Storage { address: target, slot: blood_u256.ZERO })
+    assert !evm.state.access_enabled
+
+    // Second call: log is cleared first. Wrong nonce -> rejected in validation: no writes,
+    // only the reads performed before rejection (Code{sender}, Nonce{sender}).
+    let bad: TxEnv = mpt_tx(sender, target, 0, Vec.new<u8>(), 5, 100_000, 0)
+    let rec2: RecordingResult = evm.transact_recording(move bad, false)
+    assert rec2.result.tx_invalid
+    assert rec2.result.gas_used == 0
+    assert rec2.access.writes.len() == 0
+    assert mpt_count_key(rec2.access.reads, AccessKey.Code { address: sender }) == 1
+    assert mpt_count_key(rec2.access.reads, AccessKey.Nonce { address: sender }) == 1
+    assert rec2.access.reads.len() == 2
+    assert states_equal(evm.state, before)
+
+    // Commit = true records the same log and mutates state.
+    let tx3: TxEnv = mpt_tx(sender, target, 0, Vec.new<u8>(), 0, 100_000, 0)
+    let rec3: RecordingResult = evm.transact_recording(move tx3, true)
+    assert mpt_succeeded(rec3.result)
+    assert mpt_has_key(rec3.access.writes, AccessKey.Storage { address: target, slot: blood_u256.ZERO })
+    assert evm.state.sload(target, blood_u256.ZERO) == blood_u256.U256.from_u64(1)
+    assert evm.state.nonce_of(sender) == 1
+}
+
+// -----------------------------------------------------------------------------
+// 5. Parallel analysis: independent txs (disjoint senders, disjoint slots)
+// -----------------------------------------------------------------------------
+
+test "parallel_analysis_independent_txs" {
+    let spec: SpecId = SpecId.MonadTen
+    let block: BlockEnv = BlockEnv.default()
+    let v: Address = Address.from_u64(0x400)
+    let base: WorldState = WorldState.new()
+    base.set_account(v, blood_u256.ZERO, 0, mpt_dual_code())
+    for i in 0..4 {
+        base.set_account(Address.from_u64(0x11 + i), blood_u256.U256.from_u64(1_000_000_000), 0, [])
+    }
+    let txs: Vec<TxEnv> = Vec.with_capacity<TxEnv>(4)
+    for i in 0..4 {
+        txs.push(mpt_tx_write(Address.from_u64(0x11 + i), v, i, i + 1, 0))
+    }
+    let rep: ParallelReport = analyze_parallel(spec, block, base, txs)
+    assert rep.tx_count == 4
+    assert rep.reexecutions == 0
+    assert rep.conflict_edges == 0
+    assert rep.critical_path_txs == 1
+    assert rep.serial_equivalent
+    assert rep.txs.len() == 4
+    for i in 0..4 {
+        let t = rep.txs[i]
+        assert t.index == i
+        assert !t.reexecuted
+        assert t.conflict_with.len() == 0
+        assert t.wave == 0
+        assert t.reads == 6
+        assert t.writes == 4
+        assert t.gas_used > 21_000
+    }
+    // analyze_parallel must not mutate the caller's base state or txs.
+    assert base.sload(v, blood_u256.ZERO).is_zero()
+    assert base.nonce_of(Address.from_u64(0x11)) == 0
+    assert txs.len() == 4
+    assert txs[0].nonce == 0
+}
+
+// -----------------------------------------------------------------------------
+// 6. Parallel analysis: same storage slot -> tx1 re-executed, conflict_with == [0]
+// -----------------------------------------------------------------------------
+
+test "parallel_analysis_same_slot_conflict" {
+    let spec: SpecId = SpecId.MonadTen
+    let block: BlockEnv = BlockEnv.default()
+    let v: Address = Address.from_u64(0x400)
+    let base: WorldState = WorldState.new()
+    base.set_account(v, blood_u256.ZERO, 0, mpt_dual_code())
+    base.set_account(Address.from_u64(0x21), blood_u256.U256.from_u64(1_000_000_000), 0, [])
+    base.set_account(Address.from_u64(0x22), blood_u256.U256.from_u64(1_000_000_000), 0, [])
+    let txs: Vec<TxEnv> = Vec.with_capacity<TxEnv>(2)
+    txs.push(mpt_tx_write(Address.from_u64(0x21), v, 0, 1, 0))
+    txs.push(mpt_tx_write(Address.from_u64(0x22), v, 0, 2, 0))
+    let rep: ParallelReport = analyze_parallel(spec, block, base, txs)
+    assert rep.tx_count == 2
+    assert rep.reexecutions == 1
+    assert rep.conflict_edges == 1
+    assert rep.critical_path_txs == 2
+    assert rep.serial_equivalent
+
+    let t0 = rep.txs[0]
+    assert !t0.reexecuted
+    assert t0.wave == 0
+    assert t0.conflict_with.len() == 0
+    let t1 = rep.txs[1]
+    assert t1.reexecuted
+    assert t1.conflict_with.len() == 1
+    assert t1.conflict_with[0] == 0
+    assert t1.wave == 1
+    // Both txs succeed on the committed path and cost the same as serial.
+    assert t0.gas_used > 21_000
+    assert t1.gas_used > 21_000
+}
+
+// -----------------------------------------------------------------------------
+// 7. Parallel analysis: same-sender nonce chain (3 txs) -> waves 0, 1, 2
+// -----------------------------------------------------------------------------
+
+test "parallel_analysis_same_sender_nonce_chain" {
+    let spec: SpecId = SpecId.MonadTen
+    let block: BlockEnv = BlockEnv.default()
+    let s: Address = Address.from_u64(0x31)
+    let base: WorldState = WorldState.new()
+    base.set_account(s, blood_u256.U256.from_u64(1000), 0, [])
+    let txs: Vec<TxEnv> = Vec.with_capacity<TxEnv>(3)
+    for i in 0..3 {
+        let to: Address = Address.from_u64(0x32 + i)
+        let data: Vec<u8> = Vec.new<u8>()
+        txs.push(mpt_tx(s, to, 1, move data, i, 100_000, 0))
+    }
+    let rep: ParallelReport = analyze_parallel(spec, block, base, txs)
+    assert rep.tx_count == 3
+    assert rep.reexecutions == 2
+    assert rep.conflict_edges == 3
+    assert rep.critical_path_txs == 3
+    assert rep.serial_equivalent
+
+    let t0 = rep.txs[0]
+    assert !t0.reexecuted
+    assert t0.conflict_with.len() == 0
+    assert t0.wave == 0
+    let t1 = rep.txs[1]
+    assert t1.reexecuted
+    assert t1.conflict_with.len() == 1
+    assert t1.conflict_with[0] == 0
+    assert t1.wave == 1
+    // tx2's optimistic read of Nonce{s} hits both earlier writers of Nonce{s}.
+    let t2 = rep.txs[2]
+    assert t2.reexecuted
+    assert t2.conflict_with.len() == 2
+    assert t2.conflict_with[0] == 0
+    assert t2.conflict_with[1] == 1
+    assert t2.wave == 2
+    // Value transfers to EOAs: intrinsic gas only, identical to serial.
+    assert t0.gas_used == 21_000
+    assert t1.gas_used == 21_000
+    assert t2.gas_used == 21_000
+}
+
+// -----------------------------------------------------------------------------
+// 8. Parallel analysis: transfer chain A -> B -> C (B's tx depends on A's credit)
+// -----------------------------------------------------------------------------
+
+test "parallel_analysis_transfer_chain" {
+    let spec: SpecId = SpecId.MonadTen
+    let block: BlockEnv = BlockEnv.default()
+    let a: Address = Address.from_u64(0x41)
+    let b: Address = Address.from_u64(0x42)
+    let c: Address = Address.from_u64(0x43)
+    let base: WorldState = WorldState.new()
+    base.set_account(a, blood_u256.U256.from_u64(1000), 0, [])
+    let txs: Vec<TxEnv> = Vec.with_capacity<TxEnv>(2)
+    let d0: Vec<u8> = Vec.new<u8>()
+    txs.push(mpt_tx(a, b, 100, move d0, 0, 100_000, 0))
+    let d1: Vec<u8> = Vec.new<u8>()
+    txs.push(mpt_tx(b, c, 50, move d1, 0, 100_000, 0))
+    let rep: ParallelReport = analyze_parallel(spec, block, base, txs)
+    assert rep.tx_count == 2
+    assert rep.reexecutions == 1
+    assert rep.conflict_edges == 1
+    assert rep.critical_path_txs == 2
+    assert rep.serial_equivalent
+
+    let t0 = rep.txs[0]
+    assert !t0.reexecuted
+    assert t0.wave == 0
+    assert t0.conflict_with.len() == 0
+    // tx1 optimistically saw B with balance 0 (rejected in validation) -> depends on tx0's credit.
+    let t1 = rep.txs[1]
+    assert t1.reexecuted
+    assert t1.conflict_with.len() == 1
+    assert t1.conflict_with[0] == 0
+    assert t1.wave == 1
+    assert t0.gas_used == 21_000
+    assert t1.gas_used == 21_000
+}
+
+// -----------------------------------------------------------------------------
+// 9. Parallel analysis: mixed 9-tx block with exact dependency lists
+// -----------------------------------------------------------------------------
+
+test "parallel_analysis_mixed_block" {
+    let spec: SpecId = SpecId.MonadTen
+    let block: BlockEnv = BlockEnv.default()
+    let v: Address = Address.from_u64(0x400)
+    let bcontract: Address = Address.from_u64(0x102)
+    let base: WorldState = WorldState.new()
+    base.set_account(v, blood_u256.ZERO, 0, mpt_dual_code())
+    base.set_account(bcontract, blood_u256.ZERO, 0, mpt_balance_code())
+    for i in 0..8 {
+        base.set_account(Address.from_u64(0x51 + i), blood_u256.U256.from_u64(1000), 0, [])
+    }
+    let s0: Address = Address.from_u64(0x51)
+    let s1: Address = Address.from_u64(0x52)
+    let s2: Address = Address.from_u64(0x53)
+    let s3: Address = Address.from_u64(0x54)
+    let s4: Address = Address.from_u64(0x55)
+    let s5: Address = Address.from_u64(0x56)
+    let s6: Address = Address.from_u64(0x57)
+    let s7: Address = Address.from_u64(0x58)
+
+    let txs: Vec<TxEnv> = Vec.with_capacity<TxEnv>(9)
+    txs.push(mpt_tx_write(s0, v, 1, 10, 0))                        // 0: slot1 = 10
+    txs.push(mpt_tx_write(s1, v, 2, 20, 0))                        // 1: slot2 = 20
+    txs.push(mpt_tx_write(s2, v, 1, 30, 0))                        // 2: slot1 = 30 -> [0]
+    txs.push(mpt_tx_word(s3, v, blood_u256.U256.from_u64(2), 0))   // 3: SLOAD slot2 -> [1]
+    txs.push(mpt_tx_write(s4, v, 3, 40, 0))                        // 4: slot3 = 40
+    txs.push(mpt_tx_write(s0, v, 4, 50, 1))                        // 5: s0 nonce1 -> [0]
+    txs.push(mpt_tx_word(s5, v, blood_u256.U256.from_u64(1), 0))   // 6: SLOAD slot1 -> [0, 2]
+    txs.push(mpt_tx_word(s6, v, blood_u256.U256.from_u64(4), 0))   // 7: SLOAD slot4 -> [5]
+    txs.push(mpt_tx_word(s7, bcontract, s0.to_u256(), 0))          // 8: BALANCE(s0) -> [0, 5]
+
+    let rep: ParallelReport = analyze_parallel(spec, block, base, txs)
+    assert rep.tx_count == 9
+    assert rep.reexecutions == 6
+    assert rep.conflict_edges == 8
+    assert rep.critical_path_txs == 3
+    assert rep.serial_equivalent
+    assert rep.txs.len() == 9
+
+    // Exact conflict lists (sorted ascending).
+    assert rep.txs[0].conflict_with.len() == 0
+    assert rep.txs[1].conflict_with.len() == 0
+    assert rep.txs[2].conflict_with.len() == 1 && rep.txs[2].conflict_with[0] == 0
+    assert rep.txs[3].conflict_with.len() == 1 && rep.txs[3].conflict_with[0] == 1
+    assert rep.txs[4].conflict_with.len() == 0
+    assert rep.txs[5].conflict_with.len() == 1 && rep.txs[5].conflict_with[0] == 0
+    assert rep.txs[6].conflict_with.len() == 2
+    assert rep.txs[6].conflict_with[0] == 0 && rep.txs[6].conflict_with[1] == 2
+    assert rep.txs[7].conflict_with.len() == 1 && rep.txs[7].conflict_with[0] == 5
+    assert rep.txs[8].conflict_with.len() == 2
+    assert rep.txs[8].conflict_with[0] == 0 && rep.txs[8].conflict_with[1] == 5
+
+    // Reexecuted flags and waves.
+    assert !rep.txs[0].reexecuted && rep.txs[0].wave == 0
+    assert !rep.txs[1].reexecuted && rep.txs[1].wave == 0
+    assert rep.txs[2].reexecuted && rep.txs[2].wave == 1
+    assert rep.txs[3].reexecuted && rep.txs[3].wave == 1
+    assert !rep.txs[4].reexecuted && rep.txs[4].wave == 0
+    assert rep.txs[5].reexecuted && rep.txs[5].wave == 1
+    assert rep.txs[6].reexecuted && rep.txs[6].wave == 2
+    assert rep.txs[7].reexecuted && rep.txs[7].wave == 2
+    assert rep.txs[8].reexecuted && rep.txs[8].wave == 2
+}
+
+// -----------------------------------------------------------------------------
+// 10. Parallel analysis: distinct slots on the same MIP-8 page do NOT conflict
+// -----------------------------------------------------------------------------
+
+test "parallel_analysis_same_page_distinct_slots" {
+    let spec: SpecId = SpecId.MonadTen
+    let block: BlockEnv = BlockEnv.default()
+    let v: Address = Address.from_u64(0x400)
+    let base: WorldState = WorldState.new()
+    base.set_account(v, blood_u256.ZERO, 0, mpt_dual_code())
+    base.set_account(Address.from_u64(0x61), blood_u256.U256.from_u64(1000), 0, [])
+    base.set_account(Address.from_u64(0x62), blood_u256.U256.from_u64(1000), 0, [])
+    let txs: Vec<TxEnv> = Vec.with_capacity<TxEnv>(2)
+    // Slots 0 and 1 share page 0 (slots 0..127) on MONAD_TEN, but access keys are exact slots.
+    txs.push(mpt_tx_write(Address.from_u64(0x61), v, 0, 1, 0))
+    txs.push(mpt_tx_write(Address.from_u64(0x62), v, 1, 2, 0))
+    let rep: ParallelReport = analyze_parallel(spec, block, base, txs)
+    assert rep.tx_count == 2
+    assert rep.reexecutions == 0
+    assert rep.conflict_edges == 0
+    assert rep.critical_path_txs == 1
+    assert rep.serial_equivalent
+    assert !rep.txs[0].reexecuted && !rep.txs[1].reexecuted
+    assert rep.txs[0].wave == 0 && rep.txs[1].wave == 0
+}
+
+// -----------------------------------------------------------------------------
+// 11. Parallel analysis: duplicate-nonce tx (invalid on commit) still matches serial
+// -----------------------------------------------------------------------------
+
+test "parallel_analysis_duplicate_nonce_invalid" {
+    let spec: SpecId = SpecId.MonadTen
+    let block: BlockEnv = BlockEnv.default()
+    let s: Address = Address.from_u64(0x71)
+    let r: Address = Address.from_u64(0x72)
+    let base: WorldState = WorldState.new()
+    base.set_account(s, blood_u256.U256.from_u64(1000), 0, [])
+    let txs: Vec<TxEnv> = Vec.with_capacity<TxEnv>(2)
+    let d0: Vec<u8> = Vec.new<u8>()
+    txs.push(mpt_tx(s, r, 1, move d0, 0, 100_000, 0))
+    let d1: Vec<u8> = Vec.new<u8>()
+    txs.push(mpt_tx(s, r, 1, move d1, 0, 100_000, 0))
+    let rep: ParallelReport = analyze_parallel(spec, block, base, txs)
+    assert rep.tx_count == 2
+    assert rep.reexecutions == 1
+    assert rep.conflict_edges == 1
+    assert rep.critical_path_txs == 2
+    assert rep.serial_equivalent
+    let t0 = rep.txs[0]
+    assert !t0.reexecuted && t0.gas_used == 21_000
+    let t1 = rep.txs[1]
+    assert t1.reexecuted
+    assert t1.conflict_with.len() == 1 && t1.conflict_with[0] == 0
+    assert t1.wave == 1
+    assert t1.gas_used == 0
+}
+
+// -----------------------------------------------------------------------------
+// 12. Parallel analysis: 48-tx synthetic block (24 independent nonce chains of 2)
+// -----------------------------------------------------------------------------
+
+test "parallel_analysis_large_block_48_txs" {
+    let spec: SpecId = SpecId.MonadTen
+    let block: BlockEnv = BlockEnv.default()
+    let v: Address = Address.from_u64(0x400)
+    let base: WorldState = WorldState.new()
+    base.set_account(v, blood_u256.ZERO, 0, mpt_dual_code())
+    let n_senders: u64 = 24
+    for i in 0..n_senders {
+        base.set_account(Address.from_u64(0x200 + i), blood_u256.U256.from_u64(1_000_000_000), 0, [])
+    }
+    let txs: Vec<TxEnv> = Vec.with_capacity<TxEnv>(n_senders * 2)
+    for i in 0..n_senders {
+        let sender: Address = Address.from_u64(0x200 + i)
+        txs.push(mpt_tx_write(sender, v, 2 * i, 1, 0))
+        txs.push(mpt_tx_write(sender, v, 2 * i + 1, 2, 1))
+    }
+    let rep: ParallelReport = analyze_parallel(spec, block, base, txs)
+    assert rep.tx_count == 48
+    assert rep.reexecutions == 24
+    assert rep.conflict_edges == 24
+    assert rep.critical_path_txs == 2
+    assert rep.serial_equivalent
+    assert rep.txs.len() == 48
+    for i in 0..n_senders {
+        let t_even = rep.txs[2 * i]
+        assert !t_even.reexecuted
+        assert t_even.conflict_with.len() == 0
+        assert t_even.wave == 0
+        let t_odd = rep.txs[2 * i + 1]
+        assert t_odd.reexecuted
+        assert t_odd.conflict_with.len() == 1
+        assert t_odd.conflict_with[0] == 2 * i
+        assert t_odd.wave == 1
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 13. Parallel analysis: empty block
+// -----------------------------------------------------------------------------
+
+test "parallel_analysis_empty_block" {
+    let spec: SpecId = SpecId.MonadTen
+    let block: BlockEnv = BlockEnv.default()
+    let base: WorldState = WorldState.new()
+    base.set_account(Address.from_u64(0x11), blood_u256.U256.from_u64(5), 0, [])
+    let txs: Vec<TxEnv> = Vec.new<TxEnv>()
+    let rep: ParallelReport = analyze_parallel(spec, block, base, txs)
+    assert rep.tx_count == 0
+    assert rep.reexecutions == 0
+    assert rep.conflict_edges == 0
+    assert rep.critical_path_txs == 0
+    assert rep.serial_equivalent
+    assert rep.txs.len() == 0
+}

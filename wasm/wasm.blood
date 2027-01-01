@@ -1,0 +1,1091 @@
+namespace monocyte_wasm
+
+pub const WASM_STATUS_SUCCESS: u32 = 0u32
+pub const WASM_STATUS_REVERT: u32 = 1u32
+pub const WASM_STATUS_HALT: u32 = 2u32
+/// `monad_simulate_json` returns this when the request was invalid / unparseable (JSON has `ok:false`).
+/// A produced simulation result (including revert/halt) returns `WASM_STATUS_SUCCESS` and carries the
+/// actual outcome in the JSON `status` field.
+pub const WASM_STATUS_BAD_REQUEST: u32 = 3u32
+pub const WASM_MAX_GAS_LIMIT: u64 = 30_000_000
+pub const WASM_DEFAULT_GAS_LIMIT: u64 = 1_000_000
+
+const SIM_FRAME_TARGET: u64 = 0x42
+const SIM_FRAME_CALLER: u64 = 1
+
+/// Runs Fibonacci(n) EVM bytecode (`n` clamped to `0..=255`) under `spec` inside a zero-import
+/// WebAssembly module and returns the low 64 bits of the resulting 256-bit EVM return word.
+priv fn run_fib_spec(spec: monocyte.SpecId, n: u64) -> u64 {
+    let steps: u8 = if n > 255 { 255u8 } else { n.to_u8() }
+    let code: [u8; 34] = [
+        0x60u8, 0x00u8, 0x60u8, 0x01u8, 0x60u8, steps,
+        0x5Bu8, 0x80u8, 0x15u8, 0x60u8, 0x18u8, 0x57u8,
+        0x60u8, 0x01u8, 0x90u8, 0x03u8, 0x91u8, 0x81u8,
+        0x01u8, 0x90u8, 0x91u8, 0x60u8, 0x06u8, 0x56u8,
+        0x5Bu8, 0x50u8, 0x50u8, 0x60u8, 0x00u8, 0x52u8,
+        0x60u8, 0x20u8, 0x60u8, 0x00u8,
+    ]
+    let full: Vec<u8> = Vec.with_capacity<u8>(35)
+    full.push_bytes(code)
+    full.push(0xF3u8)
+    let res: monocyte.ExecutionResult = monocyte.run_bytecode(
+        spec,
+        full,
+        [],
+        100_000,
+    )
+    match res.outcome {
+        .Success { output, .. } => {
+            if output.len() == 32 {
+                let v: blood_u256.U256 = blood_u256.U256.from_be_bytes(output) ?? blood_u256.ZERO
+                return v.w0
+            }
+            0
+        }
+        _ => 0
+    }
+}
+
+/// Runs Cancun-spec Fibonacci(n) EVM bytecode inside a zero-import WebAssembly module.
+@export("evm_run_cancun_fib")
+pub fn evm_run_cancun_fib(n: u64) -> u64 {
+    run_fib_spec(monocyte.SpecId.Cancun, n)
+}
+
+/// Runs Monad `MONAD_TEN`-spec Fibonacci(n) bytecode (same bytecode; Monad gas schedule).
+@export("evm_run_monad_fib")
+pub fn evm_run_monad_fib(n: u64) -> u64 {
+    run_fib_spec(monocyte.SpecId.MonadTen, n)
+}
+
+/// Executes arbitrary EVM bytecode under `spec` with `calldata` and `gas_limit` (capped at 30M).
+/// Writes output bytes into `out_buf` (truncated to `out_buf.len()`), sets `gas_used` and
+/// `out_len` (full output byte count), and returns an explicit status code:
+/// `0 = Success`, `1 = Revert`, `2 = Halt`.
+priv fn exec_bytecode_spec(
+    spec: monocyte.SpecId,
+    code: [u8],
+    calldata: [u8],
+    gas_limit: u64,
+    mut out_buf: [u8],
+    mut gas_used: u64,
+    mut out_len: u32,
+) -> u32 {
+    let capped_gas: u64 = if gas_limit > WASM_MAX_GAS_LIMIT { WASM_MAX_GAS_LIMIT } else { gas_limit }
+    let res: monocyte.ExecutionResult = monocyte.run_bytecode(
+        spec,
+        code,
+        calldata,
+        capped_gas,
+    )
+    gas_used = res.gas_used
+    match res.outcome {
+        .Success { output, .. } => {
+            let total: u64 = output.len()
+            out_len = if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+            let copy_n: u64 = if total < out_buf.len() { total } else { out_buf.len() }
+            for i in 0..copy_n {
+                out_buf[i] = output[i]
+            }
+            WASM_STATUS_SUCCESS
+        }
+        .Revert { output } => {
+            let total: u64 = output.len()
+            out_len = if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+            let copy_n: u64 = if total < out_buf.len() { total } else { out_buf.len() }
+            for i in 0..copy_n {
+                out_buf[i] = output[i]
+            }
+            WASM_STATUS_REVERT
+        }
+        .Halt { .. } => {
+            out_len = 0u32
+            WASM_STATUS_HALT
+        }
+    }
+}
+
+/// Executes arbitrary Cancun-spec EVM bytecode (see `exec_bytecode_spec`).
+@export("evm_exec_bytecode")
+pub fn evm_exec_bytecode(
+    code: [u8],
+    calldata: [u8],
+    gas_limit: u64,
+    mut out_buf: [u8],
+    mut gas_used: u64,
+    mut out_len: u32,
+) -> u32 {
+    exec_bytecode_spec(monocyte.SpecId.Cancun, code, calldata, gas_limit, mut out_buf, mut gas_used, mut out_len)
+}
+
+/// Executes arbitrary Monad `MONAD_TEN`-spec EVM bytecode (see `exec_bytecode_spec`).
+@export("monad_exec_bytecode")
+pub fn monad_exec_bytecode(
+    code: [u8],
+    calldata: [u8],
+    gas_limit: u64,
+    mut out_buf: [u8],
+    mut gas_used: u64,
+    mut out_len: u32,
+) -> u32 {
+    exec_bytecode_spec(monocyte.SpecId.MonadTen, code, calldata, gas_limit, mut out_buf, mut gas_used, mut out_len)
+}
+
+// =============================================================================
+// JSON simulation API (`monad_simulate_json`)
+// =============================================================================
+
+/// Pre-state storage entry parsed from the request's `"storage"` object.
+@derive(Copy)
+struct SimStorageSeed {
+    slot: blood_u256.U256
+    value: blood_u256.U256
+}
+
+/// Parsed `"tx"` request object (full transaction mode).
+struct SimTxParams {
+    from: monocyte.Address
+    to: Option<monocyte.Address>
+    value: blood_u256.U256
+    gas: u64
+    gas_price: blood_u256.U256
+    nonce: u64
+    data: Vec<u8>
+    max_priority: Option<blood_u256.U256>
+    max_blob_fee: Option<blood_u256.U256>
+    blob_hashes: Vec<monocyte.B256>
+    access_list: Vec<monocyte.AccessListItem>
+}
+
+@inline
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 {
+        '0' + v
+    } else {
+        'a' + (v - 10u8)
+    }
+}
+
+/// Appends lowercase hex (no `0x` prefix) of `data` to `b`.
+priv fn b_push_hex(mut b: std.bytes.Bytes, data: [u8]) {
+    for i in 0..data.len() {
+        let x: u8 = data[i]
+        b.push_byte(hex_nibble(x >> 4u8))
+        b.push_byte(hex_nibble(x & 0x0Fu8))
+    }
+}
+
+/// Appends `s` as a JSON string literal (quoted, with control characters escaped).
+priv fn b_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    b.push_byte('"')
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c == '"' {
+            b.push_byte('\\')
+            b.push_byte('"')
+        } else if c == '\\' {
+            b.push_byte('\\')
+            b.push_byte('\\')
+        } else if c == '\n' {
+            b.push_byte('\\')
+            b.push_byte('n')
+        } else if c == '\r' {
+            b.push_byte('\\')
+            b.push_byte('r')
+        } else if c == '\t' {
+            b.push_byte('\\')
+            b.push_byte('t')
+        } else if c < 0x20u8 {
+            b.push_str("\\u00")
+            b.push_byte(hex_nibble(c >> 4u8))
+            b.push_byte(hex_nibble(c & 0x0Fu8))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+}
+
+/// Human-readable mnemonic for an EVM opcode (`"0x…"` for unknown opcodes).
+priv fn opcode_name(op: u8) -> str {
+    if op >= 0x60u8 && op <= 0x7Fu8 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+        buf.push_str("PUSH")
+        buf.push_u64((op - 0x5Fu8).to_u64())
+        return buf.to_str() ?? "PUSH"
+    }
+    if op >= 0x80u8 && op <= 0x8Fu8 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+        buf.push_str("DUP")
+        buf.push_u64((op - 0x7Fu8).to_u64())
+        return buf.to_str() ?? "DUP"
+    }
+    if op >= 0x90u8 && op <= 0x9Fu8 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+        buf.push_str("SWAP")
+        buf.push_u64((op - 0x8Fu8).to_u64())
+        return buf.to_str() ?? "SWAP"
+    }
+    if op >= 0xA0u8 && op <= 0xA4u8 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+        buf.push_str("LOG")
+        buf.push_u64((op - 0xA0u8).to_u64())
+        return buf.to_str() ?? "LOG"
+    }
+    if op == 0x00u8 { return "STOP" }
+    if op == 0x01u8 { return "ADD" }
+    if op == 0x02u8 { return "MUL" }
+    if op == 0x03u8 { return "SUB" }
+    if op == 0x04u8 { return "DIV" }
+    if op == 0x05u8 { return "SDIV" }
+    if op == 0x06u8 { return "MOD" }
+    if op == 0x07u8 { return "SMOD" }
+    if op == 0x08u8 { return "ADDMOD" }
+    if op == 0x09u8 { return "MULMOD" }
+    if op == 0x0Au8 { return "EXP" }
+    if op == 0x0Bu8 { return "SIGNEXTEND" }
+    if op == 0x10u8 { return "LT" }
+    if op == 0x11u8 { return "GT" }
+    if op == 0x12u8 { return "SLT" }
+    if op == 0x13u8 { return "SGT" }
+    if op == 0x14u8 { return "EQ" }
+    if op == 0x15u8 { return "ISZERO" }
+    if op == 0x16u8 { return "AND" }
+    if op == 0x17u8 { return "OR" }
+    if op == 0x18u8 { return "XOR" }
+    if op == 0x19u8 { return "NOT" }
+    if op == 0x1Au8 { return "BYTE" }
+    if op == 0x1Bu8 { return "SHL" }
+    if op == 0x1Cu8 { return "SHR" }
+    if op == 0x1Du8 { return "SAR" }
+    if op == 0x1Eu8 { return "CLZ" }
+    if op == 0x20u8 { return "KECCAK256" }
+    if op == 0x30u8 { return "ADDRESS" }
+    if op == 0x31u8 { return "BALANCE" }
+    if op == 0x32u8 { return "ORIGIN" }
+    if op == 0x33u8 { return "CALLER" }
+    if op == 0x34u8 { return "CALLVALUE" }
+    if op == 0x35u8 { return "CALLDATALOAD" }
+    if op == 0x36u8 { return "CALLDATASIZE" }
+    if op == 0x37u8 { return "CALLDATACOPY" }
+    if op == 0x38u8 { return "CODESIZE" }
+    if op == 0x39u8 { return "CODECOPY" }
+    if op == 0x3Au8 { return "GASPRICE" }
+    if op == 0x3Bu8 { return "EXTCODESIZE" }
+    if op == 0x3Cu8 { return "EXTCODECOPY" }
+    if op == 0x3Du8 { return "RETURNDATASIZE" }
+    if op == 0x3Eu8 { return "RETURNDATACOPY" }
+    if op == 0x3Fu8 { return "EXTCODEHASH" }
+    if op == 0x40u8 { return "BLOCKHASH" }
+    if op == 0x41u8 { return "COINBASE" }
+    if op == 0x42u8 { return "TIMESTAMP" }
+    if op == 0x43u8 { return "NUMBER" }
+    if op == 0x44u8 { return "PREVRANDAO" }
+    if op == 0x45u8 { return "GASLIMIT" }
+    if op == 0x46u8 { return "CHAINID" }
+    if op == 0x47u8 { return "SELFBALANCE" }
+    if op == 0x48u8 { return "BASEFEE" }
+    if op == 0x49u8 { return "BLOBHASH" }
+    if op == 0x4Au8 { return "BLOBBASEFEE" }
+    if op == 0x50u8 { return "POP" }
+    if op == 0x51u8 { return "MLOAD" }
+    if op == 0x52u8 { return "MSTORE" }
+    if op == 0x53u8 { return "MSTORE8" }
+    if op == 0x54u8 { return "SLOAD" }
+    if op == 0x55u8 { return "SSTORE" }
+    if op == 0x56u8 { return "JUMP" }
+    if op == 0x57u8 { return "JUMPI" }
+    if op == 0x58u8 { return "PC" }
+    if op == 0x59u8 { return "MSIZE" }
+    if op == 0x5Au8 { return "GAS" }
+    if op == 0x5Bu8 { return "JUMPDEST" }
+    if op == 0x5Cu8 { return "TLOAD" }
+    if op == 0x5Du8 { return "TSTORE" }
+    if op == 0x5Eu8 { return "MCOPY" }
+    if op == 0x5Fu8 { return "PUSH0" }
+    if op == 0xF0u8 { return "CREATE" }
+    if op == 0xF1u8 { return "CALL" }
+    if op == 0xF2u8 { return "CALLCODE" }
+    if op == 0xF3u8 { return "RETURN" }
+    if op == 0xF4u8 { return "DELEGATECALL" }
+    if op == 0xF5u8 { return "CREATE2" }
+    if op == 0xFAu8 { return "STATICCALL" }
+    if op == 0xFDu8 { return "REVERT" }
+    if op == 0xFEu8 { return "INVALID" }
+    if op == 0xFFu8 { return "SELFDESTRUCT" }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    buf.push_str("0x")
+    buf.push_byte(hex_nibble(op >> 4u8))
+    buf.push_byte(hex_nibble(op & 0x0Fu8))
+    buf.to_str() ?? "0x"
+}
+
+/// Plain halt-reason name (without the enum type prefix from `Show`).
+priv fn halt_reason_name(reason: monocyte.HaltReason) -> str {
+    match reason {
+        .OutOfGas => "OutOfGas"
+        .StackOverflow => "StackOverflow"
+        .StackUnderflow => "StackUnderflow"
+        .InvalidOpcode => "InvalidOpcode"
+        .InvalidJump => "InvalidJump"
+        .InvalidFEOpcode => "InvalidFEOpcode"
+        .StateChangeDuringStaticCall => "StateChangeDuringStaticCall"
+        .CallNotAllowedInsideStatic => "CallNotAllowedInsideStatic"
+        .CreateContractSizeLimit => "CreateContractSizeLimit"
+        .CreateInitCodeSizeLimit => "CreateInitCodeSizeLimit"
+        .InvalidCodePrefix => "InvalidCodePrefix"
+        .CallDepthExceeded => "CallDepthExceeded"
+        .MemoryLimitOOG => "MemoryLimitOOG"
+        .PrecompileError => "PrecompileError"
+        .CreateCollision => "CreateCollision"
+        .InvalidTransaction => "InvalidTransaction"
+        .NotActivated => "NotActivated"
+        .ReserveBalanceViolation => "ReserveBalanceViolation"
+    }
+}
+
+// --- JSON value parsing helpers -------------------------------------------------
+
+@inline
+priv fn is_hex_prefixed(s: str) -> bool {
+    let b: [u8] = s
+    b.len() >= 2 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X')
+}
+
+/// Parses a `0x`-prefixed hex or decimal string into a 256-bit word.
+priv fn parse_u256_str(s: str) -> Option<blood_u256.U256> {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return .None
+    }
+    if is_hex_prefixed(s) {
+        if b.len() == 2 {
+            return .Some(blood_u256.ZERO)
+        }
+        let v: blood_u256.U256 = blood_u256.U256.from_hex(s) ?? return .None
+        return .Some(v)
+    }
+    let v: blood_u256.U256 = blood_u256.U256.from_dec(s) ?? return .None
+    .Some(v)
+}
+
+priv fn parse_u256_value(v: std.json.Value) -> Option<blood_u256.U256> {
+    match v {
+        .Str { value } => parse_u256_str(value)
+        .Number { value } => parse_u256_str(value.text)
+        _ => .None
+    }
+}
+
+priv fn parse_u64_value(v: std.json.Value) -> Option<u64> {
+    let u: blood_u256.U256 = parse_u256_value(v) ?? return .None
+    monocyte.u256_to_u64_opt(u)
+}
+
+priv fn parse_hex_bytes_str(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = monocyte.hex_decode(s) ?? return .None
+    .Some(move out)
+}
+
+priv fn parse_address_str(s: str) -> Option<monocyte.Address> {
+    let a: monocyte.Address = monocyte.Address.from_hex(s) ?? return .None
+    .Some(a)
+}
+
+priv fn parse_address_value(v: std.json.Value) -> Option<monocyte.Address> {
+    match v {
+        .Str { value } => parse_address_str(value)
+        _ => .None
+    }
+}
+
+/// Accepts a hex string or `null` (empty byte string).
+priv fn parse_bytes_value(v: std.json.Value) -> Option<Vec<u8>> {
+    match v {
+        .Str { value } => parse_hex_bytes_str(value)
+        .Null => .Some(Vec.new<u8>())
+        _ => .None
+    }
+}
+
+/// Looks up `key` in a JSON object value (by value; returns `.None` for non-objects / missing keys).
+priv fn obj_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let v: std.json.Value = obj.get(key) ?? return .None
+    .Some(v)
+}
+
+priv fn parse_spec_value(v: std.json.Value) -> Option<monocyte.SpecId> {
+    match v {
+        .Null => .Some(monocyte.SpecId.MonadTen)
+        .Str { value } => {
+            if value == "monad" || value == "monad-ten" || value == "monad_ten" || value == "monadten" {
+                return .Some(monocyte.SpecId.MonadTen)
+            }
+            if value == "cancun" {
+                return .Some(monocyte.SpecId.Cancun)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_storage_seeds(v: std.json.Value) -> Option<Vec<SimStorageSeed>> {
+    let out: Vec<SimStorageSeed> = Vec.new<SimStorageSeed>()
+    match v {
+        .Null => return .Some(move out)
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let slot: blood_u256.U256 = parse_u256_str(keys[i]) ?? return .None
+                let val: blood_u256.U256 = parse_u256_value(values[i]) ?? return .None
+                out.push(SimStorageSeed { slot, value: val })
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_accounts(v: std.json.Value) -> Option<Vec<monocyte.Account>> {
+    let out: Vec<monocyte.Account> = Vec.new<monocyte.Account>()
+    match v {
+        .Null => return .Some(move out)
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items[i]
+                if !item.is_object() {
+                    return .None
+                }
+                let addr_v: std.json.Value = obj_field(item, "address") ?? return .None
+                let addr: monocyte.Address = parse_address_value(addr_v) ?? return .None
+                let bal: blood_u256.U256 = match obj_field(item, "balance") {
+                    .Some(bv) => {
+                        if bv.is_null() {
+                            blood_u256.ZERO
+                        } else {
+                            parse_u256_value(bv) ?? return .None
+                        }
+                    }
+                    .None => blood_u256.ZERO
+                }
+                let nonce: u64 = match obj_field(item, "nonce") {
+                    .Some(nv) => {
+                        if nv.is_null() {
+                            0
+                        } else {
+                            parse_u64_value(nv) ?? return .None
+                        }
+                    }
+                    .None => 0
+                }
+                let code_b: Vec<u8> = match obj_field(item, "code") {
+                    .Some(cv) => parse_bytes_value(cv) ?? return .None
+                    .None => Vec.new<u8>()
+                }
+                out.push(monocyte.Account.with_code(addr, bal, nonce, code_b.view_of()))
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_access_list(v: std.json.Value) -> Option<Vec<monocyte.AccessListItem>> {
+    let out: Vec<monocyte.AccessListItem> = Vec.new<monocyte.AccessListItem>()
+    match v {
+        .Null => return .Some(move out)
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items[i]
+                if !item.is_object() {
+                    return .None
+                }
+                let addr_v: std.json.Value = obj_field(item, "address") ?? return .None
+                let addr: monocyte.Address = parse_address_value(addr_v) ?? return .None
+                let skeys: Vec<blood_u256.U256> = Vec.new<blood_u256.U256>()
+                let keys_opt: Option<std.json.Value> = match obj_field(item, "storageKeys") {
+                    .Some(kv) => .Some(kv)
+                    .None => obj_field(item, "storage_keys")
+                }
+                match keys_opt {
+                    .Some(kv) => {
+                        if !kv.is_null() {
+                            match kv {
+                                .List { items: karr } => {
+                                    for ki in 0..karr.len() {
+                                        let k: blood_u256.U256 = parse_u256_value(karr[ki]) ?? return .None
+                                        skeys.push(k)
+                                    }
+                                }
+                                _ => return .None
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                out.push(monocyte.AccessListItem { address: addr, storage_keys: move skeys })
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_blob_hashes(v: std.json.Value) -> Option<Vec<monocyte.B256>> {
+    let out: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    match v {
+        .Null => .Some(move out)
+        .List { items } => {
+            for i in 0..items.len() {
+                let h: monocyte.B256 = match items[i] {
+                    .Str { value } => {
+                        let b: monocyte.B256 = monocyte.B256.from_hex(value) ?? return .None
+                        b
+                    }
+                    _ => return .None
+                }
+                out.push(h)
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_tx_params(v: std.json.Value, default_data: [u8], default_gas: u64) -> Option<SimTxParams> {
+    let from: monocyte.Address = match obj_field(v, "from") {
+        .Some(fv) => {
+            if fv.is_null() {
+                monocyte.ZERO_ADDRESS
+            } else {
+                parse_address_value(fv) ?? return .None
+            }
+        }
+        .None => monocyte.ZERO_ADDRESS
+    }
+    let to: Option<monocyte.Address> = match obj_field(v, "to") {
+        .Some(tv) => {
+            if tv.is_null() {
+                .None
+            } else {
+                .Some(parse_address_value(tv) ?? return .None)
+            }
+        }
+        .None => .None
+    }
+    let value: blood_u256.U256 = match obj_field(v, "value") {
+        .Some(vv) => {
+            if vv.is_null() {
+                blood_u256.ZERO
+            } else {
+                parse_u256_value(vv) ?? return .None
+            }
+        }
+        .None => blood_u256.ZERO
+    }
+    let gas_price: blood_u256.U256 = match obj_field(v, "gasPrice") {
+        .Some(pv) => {
+            if pv.is_null() {
+                blood_u256.ZERO
+            } else {
+                parse_u256_value(pv) ?? return .None
+            }
+        }
+        .None => blood_u256.ZERO
+    }
+    let raw_gas: u64 = match obj_field(v, "gas") {
+        .Some(gv) => {
+            if gv.is_null() {
+                default_gas
+            } else {
+                parse_u64_value(gv) ?? return .None
+            }
+        }
+        .None => default_gas
+    }
+    let gas: u64 = if raw_gas > WASM_MAX_GAS_LIMIT { WASM_MAX_GAS_LIMIT } else { raw_gas }
+    let nonce: u64 = match obj_field(v, "nonce") {
+        .Some(nv) => {
+            if nv.is_null() {
+                0
+            } else {
+                parse_u64_value(nv) ?? return .None
+            }
+        }
+        .None => 0
+    }
+    let data: Vec<u8> = match obj_field(v, "data") {
+        .Some(dv) => parse_bytes_value(dv) ?? return .None
+        .None => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(default_data.len())
+            out.push_bytes(default_data)
+            out
+        }
+    }
+    let access_list: Vec<monocyte.AccessListItem> = match obj_field(v, "accessList") {
+        .Some(av) => parse_access_list(av) ?? return .None
+        .None => Vec.new<monocyte.AccessListItem>()
+    }
+    let max_priority: Option<blood_u256.U256> = match obj_field(v, "maxPriorityFeePerGas") {
+        .Some(pv) => {
+            if pv.is_null() {
+                .None
+            } else {
+                .Some(parse_u256_value(pv) ?? return .None)
+            }
+        }
+        .None => .None
+    }
+    let max_blob_fee: Option<blood_u256.U256> = match obj_field(v, "maxFeePerBlobGas") {
+        .Some(bv) => {
+            if bv.is_null() {
+                .None
+            } else {
+                .Some(parse_u256_value(bv) ?? return .None)
+            }
+        }
+        .None => .None
+    }
+    let blob_hashes: Vec<monocyte.B256> = match obj_field(v, "blobHashes") {
+        .Some(hv) => parse_blob_hashes(hv) ?? return .None
+        .None => Vec.new<monocyte.B256>()
+    }
+    .Some(SimTxParams {
+        from,
+        to,
+        value,
+        gas,
+        gas_price,
+        nonce,
+        data,
+        max_priority,
+        max_blob_fee,
+        blob_hashes,
+        access_list,
+    })
+}
+
+// --- Execution helpers ----------------------------------------------------------
+
+/// Frame-level simulation: runs `code` at the synthetic target `0x…0042` (caller `0x…01`) with
+/// pre-state accounts and target storage, mirroring `monocyte.run_bytecode` (no 21,000 intrinsic gas).
+priv fn sim_run_frame(
+    spec: monocyte.SpecId,
+    trace_on: bool,
+    accounts: [monocyte.Account],
+    code: [u8],
+    calldata: [u8],
+    storage: [SimStorageSeed],
+    gas: u64,
+) -> monocyte.ExecutionResult {
+    let evm: monocyte.Evm = monocyte.Evm.new(spec)
+    evm.trace_enabled = trace_on
+    for i in 0..accounts.len() {
+        let acc = accounts[i]
+        evm.state.set_account(acc.address, acc.balance, acc.nonce, acc.code.view_of())
+    }
+    let target: monocyte.Address = monocyte.Address.from_u64(SIM_FRAME_TARGET)
+    let caller: monocyte.Address = monocyte.Address.from_u64(SIM_FRAME_CALLER)
+    let t_bal: blood_u256.U256 = evm.state.balance_of(target)
+    let t_nonce: u64 = evm.state.nonce_of(target)
+    evm.state.set_account(target, t_bal, t_nonce, code)
+    for i in 0..storage.len() {
+        evm.state.set_storage(target, storage[i].slot, storage[i].value)
+    }
+    let code_vec: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    code_vec.push_bytes(code)
+    let jd: Vec<u8> = monocyte.analyze_jumpdests(code)
+    let cd_vec: Vec<u8> = Vec.with_capacity<u8>(calldata.len())
+    cd_vec.push_bytes(calldata)
+    let frame: monocyte.CallFrame = monocyte.CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: move cd_vec,
+        code: move code_vec,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<monocyte.B256>(),
+        gas_limit: gas,
+        is_static: false,
+        depth: 0,
+    }
+    evm.execute_frame(move frame)
+}
+
+/// Transaction-level simulation: pre-state accounts (+ optional `code` installed at `tx.to`,
+/// storage seeded at `tx.to` or the CREATE address), then a full `Evm.transact`.
+priv fn sim_run_tx(
+    spec: monocyte.SpecId,
+    trace_on: bool,
+    accounts: [monocyte.Account],
+    has_code: bool,
+    code: [u8],
+    storage: [SimStorageSeed],
+    move tx: SimTxParams,
+) -> monocyte.ExecutionResult {
+    let evm: monocyte.Evm = monocyte.Evm.new(spec)
+    evm.trace_enabled = trace_on
+    for i in 0..accounts.len() {
+        let acc = accounts[i]
+        evm.state.set_account(acc.address, acc.balance, acc.nonce, acc.code.view_of())
+    }
+    if has_code && code.len() > 0 {
+        if tx.to is .Some(taddr) {
+            let t_bal: blood_u256.U256 = evm.state.balance_of(taddr)
+            let t_nonce: u64 = evm.state.nonce_of(taddr)
+            evm.state.set_account(taddr, t_bal, t_nonce, code)
+        }
+    }
+    let storage_target: monocyte.Address = match tx.to {
+        .Some(t) => t
+        .None => monocyte.compute_create_address(tx.from, evm.state.nonce_of(tx.from))
+    }
+    for i in 0..storage.len() {
+        evm.state.set_storage(storage_target, storage[i].slot, storage[i].value)
+    }
+    let env: monocyte.TxEnv = monocyte.TxEnv {
+        origin: tx.from,
+        caller: tx.from,
+        to: tx.to,
+        value: tx.value,
+        data: move tx.data,
+        gas_limit: tx.gas,
+        gas_price: tx.gas_price,
+        max_priority_fee_per_gas: tx.max_priority,
+        max_fee_per_blob_gas: tx.max_blob_fee,
+        is_type4_tx: false,
+        nonce: tx.nonce,
+        access_list: move tx.access_list,
+        blob_hashes: move tx.blob_hashes,
+        auth_list: Vec.new<monocyte.Authorization>(),
+    }
+    evm.transact(move env)
+}
+
+// --- Response emission ----------------------------------------------------------
+
+/// Copies `b` into `out_json` (truncated to its capacity) and always sets `out_len` to the full
+/// byte length of the JSON response. Callers detect truncation via `out_len > out_json.len()`.
+priv fn emit_json(mut out_json: [u8], mut out_len: u32, b: std.bytes.Bytes) {
+    let bytes: [u8] = b.view_of()
+    let total: u64 = bytes.len()
+    out_len = if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+    let cap: u64 = out_json.len()
+    let n: u64 = if total < cap { total } else { cap }
+    for i in 0..n {
+        out_json[i] = bytes[i]
+    }
+}
+
+priv fn json_error(mut out_json: [u8], mut out_len: u32, msg: str) -> u32 {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.len() + 32)
+    b.push_str("{\"ok\":false,\"error\":")
+    b_push_json_str(mut b, msg)
+    b.push_byte('}')
+    emit_json(mut out_json, mut out_len, b)
+    WASM_STATUS_BAD_REQUEST
+}
+
+/// Trims trailing NUL bytes and JSON whitespace (forgiving of NUL-padded request buffers).
+priv fn trim_request_tail(bytes: [u8]) -> [u8] {
+    let n: u64 = bytes.len()
+    while n > 0 {
+        let c: u8 = bytes[n - 1]
+        if c == 0u8 || c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            n -= 1
+        } else {
+            break
+        }
+    }
+    bytes[0..n]
+}
+
+/// Simulates EVM execution from a JSON request (see `demo/README.md` for the full schema).
+///
+/// Frame mode (no `"tx"`): runs `code` at synthetic target `0x…0042` (caller `0x…01`) without
+/// 21,000 intrinsic gas, like `monad_exec_bytecode`, with optional pre-state `storage`/`accounts`.
+/// Transaction mode (`"tx"` present): runs a full `Evm.transact` (intrinsic gas, nonce/balance/fee
+/// validation, value transfer, optional `code` installed at `tx.to`, pre-state `accounts`/`storage`).
+///
+/// Response JSON: `{ "ok": true, "status": "success"|"revert"|"halt", "halt_reason"?, "tx_invalid"?,
+/// "gas_used", "gas_refunded", "output": "0x…", "logs": [...], "steps": [...]? }`, or
+/// `{ "ok": false, "error": "…" }` for invalid requests. `steps` is present only when `"trace": true`.
+/// Returns `0` (`WASM_STATUS_SUCCESS`) when a simulation result JSON was produced (inspect
+/// `status`) and `3` (`WASM_STATUS_BAD_REQUEST`) for invalid requests. `out_len` always receives the
+/// full JSON byte length; if it exceeds `out_json.len()` the JSON was truncated and can be retried
+/// with a larger buffer.
+@export("monad_simulate_json")
+pub fn monad_simulate_json(req_json: [u8], mut out_json: [u8], mut out_len: u32) -> u32 {
+    simulate_json_impl(req_json, mut out_json, mut out_len)
+}
+
+priv fn simulate_json_impl(req_json: [u8], mut out_json: [u8], mut out_len: u32) -> u32 {
+    let input: [u8] = trim_request_tail(req_json)
+    if input.len() == 0 {
+        return json_error(mut out_json, mut out_len, "empty request")
+    }
+    let doc: std.json.Value = std.json.Value.parse_bytes(input) catch {
+        e => {
+            let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+            msg.push_str("invalid JSON: ")
+            msg.push_str(e.format())
+            return json_error(mut out_json, mut out_len, msg.to_str() ?? "invalid JSON")
+        }
+    }
+    if !doc.is_object() {
+        return json_error(mut out_json, mut out_len, "request must be a JSON object")
+    }
+
+    // spec (default "monad")
+    let spec: monocyte.SpecId = match obj_field(doc, "spec") {
+        .Some(sv) => parse_spec_value(sv) ?? return json_error(mut out_json, mut out_len, "invalid 'spec' (expected \"monad\" or \"cancun\")")
+        .None => monocyte.SpecId.MonadTen
+    }
+
+    // code (optional in tx mode when the target account already has code in "accounts")
+    let has_code: bool = match obj_field(doc, "code") {
+        .Some(_) => true
+        .None => false
+    }
+    let code: Vec<u8> = match obj_field(doc, "code") {
+        .Some(cv) => parse_bytes_value(cv) ?? return json_error(mut out_json, mut out_len, "invalid 'code' hex")
+        .None => Vec.new<u8>()
+    }
+    let calldata: Vec<u8> = match obj_field(doc, "calldata") {
+        .Some(cv) => parse_bytes_value(cv) ?? return json_error(mut out_json, mut out_len, "invalid 'calldata' hex")
+        .None => Vec.new<u8>()
+    }
+    let gas: u64 = match obj_field(doc, "gas") {
+        .Some(gv) => {
+            if gv.is_null() {
+                WASM_DEFAULT_GAS_LIMIT
+            } else {
+                let g: u64 = parse_u64_value(gv) ?? return json_error(mut out_json, mut out_len, "invalid 'gas' (expected unsigned integer)")
+                if g > WASM_MAX_GAS_LIMIT { WASM_MAX_GAS_LIMIT } else { g }
+            }
+        }
+        .None => WASM_DEFAULT_GAS_LIMIT
+    }
+    let storage: Vec<SimStorageSeed> = match obj_field(doc, "storage") {
+        .Some(sv) => parse_storage_seeds(sv) ?? return json_error(mut out_json, mut out_len, "invalid 'storage' (expected object mapping slot => value)")
+        .None => Vec.new<SimStorageSeed>()
+    }
+    let accounts: Vec<monocyte.Account> = match obj_field(doc, "accounts") {
+        .Some(av) => parse_accounts(av) ?? return json_error(mut out_json, mut out_len, "invalid 'accounts' (each entry needs a 20-byte 'address' and valid balance/nonce/code)")
+        .None => Vec.new<monocyte.Account>()
+    }
+    let trace_on: bool = match obj_field(doc, "trace") {
+        .Some(tv) => {
+            if tv.is_null() {
+                false
+            } else {
+                match tv {
+                    .Bool { value } => value
+                    _ => return json_error(mut out_json, mut out_len, "invalid 'trace' (expected boolean)")
+                }
+            }
+        }
+        .None => false
+    }
+
+    // tx (optional; presence switches to full-transaction mode)
+    let tx_v_opt: Option<std.json.Value> = match obj_field(doc, "tx") {
+        .Some(tv) => {
+            if tv.is_null() {
+                .None
+            } else if tv.is_object() {
+                .Some(tv)
+            } else {
+                return json_error(mut out_json, mut out_len, "invalid 'tx' (expected object or null)")
+            }
+        }
+        .None => .None
+    }
+
+    let res: monocyte.ExecutionResult = match tx_v_opt {
+        .Some(tx_v) => {
+            let tx_params: SimTxParams = parse_tx_params(tx_v, calldata.view_of(), gas) ?? return json_error(mut out_json, mut out_len, "invalid 'tx' (check from/to/value/gas/gasPrice/nonce/data/accessList/blobHashes)")
+            sim_run_tx(spec, trace_on, accounts.view_of(), has_code, code.view_of(), storage.view_of(), move tx_params)
+        }
+        .None => sim_run_frame(spec, trace_on, accounts.view_of(), code.view_of(), calldata.view_of(), storage.view_of(), gas)
+    }
+
+    let status: str = "success"
+    let halt_reason: str = ""
+    let out_vec: Vec<u8> = match move res.outcome {
+        .Success { output, .. } => {
+            status = "success"
+            output
+        }
+        .Revert { output } => {
+            status = "revert"
+            output
+        }
+        .Halt { reason } => {
+            status = "halt"
+            halt_reason = halt_reason_name(reason)
+            Vec.new<u8>()
+        }
+    }
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"ok\":true,\"status\":")
+    b_push_json_str(mut b, status)
+    if halt_reason.len() > 0 {
+        b.push_str(",\"halt_reason\":")
+        b_push_json_str(mut b, halt_reason)
+    }
+    if res.tx_invalid {
+        b.push_str(",\"tx_invalid\":true")
+    }
+    b.push_str(",\"gas_used\":")
+    b.push_u64(res.gas_used)
+    b.push_str(",\"gas_refunded\":")
+    b.push_u64(res.gas_refunded)
+    b.push_str(",\"output\":\"0x")
+    b_push_hex(mut b, out_vec.view_of())
+    b.push_byte('"')
+
+    b.push_str(",\"logs\":[")
+    let logs_len: u64 = res.logs.len()
+    for li in 0..logs_len {
+        let lg = res.logs[li]
+        if li > 0 {
+            b.push_byte(',')
+        }
+        b.push_str("{\"address\":\"0x")
+        let ab: [u8; 20] = lg.address.to_bytes()
+        b_push_hex(mut b, ab)
+        b.push_str("\",\"topics\":[")
+        for ti in 0..lg.topics.len() {
+            if ti > 0 {
+                b.push_byte(',')
+            }
+            b.push_byte('"')
+            b.push_str(lg.topics[ti].to_hex())
+            b.push_byte('"')
+        }
+        b.push_str("],\"data\":\"0x")
+        b_push_hex(mut b, lg.data.view_of())
+        b.push_str("\"}")
+    }
+    b.push_byte(']')
+
+    if trace_on {
+        b.push_str(",\"steps\":[")
+        let steps_len: u64 = res.trace.len()
+        for si in 0..steps_len {
+            let st = res.trace[si]
+            if si > 0 {
+                b.push_byte(',')
+            }
+            b.push_str("{\"pc\":")
+            b.push_u64(st.pc)
+            b.push_str(",\"op\":")
+            b_push_json_str(mut b, opcode_name(st.opcode))
+            b.push_str(",\"gas_remaining\":")
+            b.push_u64(st.gas_remaining)
+            b.push_str(",\"depth\":")
+            b.push_u64(st.depth)
+            b.push_str(",\"stack_depth\":")
+            b.push_u64(st.stack_depth)
+            b.push_str(",\"mem_size\":")
+            b.push_u64(st.mem_size)
+            b.push_str(",\"top\":")
+            match st.top {
+                .Some(tv) => {
+                    b.push_byte('"')
+                    b.push_str(tv.to_hex_padded())
+                    b.push_byte('"')
+                }
+                .None => b.push_str("null")
+            }
+            b.push_byte('}')
+        }
+        b.push_byte(']')
+    }
+
+    b.push_byte('}')
+    emit_json(mut out_json, mut out_len, b)
+    WASM_STATUS_SUCCESS
+}
+
+// =============================================================================
+// Bloodwork JSON API (`monad_bloodwork_json`)
+// =============================================================================
+
+/// Spec parser for the Bloodwork API: `monad` (default; aliases `monad-ten`/`monad_ten`/`monadten`),
+/// `cancun`, `constantinople`, `frontier`.
+priv fn parse_bloodwork_spec_value(v: std.json.Value) -> Option<monocyte.SpecId> {
+    match v {
+        .Null => .Some(monocyte.SpecId.MonadTen)
+        .Str { value } => {
+            if value == "monad" || value == "monad-ten" || value == "monad_ten" || value == "monadten" {
+                return .Some(monocyte.SpecId.MonadTen)
+            }
+            if value == "cancun" {
+                return .Some(monocyte.SpecId.Cancun)
+            }
+            if value == "constantinople" {
+                return .Some(monocyte.SpecId.Constantinople)
+            }
+            if value == "frontier" {
+                return .Some(monocyte.SpecId.Frontier)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Statically scans EVM bytecode with Bloodwork and returns the schema-1 JSON report.
+///
+/// Request JSON: `{"spec": "monad"|"cancun"|"constantinople"|"frontier", "code": "0x…"}`;
+/// `spec` is optional (default `"monad"` = `MonadTen`); `code` is required hex (with or without
+/// `0x`). Response: `bloodwork_json(analyze_bytecode(spec, code))` bytes (schema 1,
+/// `"tool":"bloodwork"`), or `{"ok":false,"error":"…"}` for invalid requests.
+/// Returns `0` (`WASM_STATUS_SUCCESS`) when a report was produced and `3`
+/// (`WASM_STATUS_BAD_REQUEST`) for invalid requests. `out_len` always receives the full JSON
+/// byte length; if it exceeds `out_json.len()` the JSON was truncated and can be retried with a
+/// larger buffer (same truncation semantics as `monad_simulate_json`).
+@export("monad_bloodwork_json")
+pub fn monad_bloodwork_json(req_json: [u8], mut out_json: [u8], mut out_len: u32) -> u32 {
+    bloodwork_json_impl(req_json, mut out_json, mut out_len)
+}
+
+priv fn bloodwork_json_impl(req_json: [u8], mut out_json: [u8], mut out_len: u32) -> u32 {
+    let input: [u8] = trim_request_tail(req_json)
+    if input.len() == 0 {
+        return json_error(mut out_json, mut out_len, "empty request")
+    }
+    let doc: std.json.Value = std.json.Value.parse_bytes(input) catch {
+        e => {
+            let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+            msg.push_str("invalid JSON: ")
+            msg.push_str(e.format())
+            return json_error(mut out_json, mut out_len, msg.to_str() ?? "invalid JSON")
+        }
+    }
+    if !doc.is_object() {
+        return json_error(mut out_json, mut out_len, "request must be a JSON object")
+    }
+    let spec: monocyte.SpecId = match obj_field(doc, "spec") {
+        .Some(sv) => parse_bloodwork_spec_value(sv) ?? return json_error(mut out_json, mut out_len, "invalid 'spec' (expected \"monad\", \"cancun\", \"constantinople\" or \"frontier\")")
+        .None => monocyte.SpecId.MonadTen
+    }
+    let code_val: std.json.Value = obj_field(doc, "code") ?? return json_error(mut out_json, mut out_len, "missing 'code'")
+    let code: Vec<u8> = match code_val {
+        .Str { value } => parse_hex_bytes_str(value) ?? return json_error(mut out_json, mut out_len, "invalid 'code' hex")
+        _ => return json_error(mut out_json, mut out_len, "invalid 'code' (expected hex string)")
+    }
+    let rep: monocyte.BloodworkReport = monocyte.analyze_bytecode(spec, code.view_of())
+    let j: str = monocyte.bloodwork_json(rep)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(j.len() + 1)
+    b.push_str(j)
+    emit_json(mut out_json, mut out_len, b)
+    WASM_STATUS_SUCCESS
+}

@@ -1,0 +1,157 @@
+namespace monocyte
+
+// EIP-7702 (Set Code transaction) helpers for Monad: delegation designator codec,
+// authorization signing-hash/authority recovery, and authorization-list application.
+
+/// Monad system sender: can never appear as a recovered EIP-7702 authority.
+pub const SYSTEM_SENDER_ADDRESS: Address = Address {
+    hi: 0x6f49_a8f6u32,
+    mid: 0x2135_3f12_378d_0046u64,
+    lo: 0xe7d7_e4b9_b249_dc9eu64,
+};
+
+/// `floor(secp256k1n / 2)` for the EIP-2 low-`s` signature check.
+const SECP256K1_HALF_N: blood_u256.U256 = blood_u256.U256 {
+    w3: 0x7fff_ffff_ffff_ffffu64,
+    w2: 0xffff_ffff_ffff_ffffu64,
+    w1: 0x5d57_6e73_57a4_501du64,
+    w0: 0xdfe9_2f46_681b_20a0u64,
+};
+
+/// Returns `true` iff `code` is an EIP-7702 delegation designator (`0xef0100 ‖ addr`, 23 bytes).
+pub fn is_delegation_designator(code: [u8]) -> bool {
+    if code.len() != 23 {
+        return false
+    }
+    if code[0] != 0xEFu8 || code[1] != 0x01u8 || code[2] != 0x00u8 {
+        return false
+    }
+    true
+}
+
+/// Extracts the 20-byte delegate target from a valid delegation designator.
+pub fn delegation_target(code: [u8]) -> Option<Address> {
+    if !is_delegation_designator(code) {
+        return .None
+    }
+    let arr: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        arr[i] = code[3 + i]
+    }
+    .Some(Address.from_bytes20(arr))
+}
+
+/// Encodes an authorization target as delegation code (`0xef0100 ‖ address`), or empty for `0x0`.
+pub fn delegation_code(address: Address) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if address.is_zero() {
+        return out
+    }
+    out.push(0xEFu8)
+    out.push(0x01u8)
+    out.push(0x00u8)
+    let b: [u8; 20] = address.to_bytes()
+    out.push_bytes(b)
+    out
+}
+
+/// Minimal big-endian bytes of a `U256` for RLP integer encoding (`0` -> empty).
+priv fn u256_minimal_bytes(v: blood_u256.U256) -> Vec<u8> {
+    let be: [u8; 32] = v.to_be_bytes()
+    let start: u64 = 0
+    while start < 32 {
+        if be[start] != 0u8 {
+            break
+        }
+        start += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(32 - start)
+    for i in start..32 {
+        out.push(be[i])
+    }
+    out
+}
+
+/// EIP-7702 signing hash: `keccak256(0x05 ‖ rlp([chain_id, address, nonce]))`.
+pub fn authorization_signing_hash(auth: Authorization) -> [u8; 32] {
+    let chain_bytes: Vec<u8> = u256_minimal_bytes(auth.chain_id)
+    let addr_arr: [u8; 20] = auth.address.to_bytes()
+    let addr_bytes: Vec<u8> = Vec.with_capacity<u8>(20)
+    addr_bytes.push_bytes(addr_arr)
+    let nonce_bytes: Vec<u8> = blood_eth_abi.encode_u64_minimal(auth.nonce)
+    let items: Vec<blood_eth_abi.RlpItem> = Vec.with_capacity<blood_eth_abi.RlpItem>(3)
+    items.push(blood_eth_abi.RlpItem.Bytes(move chain_bytes))
+    items.push(blood_eth_abi.RlpItem.Bytes(move addr_bytes))
+    items.push(blood_eth_abi.RlpItem.Bytes(move nonce_bytes))
+    let rlp: Vec<u8> = blood_eth_abi.encode_rlp(blood_eth_abi.RlpItem.List(move items)) ?? Vec.new<u8>()
+    let msg: Vec<u8> = Vec.with_capacity<u8>(1 + rlp.len())
+    msg.push(0x05u8)
+    msg.push_bytes(rlp)
+    keccak256(msg)
+}
+
+/// Recovers the authority address of an authorization (low-`s` enforced, `y_parity` in {0,1}).
+pub fn recover_authority(auth: Authorization) -> Option<Address> {
+    if auth.y_parity > 1u8 {
+        return .None
+    }
+    if blood_u256.gt(auth.s, SECP256K1_HALF_N) {
+        return .None
+    }
+    let h: [u8; 32] = authorization_signing_hash(auth)
+    let v: u8 = auth.y_parity + 27u8
+    if ecrecover(h, v, auth.r, auth.s) is .Some(a) {
+        return .Some(Address.from_bytes20(a))
+    }
+    .None
+}
+
+/// Returns `true` for the Monad-native precompiles that reject delegated calls (`0x1000`, `0x1001`).
+pub fn is_monad_native_precompile(addr: Address) -> bool {
+    addr.hi == 0u32 && addr.mid == 0 && (addr.lo == 4096 || addr.lo == 4097)
+}
+
+/// Returns `true` for Ethereum protocol precompiles that execute as empty code when delegated to.
+pub fn is_eth_precompile(spec: SpecId, addr: Address) -> bool {
+    if is_monad_native_precompile(addr) {
+        return false
+    }
+    is_precompile(spec, addr)
+}
+
+/// Applies one EIP-7702 authorization entry to `state` (invalid entries are skipped).
+/// Returns `true` iff the authorization was applied (code set/cleared and nonce incremented).
+pub fn apply_authorization(
+    mut state: WorldState,
+    chain_id: blood_u256.U256,
+    auth: Authorization,
+) -> bool {
+    // 1. chain id must be 0 or the chain's id; else skip.
+    if !auth.chain_id.is_zero() && auth.chain_id != chain_id {
+        return false
+    }
+    // 2. nonce must be < 2^64 - 1; else skip.
+    if auth.nonce == std.u64.MAX {
+        return false
+    }
+    // 3. recover authority; failure -> skip.
+    if recover_authority(auth) is .Some(authority) {
+        // 4. warm authority account.
+        let _warm: bool = state.warm_address(authority)
+        // 5. code must be empty or already a valid delegation; else skip.
+        if !state.is_code_empty_or_delegation(authority) {
+            return false
+        }
+        // 6. authorization nonce must equal the authority nonce; else skip.
+        if state.nonce_of(authority) != auth.nonce {
+            return false
+        }
+        // 7/8. set code to `0xef0100 || address` (or clear for zero address).
+        let code: Vec<u8> = delegation_code(auth.address)
+        state.set_code_authorization(authority, code.view_of())
+        // 9. increment authority nonce.
+        let _prev: u64 = state.inc_nonce(authority)
+        return true
+    }
+    false
+}

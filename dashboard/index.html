@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0c0d10">
+<title>Monocyte — Monad, completely in Blood</title>
+<meta name="description" content="Monocyte Dashboard — live Monad blocks and transactions, Bloodwork contract scanner, trace every opcode, replay blocks, see parallel waves, map MIP-8 pages, run Monad bytecode offline and read the receipts.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2036%22%3E%3Cpath%20fill%3D%22%23ff4159%22%20d%3D%22M16%200C13%206%202%2015%202%2022c0%203%201%205.8%203%208%201-9%2012-12%2016-23Z%22%2F%3E%3Cpath%20fill%3D%22%23ff5265%22%20d%3D%22M22.6%209.4c-2.8%209-16.2%2013.8-15%2023.5C10%2035%2013%2036%2016%2036c7.8%200%2014-6.2%2014-14%200-4.5-3.9-9-7.4-12.6Z%22%2F%3E%3Cpath%20fill%3D%22%23db1737%22%20d%3D%22M7.6%2032.9c3.6-7.8%2015.2-7.6%2021-16.1C34.6%2029.2%2020.1%2042.1%207.6%2032.9Z%22%2F%3E%3C%2Fsvg%3E">
+<link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="overview-polish.css">
+<link rel="stylesheet" href="block-pages.css">
+<link rel="stylesheet" href="trace-compare.css">
+<link rel="stylesheet" href="live-polish.css">
+<link rel="stylesheet" href="labs.css">
+<link rel="stylesheet" href="pulse.css">
+<script defer src="wasm_embed.js"></script>
+<script defer src="wasm_api.js"></script>
+<script defer src="presets.js"></script>
+<script defer src="charts.js"></script>
+<script defer src="overview.js"></script>
+<script defer src="bloodwork-review.js"></script>
+<script defer src="pulse.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<svg class="symbol-bank" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0">
+  <symbol id="i-overview" viewBox="0 0 24 24"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></symbol>
+  <symbol id="i-live" viewBox="0 0 24 24"><path d="M2 12h5l3.5-9 4 18 3-9H22"/></symbol>
+  <symbol id="i-bloodwork" viewBox="0 0 24 24"><path d="M12 2C10 6 4.8 10.4 4.8 15a7.2 7.2 0 0 0 14.4 0C19.2 10.4 14 6 12 2Z M8.6 15a3.4 3.4 0 0 0 3.4 3.4"/></symbol>
+  <symbol id="i-trace" viewBox="0 0 24 24"><path d="M8 5.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM21 18.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM8 5.5h8a3.25 3.25 0 0 1 0 6.5H8a3.25 3.25 0 0 0 0 6.5h8"/></symbol>
+  <symbol id="i-block" viewBox="0 0 24 24"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/></symbol>
+  <symbol id="i-pages" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+  <symbol id="i-lab" viewBox="0 0 24 24"><path d="M9 3h6M10 3v6l-6 10q-1 2 1.5 2h13q2.5 0 1.5-2L14 9V3M7 14h10"/></symbol>
+  <symbol id="i-receipts" viewBox="0 0 24 24"><path d="M5 21V3l3.5 2L12 3l3.5 2L19 3v18l-3.5-2-3.5 2-3.5-2zM9 10h6m-6 4h4"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><path d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></symbol>
+  <symbol id="i-sidebar" viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 4v16"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><path d="M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M9 15h6"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v3q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Zm0 9h14q2 0 2 2v3q0 2-2 2H5q-2 0-2-2v-3q0-2 2-2ZM7 7.5h.2M7 16.5h.2"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+  <symbol id="i-diagonal" viewBox="0 0 24 24"><path d="M5 19 19 5M7 5h12v12"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2"/></symbol>
+  <symbol id="i-gas" viewBox="0 0 24 24"><path d="M3 21V5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v16M2 21h13M3 11h11m0 2h1a2 2 0 0 1 2 2v2.5a2 2 0 0 0 4 0v-9l-4-4m1 1v3a2 2 0 0 0 3 1.7"/></symbol>
+  <symbol id="i-success" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l3 3 5-6"/></symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24"><path d="M3 8h17l-4-4M21 16H4l4 4"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 18v-4m4 6V8m5 14V2m5 16V6m4 9v-4"/></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 8V5q0-2 2-2h3m8 0h3q2 0 2 2v3m0 8v3q0 2-2 2h-3M8 21H5q-2 0-2-2v-3M3 12h18"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M20 10a8.2 8.2 0 0 0-15-3m-1 7a8.2 8.2 0 0 0 15 3"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4.3" ry="9.5" transform="rotate(34 12 12)"/><path d="M4 6.9 20 17.1"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4v16l13-8Z"/></symbol>
+</svg>
+<div id="nav-shade" hidden></div>
+<aside class="sidebar" id="sidebar" aria-label="Workspace">
+  <div class="brand-row">
+    <a class="wordmark" href="#overview" data-action="goto-tab" data-tab="overview" aria-label="Monocyte overview"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 36"><path fill="#ff4159" d="M16 0C13 6 2 15 2 22c0 3 1 5.8 3 8 1-9 12-12 16-23Z"/><path fill="#ff5265" d="M22.6 9.4c-2.8 9-16.2 13.8-15 23.5C10 35 13 36 16 36c7.8 0 14-6.2 14-14 0-4.5-3.9-9-7.4-12.6Z"/><path fill="#db1737" d="M7.6 32.9c3.6-7.8 15.2-7.6 21-16.1C34.6 29.2 20.1 42.1 7.6 32.9Z"/></svg><span>Monocyte</span></a>
+    <button type="button" class="icon-btn" id="nav-close" aria-label="Close sidebar"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+  <nav class="tabs" role="tablist" aria-label="Sections" aria-orientation="vertical" id="nav-tabs">
+      <span class="nav-label" aria-hidden="true">Monitor</span>
+      <button class="tab" id="tab-overview" type="button" role="tab" data-action="goto-tab" aria-controls="panel-overview" aria-selected="true" data-tab="overview" aria-label="Overview" title="Overview (1)"><svg class="ic" aria-hidden="true"><use href="#i-overview"/></svg><span class="nav-name">Overview</span><kbd>1</kbd></button>
+      <button class="tab" id="tab-live" type="button" role="tab" data-action="goto-tab" aria-controls="panel-live" aria-selected="false" data-tab="live" aria-label="Live feed" title="Live feed (2)" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#i-live"/></svg><span class="nav-name">Live feed</span><span class="tab-dot" id="nav-live-dot" aria-hidden="true" hidden></span><kbd>2</kbd></button>
+      <span class="nav-label" aria-hidden="true">Analysis</span>
+      <button class="tab" id="tab-bloodwork" type="button" role="tab" data-action="goto-tab" aria-controls="panel-bloodwork" aria-selected="false" data-tab="bloodwork" aria-label="Bloodwork" title="Bloodwork (3)" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#i-bloodwork"/></svg><span class="nav-name">Bloodwork</span><kbd>3</kbd></button>
+      <button class="tab" id="tab-trace" type="button" role="tab" data-action="goto-tab" aria-controls="panel-trace" aria-selected="false" data-tab="trace" aria-label="Trace" title="Trace (4)" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#i-trace"/></svg><span class="nav-name">Trace</span><kbd>4</kbd></button>
+      <button class="tab" id="tab-block" type="button" role="tab" data-action="goto-tab" aria-controls="panel-block" aria-selected="false" data-tab="block" aria-label="Block replay" title="Block replay (5)" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#i-block"/></svg><span class="nav-name">Block replay</span><kbd>5</kbd></button>
+      <button class="tab" id="tab-pages" type="button" role="tab" data-action="goto-tab" aria-controls="panel-pages" aria-selected="false" data-tab="pages" aria-label="Storage pages" title="Storage pages (6)" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#i-pages"/></svg><span class="nav-name">Storage pages</span><kbd>6</kbd></button>
+      <span class="nav-label" aria-hidden="true">Developer</span>
+      <button class="tab" id="tab-lab" type="button" role="tab" data-action="goto-tab" aria-controls="panel-lab" aria-selected="false" data-tab="lab" aria-label="Lab" title="Lab (7)" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#i-lab"/></svg><span class="nav-name">Lab</span><kbd>7</kbd></button>
+      <button class="tab" id="tab-receipts" type="button" role="tab" data-action="goto-tab" aria-controls="panel-receipts" aria-selected="false" data-tab="receipts" aria-label="Receipts" title="Receipts (8)" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#i-receipts"/></svg><span class="nav-name">Receipts</span><kbd>8</kbd></button>
+  </nav>
+  <div class="nav-bottom">
+    <button id="help-open" type="button" title="Keyboard shortcuts" aria-label="Keyboard shortcuts" aria-haspopup="dialog"><svg class="ic" aria-hidden="true"><use href="#i-keyboard"/></svg><span>Keyboard shortcuts</span></button>
+    <button type="button" id="health-pill" data-state="checking" title="Local server health" aria-label="Local engine details" aria-haspopup="dialog">
+      <svg class="ic" aria-hidden="true"><use href="#i-server"/></svg><span class="engine-info"><strong>Local engine</strong><span id="health-text">checking…</span></span><i class="hdot" aria-hidden="true"></i>
+    </button>
+    <div class="foundation" title="Built by Emonad Foundation"><img src="emonad.svg" width="26" height="30" alt=""><span>Built by<strong>Emonad Foundation</strong></span></div>
+  </div>
+</aside>
+<header class="topbar">
+  <div class="topbar-inner">
+    <button type="button" id="nav-toggle" aria-controls="sidebar" aria-label="Toggle sidebar" title="Toggle sidebar" class="icon-btn"><svg class="ic" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+    <a class="mobile-brand" href="#overview" data-action="goto-tab" data-tab="overview" aria-label="Monocyte overview"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 36"><path fill="#ff4159" d="M16 0C13 6 2 15 2 22c0 3 1 5.8 3 8 1-9 12-12 16-23Z"/><path fill="#ff5265" d="M22.6 9.4c-2.8 9-16.2 13.8-15 23.5C10 35 13 36 16 36c7.8 0 14-6.2 14-14 0-4.5-3.9-9-7.4-12.6Z"/><path fill="#db1737" d="M7.6 32.9c3.6-7.8 15.2-7.6 21-16.1C34.6 29.2 20.1 42.1 7.6 32.9Z"/></svg></a>
+    <div class="crumb"><span>Workspace</span><svg class="ic" aria-hidden="true"><use href="#i-right"/></svg><strong id="crumb-name">Overview</strong></div>
+    <label class="jump" hidden><select id="jump" aria-label="Jump to a section"></select><svg class="ic" aria-hidden="true"><use href="#i-down"/></svg></label>
+    <button class="kbtn" id="palette-open" type="button" aria-label="Open command palette" aria-haspopup="dialog"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span>Search or jump to…</span><kbd>Ctrl K</kbd></button>
+    <span class="chain" title="Monad mainnet · Chain ID 143">
+      <svg width="19" height="19" viewBox="0 0 32 32" aria-hidden="true"><path fill="#9175ff" fill-rule="evenodd" d="M16 1C11 1 1 11 1 16s10 15 15 15 15-10 15-15S21 1 16 1Zm5.9 7.4c2.6 1.5 3.3 13.8.7 15.1S11.7 25 9.5 23.2C7.3 21.4 6.7 10 9.4 8.5c2-1.2 10.8-1.2 12.5-.1Z" transform="rotate(-7 16 16)"/></svg>Monad Mainnet
+    </span>
+  </div>
+</header>
+
+<main id="main" tabindex="-1">
+
+  <section class="tab-panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" data-panel="overview">
+    <div class="wrap">
+      <header class="overview-heading">
+        <h1>Network overview</h1>
+        <span class="feed-badge" id="ov-live-pill" data-state="checking"><span class="pdot"></span><span class="olp-text">Connecting</span></span>
+        <span id="ov-clock" class="mono"></span>
+        <button class="btn btn-ghost" type="button" id="ov-pulse" aria-label="Network pulse" aria-haspopup="dialog"><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span>Network pulse</span></button>
+        <button class="btn btn-primary" type="button" id="ov-live-banner" data-action="goto-tab" data-tab="live"><svg class="ic" aria-hidden="true"><use href="#i-live"/></svg>Live feed<svg class="ic" aria-hidden="true"><use href="#i-diagonal"/></svg></button>
+      </header>
+      <div id="network-metrics" class="network-metrics" aria-label="Network metrics"></div>
+      <div class="overview-grid">
+        <section class="panel activity">
+          <div class="ov-row">
+            <h2>Network activity</h2><span id="ov-activity-total"></span>
+            <div class="metric-pick" role="group" aria-label="Chart metric">
+              <button type="button" data-series="tx_count" aria-pressed="true">Transactions</button>
+              <button type="button" data-series="gas_used" aria-pressed="false">Gas</button>
+              <button type="button" data-series="log_count" aria-pressed="false">Logs</button>
+            </div>
+            <label class="range-pick"><select id="range-pick" aria-label="Chart range"><option value="40">40 blocks</option><option value="20">20 blocks</option><option value="10">10 blocks</option></select><svg class="ic" aria-hidden="true"><use href="#i-down"/></svg></label>
+          </div>
+          <div id="plot" tabindex="0" role="slider" aria-label="Activity by block. Use arrow keys to select a block and Enter to inspect it." aria-valuemin="1" aria-valuemax="1" aria-valuenow="1">
+            <div id="plot-graph"></div><div id="plot-cursor" hidden></div><div id="plot-tip" hidden></div>
+          </div>
+        </section>
+        <section class="panel ov-quick"><div class="ov-row"><h2>Quick actions</h2></div>
+          <div id="ov-actions"><button class="ov-action" type="button" data-action="goto-tab" data-tab="bloodwork"><span class="oa-icon"><svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg></span><span><strong class="oa-t">Scan a contract</strong><span class="oa-d">Bloodwork scanner</span></span><svg class="ic" aria-hidden="true"><use href="#i-right"/></svg></button>
+              <button class="ov-action" type="button" data-action="goto-fixture" data-kind="trace" data-fixture="trace-usdc"><span class="oa-icon"><svg class="ic" aria-hidden="true"><use href="#i-trace"/></svg></span><span><strong class="oa-t">Trace a transaction</strong><span class="oa-d">USDC transfer sample</span></span><svg class="ic" aria-hidden="true"><use href="#i-right"/></svg></button>
+              <button class="ov-action" type="button" data-action="goto-fixture" data-kind="block" data-fixture="block-demo"><span class="oa-icon"><svg class="ic" aria-hidden="true"><use href="#i-block"/></svg></span><span><strong class="oa-t">Replay a block</strong><span class="oa-d">46-transaction sample</span></span><svg class="ic" aria-hidden="true"><use href="#i-right"/></svg></button>
+              <button class="ov-action" type="button" data-action="goto-lab" data-preset="clz" data-compare="1" data-trace="1"><span class="oa-icon"><svg class="ic" aria-hidden="true"><use href="#i-lab"/></svg></span><span><strong class="oa-t">Open the Lab</strong><span class="oa-d">Compare Monad and Cancun</span></span><svg class="ic" aria-hidden="true"><use href="#i-right"/></svg></button></div>
+        </section>
+        <section class="panel latest-blocks">
+          <div class="ov-row"><h2>Latest blocks</h2><button class="view-link" type="button" id="ov-all">View all <svg class="ic" aria-hidden="true"><use href="#i-arrow"/></svg></button></div>
+          <div class="block-line block-labels"><span>Block</span><span>Time (UTC)</span><span>Txns</span><span>Gas used</span><span>Logs</span><span></span></div>
+          <div id="ov-blocks"></div>
+        </section>
+        <section class="panel ov-events">
+          <div class="ov-row"><h2>Event breakdown</h2><span class="events-range"></span></div>
+          <div id="ov-events"></div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <dialog id="guide" aria-labelledby="guide-title">
+    <header><h2 id="guide-title"></h2><button class="icon-btn" type="button" id="guide-close" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+    <div id="shortcuts">
+      <p>Search commands, jump between tools or open a saved example.</p>
+      <div>Command palette <kbd>Ctrl K</kbd></div><div>Switch sections <kbd>1 – 8</kbd></div>
+      <div>Move through tabs or search results <kbd>↑ ↓</kbd></div><div>Select a block on the chart <kbd>← →</kbd></div>
+      <div>Open selected item <kbd>Enter</kbd></div><div>Close panel <kbd>Esc</kbd></div>
+    </div>
+    <div id="engine-details">
+      <p>Monocyte replays Monad transactions and blocks in Blood. It runs locally for simulation and analysis. The engine is pre-alpha and unaudited.</p>
+      <div class="ov-vitals-panel">
+        <div class="ov-vitals-head"><div id="ov-live" class="ov-live mono"></div><button type="button" id="health-refresh" class="btn btn-ghost btn-sm"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>Recheck</button></div>
+        <div id="ov-vitals" class="vitals"></div>
+      </div>
+      <details><summary>Benchmarks and CLI reference</summary>
+      <div class="strip strip-5 ov-strip" id="ov-strip" aria-label="Headline receipts"></div>
+
+      <div class="ov-lower">
+        <div class="terminal ov-terminal">
+          <div class="term-bar"><span class="dot r"></span><span class="dot"></span><span class="dot"></span><span class="term-ttl mono">MONOCYTE — CLI reference</span><span class="term-right mono">caps: []</span></div>
+          <div class="term-body mono">
+<span class="g">$</span> <span class="w">cyte bloodwork</span> 0x…         → 15 rules · 0–100 readiness score · case files
+<span class="g">$</span> <span class="w">cyte live</span> --interval 400   → every block, tx, event &amp; token flow as it lands
+<span class="g">$</span> <span class="w">cyte serve</span> --live          → dashboard + API + engine + feed · 127.0.0.1:8756
+<span class="g">$</span> <span class="w">cyte trace</span> 0x…             → opcode trace · call tree · decoded logs · reverts
+<span class="g">$</span> <span class="w">cyte block</span> 0x…             → replay 46/46 · parallel conflicts · page heat
+<span class="g">$</span> <span class="w">cyte pages</span> 0x… --advice    → MIP-8 page heat · upper-bound packing savings
+<span class="g">$</span> <span class="w">cyte par</span> 0x8156574          → measured pipeline 1.39× serial · serial_equivalent
+<span class="g">$</span> <span class="w">cyte audit</span> --latest 15     → 58/58 blocks clean · 1,304/1,304 txs · 3 eras
+          </div>
+        </div>
+        <div class="panel ov-latest-panel">
+          <div class="micro red">LATEST RECEIPTS</div>
+          <h2 class="h2">Benchmark details</h2>
+          <div id="ov-latest" class="ov-latest"></div>
+          <button class="btn btn-ghost btn-sm" type="button" data-action="goto-tab" data-tab="receipts">View receipts <span class="btn-arrow">→</span></button>
+        </div>
+      </div>
+
+
+      </details>
+    </div>
+  </dialog>
+
+  <!-- ==========================================================================================
+       02 · LIVE — everything Monad, as it happens
+       ========================================================================================== -->
+  <section class="tab-panel" id="panel-live" role="tabpanel" aria-labelledby="tab-live" data-panel="live" hidden>
+    <div class="wrap">
+      <header class="live-head">
+        <div class="live-hero">
+          <div class="live-hero-copy"><h1>Live feed<span class="live-stop" id="live-stop" aria-hidden="true"></span></h1><div class="hb-top">
+              <span class="live-pill" id="live-pill" data-state="checking"><span class="pdot" aria-hidden="true"></span><span id="live-pill-text">CONNECTING…</span></span>
+              <span class="hb-rpc mono" id="live-rpc" title="RPC endpoint">—</span>
+              <span class="hb-note mono" id="live-note"></span>
+            </div></div>
+          <div class="hb-controls">
+            <button class="btn btn-ghost btn-sm" id="live-pause" type="button" data-action="live-pause" aria-pressed="false" disabled><svg class="ic" aria-hidden="true"><use href="#i-pause"/></svg><span id="live-pause-text">Pause</span></button>
+            <button class="btn btn-ghost btn-sm" id="live-demo-btn" type="button" data-action="live-demo">Demo snapshot</button>
+            <button class="btn btn-ghost btn-sm" type="button" id="pulse-open" aria-haspopup="dialog"><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg>Network pulse</button>
+          </div>
+          <div class="head-board" id="live-board" aria-label="Live head board">
+            <div class="hb-num-row">
+              <div class="hb-k mono"><svg class="ic" aria-hidden="true"><use href="#i-block"/></svg>Block height</div>
+              <div class="hb-num" id="live-head">#—</div>
+            </div>
+            <div class="hb-stats">
+              <div class="hb-stat"><div class="hb-k mono"><svg class="ic" aria-hidden="true"><use href="#i-live"/></svg>Transactions / sec</div><div class="hb-v red" id="live-tps">—</div><div class="hb-s mono">tx / sec · window</div></div>
+              <div class="hb-stat"><div class="hb-k mono"><svg class="ic" aria-hidden="true"><use href="#i-pages"/></svg>Blocks / sec</div><div class="hb-v" id="live-bps">—</div><div class="hb-s mono">window blocks ÷ s</div></div>
+              <div class="hb-stat"><div class="hb-k mono"><svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>Newest block</div><div class="hb-v" id="live-age">—</div><div class="hb-s mono" id="live-age-sub">ingested → now</div></div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div id="live-offline" hidden></div>
+
+      <div id="live-main" hidden>
+        <div class="live-grid">
+          <div class="live-col-main">
+            <section class="panel tape-panel" aria-label="Live block tape">
+              <div class="tape-head">
+                <div>
+                  <div class="panel-kicker">Newest first</div>
+                  <h2 class="panel-title" id="live-tape-title">Block stream</h2>
+                </div>
+                <div class="tape-head-right">
+                  <span class="pill" id="live-tape-count">—</span>
+                  <span class="pill warn" id="live-paused-pill" hidden><span class="pdot" aria-hidden="true"></span>PAUSED</span>
+                </div>
+              </div>
+              <div class="live-filters" id="live-filters" role="group" aria-label="Filter the live feed">
+                <label class="lf-field"><span class="lf-k mono">EVENT</span><select id="live-filter-event" class="mono" aria-label="Filter by event kind"></select></label>
+                <label class="lf-field"><span class="lf-k mono">SELECTOR</span><select id="live-filter-selector" class="mono" aria-label="Filter by selector"></select></label>
+                <label class="lf-field"><span class="lf-k mono">CONTRACT</span><select id="live-filter-contract" class="mono" aria-label="Filter by contract"></select></label>
+                <label class="lf-field"><span class="lf-k mono">STATUS</span><select id="live-filter-status" class="mono" aria-label="Filter by status">
+                  <option value="all">Any block</option>
+                  <option value="deep">Deep replay</option>
+                  <option value="reverts">Has reverts</option>
+                  <option value="clean">Clean txs only</option>
+                </select></label>
+                <button class="btn btn-ghost btn-sm lf-clear" id="live-filter-clear" type="button" data-action="live-filter-clear" hidden>Clear filters</button>
+              </div>
+              <div class="tape-cols mono" aria-hidden="true"><span>BLOCK · AGE</span><span>TXS</span><span>GAS USED</span><span>EVENTS &amp; ACTIVITY</span><span>REPLAY</span></div>
+              <div class="tape-list" id="live-tape" role="list"></div>
+              <div class="tape-foot mono" id="live-tape-foot"></div>
+            </section>
+          </div>
+          <aside class="live-rail" aria-label="Live rail">
+            <section class="panel rail-panel" id="live-par" aria-label="Parallelism index"></section>
+            <section class="panel rail-panel" id="live-txpanel" aria-label="Live transaction stream"></section>
+          </aside>
+        </div>
+        <div class="live-under">
+          <section class="panel rail-panel" id="live-vitals" aria-label="Live vitals"></section>
+          <section class="panel rail-panel" id="live-selectors" aria-label="Top selectors"></section>
+          <section class="panel rail-panel" id="live-contracts" aria-label="Top contracts"></section>
+          <section class="panel rail-panel" id="live-flow" aria-label="Token flow"></section>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==========================================================================================
+       03 · BLOODWORK — the contract scanner
+       ========================================================================================== -->
+  <section class="tab-panel" id="panel-bloodwork" role="tabpanel" aria-labelledby="tab-bloodwork" data-panel="bloodwork" hidden>
+    <div class="wrap">
+      <header class="page-head bw-heading">
+        <div>
+          <h1 class="display display-bw">Bloodwork</h1>
+          <span>Check bytecode, transactions and contracts for Monad compatibility.</span>
+        </div>
+        <aside class="bw-audit" aria-label="Security review">
+          <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2.5 20 6v5.2c0 5.1-3.3 8.4-8 10.3-4.7-1.9-8-5.2-8-10.3V6zM8 12h2l1.5-4 2 7 1.3-3H16"/></svg>
+          <div><strong>Preparing for a security audit?</strong><span>Pair Ultrafuzz’s automated review with an independent audit.</span></div>
+          <a href="https://github.com/monad-developers/ultrafuzz" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Open Ultrafuzz on GitHub in a new tab">Ultrafuzz <svg class="ic" aria-hidden="true"><use href="#i-diagonal"/></svg></a>
+        </aside>
+      </header>
+
+      <div class="console panel bw-console">
+        <form id="bw-form" class="console-form" novalidate>
+          <div class="bw-mode-row">
+            <div class="seg bw-mode" id="bw-mode" role="group" aria-label="Scan mode">
+              <button type="button" class="seg-btn active" data-bw-mode="code" aria-pressed="true">Bytecode</button>
+              <button type="button" class="seg-btn" data-bw-mode="tx" aria-pressed="false">Transaction</button>
+              <button type="button" class="seg-btn" data-bw-mode="address" aria-pressed="false">Address</button>
+            </div>
+            <span class="term-right mono" id="bw-engine">Checking engine…</span><span id="bw-engine-note" class="sr-only"></span>
+          </div>
+          <div class="search-row">
+            <label class="sr-only" for="bw-input" id="bw-input-label">Runtime bytecode</label>
+            <div class="field field-main"><svg class="ic field-prefix" aria-hidden="true"><use href="#i-search"/></svg><input id="bw-input" aria-describedby="bw-hint bw-kind-copy" class="mono" type="text" autocomplete="off" spellcheck="false" placeholder="0x… runtime bytecode (hex)"></div>
+            <div class="field bw-spec-field" id="bw-spec-field"><label class="sr-only" for="bw-spec">Target spec</label><span class="field-label mono" aria-hidden="true">Spec</span>
+              <select id="bw-spec" class="mono" aria-label="Target spec">
+                <option value="monad">monad</option>
+                <option value="cancun">cancun</option>
+                <option value="constantinople">constantinople</option>
+                <option value="frontier">frontier</option>
+              </select>
+            </div>
+            <button class="btn btn-primary" id="bw-submit" type="submit"><span class="btn-label">Scan</span><span class="btn-arrow" aria-hidden="true">→</span></button>
+          </div>
+          <div class="bw-choice" id="bw-choice" hidden>
+            <div id="bw-kind-copy" role="status">
+              <strong id="bw-kind-title"></strong>
+              <span id="bw-kind-hint"></span>
+            </div>
+            <div class="bw-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="bw-use-raw">Scan as bytecode</button>
+              <button type="button" class="btn btn-primary btn-sm" id="bw-switch"></button>
+            </div>
+          </div>
+          <div class="search-sub">
+            <div class="field field-sub bw-rpc-field" id="bw-rpc-field" hidden><span class="field-label mono" aria-hidden="true">RPC</span><input id="bw-rpc" class="mono" type="url" autocomplete="off" spellcheck="false" placeholder="Optional endpoint override"></div>
+            <span class="search-hint mono" id="bw-hint">static disassembly · 14 rules · no network needed with offline wasm</span>
+          </div>
+        </form>
+        <div class="fixture-bar bw-presets-bar" id="bw-presets" aria-label="Bloodwork presets"></div>
+      </div>
+
+      <div id="bw-comparison" hidden aria-live="polite"></div>
+      <div id="bw-status" class="status-region" aria-live="polite"></div>
+      <div id="bw-result" class="result-region" hidden></div>
+      <aside class="bw-key" aria-label="Reading the compatibility score">
+        <div>
+          <h2>How to read the score</h2>
+          <p>Each finding takes points off 100. A clean scan still needs an independent security review.</p>
+        </div>
+        <ul aria-label="Points deducted per finding">
+          <li>Bleed <b>−15</b></li>
+          <li>Warn <b>−5</b></li>
+          <li>Info <b>−1</b></li>
+        </ul>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ==========================================================================================
+       04 · TRACE
+       ========================================================================================== -->
+  <section class="tab-panel" id="panel-trace" role="tabpanel" aria-labelledby="tab-trace" data-panel="trace" hidden>
+    <div class="wrap">
+      <header class="page-head">
+        <h1 class="display display-trace">Transaction trace</h1>
+        <p>Replay a transaction and inspect call frames, decoded logs and opcode costs.</p>
+      </header>
+
+      <div class="console panel">
+        <form id="trace-form" class="console-form" novalidate>
+          <label class="sr-only" for="trace-tx">Transaction hash</label>
+          <div class="field field-main"><svg class="ic field-prefix" aria-hidden="true"><use href="#i-search"/></svg><input id="trace-tx" class="mono" type="text" inputmode="text" autocomplete="off" spellcheck="false" placeholder="0x… paste a 32-byte transaction hash"></div>
+          <label class="sr-only" for="trace-rpc">RPC override</label>
+          <div class="field field-sub"><span class="field-label mono" aria-hidden="true">RPC</span><input id="trace-rpc" class="mono" type="url" autocomplete="off" spellcheck="false" placeholder="Optional endpoint"></div>
+          <button class="btn btn-primary" id="trace-submit" type="submit"><span class="btn-label">Trace transaction</span><span class="btn-arrow" aria-hidden="true">→</span></button>
+        </form>
+        <div class="fixture-bar" id="trace-fixtures" aria-label="Saved trace fixtures"></div>
+      </div>
+
+      <div id="trace-status" class="status-region" aria-live="polite"></div>
+      <div id="trace-result" class="result-region" hidden></div>
+      <section class="panel recent-inputs" id="trace-recent" hidden></section>
+    </div>
+  </section>
+
+  <!-- ==========================================================================================
+       05 · BLOCK
+       ========================================================================================== -->
+  <section class="tab-panel" id="panel-block" role="tabpanel" aria-labelledby="tab-block" data-panel="block" hidden>
+    <div class="wrap">
+      <header class="page-head">
+        <h1 class="display display-block">Block replay</h1>
+        <p>Compare receipts, explore parallel execution and inspect storage conflicts.</p>
+      </header>
+
+      <div class="console panel">
+        <form id="block-form" class="console-form" novalidate>
+          <div class="search-row">
+            <label class="sr-only" for="block-id">Block id</label>
+            <div class="field field-main"><svg class="ic field-prefix" aria-hidden="true"><use href="#i-search"/></svg><input id="block-id" class="mono" type="text" autocomplete="off" spellcheck="false" placeholder="block number · 0x hash · latest"></div>
+            <div class="field field-mini"><label class="sr-only" for="block-max">Max txs</label><span class="field-label mono" aria-hidden="true">Max txs</span><input id="block-max" class="mono" type="text" inputmode="numeric" autocomplete="off" placeholder="all"></div>
+            <button class="btn btn-primary" id="block-submit" type="submit"><span class="btn-label">Replay block</span><span class="btn-arrow" aria-hidden="true">→</span></button>
+          </div>
+          <div class="search-sub">
+            <label class="sr-only" for="block-rpc">RPC override</label>
+            <div class="field field-sub"><span class="field-label mono" aria-hidden="true">RPC</span><input id="block-rpc" class="mono" type="url" autocomplete="off" spellcheck="false" placeholder="Optional endpoint override"></div>
+
+          </div>
+        </form>
+        <div class="fixture-bar fixture-bar-block" id="block-presets" aria-label="Saved block presets"></div>
+      </div>
+
+      <div id="block-status" class="status-region" aria-live="polite"></div>
+      <div id="block-result" class="result-region" hidden></div>
+      <section class="panel recent-inputs" id="block-recent" hidden></section>
+    </div>
+  </section>
+
+  <!-- ==========================================================================================
+       06 · PAGES
+       ========================================================================================== -->
+  <section class="tab-panel" id="panel-pages" role="tabpanel" aria-labelledby="tab-pages" data-panel="pages" hidden>
+    <div class="wrap">
+      <header class="page-head">
+        <h1 class="display display-pages">Storage pages</h1>
+        <p>Map storage access to 128-slot MIP-8 pages and estimate gas savings.</p>
+      </header>
+
+      <div class="console panel">
+        <form id="pages-form" class="console-form" novalidate>
+          <div class="search-row">
+            <label class="sr-only" for="pages-tx">Transaction hash</label>
+            <div class="field field-main"><svg class="ic field-prefix" aria-hidden="true"><use href="#i-search"/></svg><input id="pages-tx" class="mono" type="text" inputmode="text" autocomplete="off" spellcheck="false" placeholder="0x… paste a 32-byte transaction hash"></div>
+            <button class="btn btn-primary" id="pages-submit" type="submit"><span class="btn-label">Map pages</span><span class="btn-arrow" aria-hidden="true">→</span></button>
+          </div>
+          <div class="search-sub">
+            <label class="sr-only" for="pages-rpc">RPC override</label>
+            <div class="field field-sub"><span class="field-label mono" aria-hidden="true">RPC</span><input id="pages-rpc" class="mono" type="url" autocomplete="off" spellcheck="false" placeholder="Optional endpoint override"></div>
+
+          </div>
+        </form>
+        <div class="fixture-bar" id="pages-fixtures" aria-label="Saved pages fixtures"></div>
+      </div>
+
+      <div id="pages-status" class="status-region" aria-live="polite"></div>
+      <div id="pages-result" class="result-region" hidden></div>
+      <section class="panel recent-inputs" id="pages-recent" hidden></section>
+    </div>
+  </section>
+
+  <!-- ==========================================================================================
+       07 · LAB
+       ========================================================================================== -->
+  <section class="tab-panel" id="panel-lab" role="tabpanel" aria-labelledby="tab-lab" data-panel="lab" hidden>
+    <div class="wrap">
+      <header class="page-head">
+        <h1 class="display display-lab">Bytecode lab</h1>
+        <p>Run bytecode locally in WebAssembly and compare Monad with Cancun.</p>
+      </header>
+
+      <div class="lab-grid">
+        <div class="panel lab-editor">
+          <div class="term-bar"><svg class="ic" aria-hidden="true"><use href="#i-lab"/></svg><span class="term-ttl">Local WebAssembly</span><span class="term-right mono" id="lab-wasm-meta">loading wasm…</span></div>
+          <div class="lab-editor-body">
+            <div class="lab-presets-label">Experiments <span>Choose one to run it</span></div>
+            <div class="chip-row" id="lab-presets" role="group" aria-label="Lab presets"></div>
+            <p class="lab-note" id="lab-preset-note">Paste your own bytecode below to run a custom experiment.</p>
+
+            <div class="lab-field">
+              <label class="mono micro" for="lab-code">BYTECODE</label>
+              <textarea id="lab-code" class="mono lab-code" rows="2" spellcheck="false" autocomplete="off" placeholder="0x600054…"></textarea>
+            </div>
+            <div class="lab-row2">
+              <div class="lab-field">
+                <label class="mono micro" for="lab-calldata">CALLDATA</label>
+                <input id="lab-calldata" class="mono" type="text" spellcheck="false" autocomplete="off" placeholder="0x">
+              </div>
+              <div class="lab-field lab-gas-field">
+                <label class="mono micro" for="lab-gas">GAS</label>
+                <input id="lab-gas" class="mono" type="text" spellcheck="false" autocomplete="off" value="1000000">
+              </div>
+            </div>
+
+            <div class="lab-controls">
+              <div class="lab-control">
+                <span class="mono micro">SPEC</span>
+                <div class="seg" id="lab-spec" role="group" aria-label="Spec">
+                  <button type="button" class="seg-btn active" data-spec="monad" aria-pressed="true">MONAD</button>
+                  <button type="button" class="seg-btn" data-spec="cancun" aria-pressed="false">CANCUN</button>
+                </div>
+              </div>
+              <label class="check"><input type="checkbox" id="lab-compare"><span>Compare both</span></label>
+              <label class="check"><input type="checkbox" id="lab-trace"><span>Opcode trace</span></label>
+            </div>
+
+            <div class="advanced-inputs"><details class="lab-adv" id="lab-details-storage">
+              <summary class="mono micro">STORAGE JSON</summary>
+              <textarea id="lab-storage" class="mono" aria-label="Storage JSON" rows="3" spellcheck="false" placeholder='{ "0x0": "0x2a" }'></textarea>
+            </details>
+            <details class="lab-adv" id="lab-details-accounts">
+              <summary class="mono micro">ACCOUNTS JSON</summary>
+              <textarea id="lab-accounts" class="mono" aria-label="Accounts JSON" rows="3" spellcheck="false" placeholder='[{ "address": "0x…", "balance": "0x…" }]'></textarea>
+            </details>
+            <details class="lab-adv" id="lab-details-tx">
+              <summary class="mono micro">TX JSON</summary>
+              <textarea id="lab-tx" class="mono" aria-label="Transaction JSON" rows="3" spellcheck="false" placeholder='{ "from": "0x…", "to": "0x…", "gas": 100000 }'></textarea>
+            </details>
+
+            </div>
+            <div class="form-error" id="lab-form-error" role="alert" hidden></div>
+            <div class="lab-actions">
+              <button type="button" class="btn btn-primary" id="lab-run"><span class="btn-label">Run bytecode</span><span class="btn-arrow" aria-hidden="true">→</span></button>
+              <button type="button" class="btn btn-ghost" id="lab-reset">Reset</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="lab-stage">
+          <div id="lab-empty" class="lab-empty panel">
+            <div class="lab-empty-copy">
+              <div class="micro red">LOCAL EXECUTION</div>
+              <h2 class="h2">Pick a preset. Compare the results.</h2>
+              <p class="body-copy">Run on one spec or select both to compare gas costs, outputs and opcode traces. Your inputs stay in this tab.</p>
+              <div class="lab-sample">
+                <h3>Try the CLZ instruction</h3>
+                <p>Watch Monad count leading zeros and see where Cancun stops on the same bytecode.</p>
+                <button type="button" class="btn btn-ghost" data-action="goto-lab" data-preset="clz" data-compare="1" data-trace="1">
+                  <svg class="ic" aria-hidden="true"><use href="#i-play"/></svg>Run comparison
+                </button>
+              </div>
+            </div>
+          </div>
+          <div id="lab-verdict" class="lab-verdict" role="status"></div>
+          <div id="lab-delta"></div>
+          <div id="lab-cards" class="lab-cards"></div>
+        </div>
+      </div>
+
+      <div id="lab-trace-panel" class="lab-trace-wrap"></div>
+    </div>
+  </section>
+
+  <!-- ==========================================================================================
+       08 · RECEIPTS
+       ========================================================================================== -->
+  <section class="tab-panel" id="panel-receipts" role="tabpanel" aria-labelledby="tab-receipts" data-panel="receipts" hidden>
+    <div class="wrap">
+      <header class="page-head">
+        <h1 class="display display-receipts">Receipts</h1>
+        <p>Explore test results, mainnet replays and benchmarks from the saved build.</p>
+      </header>
+      <div id="receipts-status" class="status-region" aria-live="polite"></div>
+      <div id="receipts-body" class="receipts-body"></div>
+    </div>
+  </section>
+
+</main>
+
+<dialog id="pulse" aria-labelledby="pulse-title">
+  <header class="np-header">
+    <span id="np-wordmark"></span><h1 id="pulse-title">Network pulse</h1>
+    <span class="np-network"></span>
+    <span id="np-state"></span>
+    <button type="button" id="np-hold" aria-pressed="false" title="Pause visualization"><svg class="ic" aria-hidden="true"><use href="#i-pause"/></svg><span>Pause</span></button>
+    <button type="button" id="np-screen" aria-label="Enter fullscreen" title="Enter fullscreen"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg></button>
+    <button type="button" id="np-close" aria-label="Close network pulse" title="Close (Esc)"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </header>
+  <div class="np-stage">
+    <div class="np-orbit">
+      <canvas id="np-canvas" tabindex="0" role="img" aria-label="Transactions between addresses. Drag or use arrow keys to rotate. Positions are based on addresses and have no geographic meaning."></canvas>
+      <span id="np-empty" hidden>Waiting for transactions…</span>
+      <span class="np-hint"><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg>Drag to rotate <i></i> Address map</span>
+    </div>
+    <section class="np-readout" aria-label="Network metrics">
+      <div><span>Block height</span><strong id="np-head">—</strong></div>
+      <div><span>Transactions / sec</span><strong id="np-rate">—</strong></div>
+      <div><span>Gas / sec</span><strong id="np-gas">—</strong></div>
+      <div class="np-period" id="np-period"></div>
+    </section>
+    <section class="np-filter" aria-label="Filter transactions">
+      <div class="np-label">Visible activity</div><div id="np-kinds"></div>
+    </section>
+    <section class="np-flow" aria-labelledby="np-list-title">
+      <header><svg class="ic" aria-hidden="true"><use href="#i-live"/></svg><h2 id="np-list-title">Transaction flow</h2><span id="np-count"></span></header>
+      <div id="np-list"></div>
+      <div id="np-tip">Select a transaction to inspect</div>
+      <div id="np-detail" hidden></div>
+    </section>
+  </div>
+  <section class="np-history" aria-label="Transaction count per block">
+    <header><b>Block activity</b><span id="np-window"></span><span id="np-hover">Select a block to inspect</span></header>
+    <div id="np-strip"></div>
+    <footer><span id="np-legend"></span><span class="np-signature">Written in <b>Blood</b><i></i><img src="emonad.svg" width="17" height="20" alt="">Emonad Foundation</span></footer>
+  </section>
+</dialog>
+
+<footer class="footer">
+  <div class="footer-inner">
+    <div>written in <b>Blood</b> by the <b>$EMO</b> / Emonad Foundation — <span class="mono">@emonadmeme</span></div>
+    <div class="footer-cmds">Local workspace · Pre-alpha · Simulation and analysis only</div>
+  </div>
+</footer>
+
+<!-- command palette -->
+<div class="overlay" id="palette" hidden>
+  <div class="palette panel" role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="palette-input-row">
+      <span class="mono red" aria-hidden="true">›</span>
+      <input id="palette-input" class="mono" type="text" placeholder="Search tools, blocks, transactions and examples…" autocomplete="off" spellcheck="false" aria-label="Search commands" aria-controls="palette-list">
+      <kbd>ESC</kbd>
+    </div>
+    <div id="palette-list" class="palette-list" role="listbox" aria-label="Commands"></div>
+    <div class="palette-foot mono"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>Enter</kbd> run</span><span><kbd>Esc</kbd> close</span></div>
+  </div>
+</div>
+
+<!-- tx detail modal -->
+<div class="overlay" id="tx-modal" hidden>
+  <div class="modal panel" role="dialog" aria-modal="true" aria-labelledby="tx-modal-title">
+    <button class="modal-x" type="button" data-action="modal-close" aria-label="Close transaction dialog">×</button>
+    <div id="tx-modal-body"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

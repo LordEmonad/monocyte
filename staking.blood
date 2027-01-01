@@ -1,0 +1,853 @@
+namespace monocyte
+
+// Monad staking precompile (`0x1000`) dispatch, backed by the transaction world state.
+//
+// Monad stores staking state in the EVM storage of `0x1000`; `debug_traceTransaction`
+// prestate includes the slots each transaction reads. We implement every read-only
+// view method from monad-revm `staking/` (`getEpoch`, `getProposerValId`,
+// `getValidator`, `getDelegator`, `getWithdrawalRequest`, the three validator-set
+// getters, `getDelegations`, `getDelegators`) with their exact gas/ABI/storage
+// layout rules, and route every other selector (writes, syscalls, unknowns) through
+// the canonical `method not supported` fallback so a call never silently succeeds
+// with empty data or burns gas as a generic error.
+
+/// Staking gas costs (monad-revm `staking::abi::gas`).
+pub const STAKING_GAS_GET_EPOCH: u64 = 200
+pub const STAKING_GAS_GET_PROPOSER_VAL_ID: u64 = 100
+pub const STAKING_GAS_GET_VALIDATOR: u64 = 97_200
+pub const STAKING_GAS_GET_DELEGATOR: u64 = 184_900
+pub const STAKING_GAS_GET_WITHDRAWAL_REQUEST: u64 = 24_300
+pub const STAKING_GAS_GET_CONSENSUS_VALIDATOR_SET: u64 = 814_000
+pub const STAKING_GAS_GET_SNAPSHOT_VALIDATOR_SET: u64 = 814_000
+pub const STAKING_GAS_GET_EXECUTION_VALIDATOR_SET: u64 = 814_000
+pub const STAKING_GAS_GET_DELEGATIONS: u64 = 814_000
+pub const STAKING_GAS_GET_DELEGATORS: u64 = 814_000
+pub const STAKING_GAS_FALLBACK: u64 = 40_000
+
+/// `getEpoch()` selector.
+const STAKING_SEL_GET_EPOCH: [u8; 4] = [0x75u8, 0x79u8, 0x91u8, 0xa8u8]
+/// `getProposerValId()` selector.
+const STAKING_SEL_GET_PROPOSER_VAL_ID: [u8; 4] = [0xfbu8, 0xacu8, 0xb0u8, 0xbeu8]
+/// `getValidator(uint64)` selector.
+const STAKING_SEL_GET_VALIDATOR: [u8; 4] = [0x2bu8, 0x6du8, 0x63u8, 0x9au8]
+/// `getDelegator(uint64,address)` selector.
+const STAKING_SEL_GET_DELEGATOR: [u8; 4] = [0x57u8, 0x3cu8, 0x1cu8, 0xe0u8]
+/// `getWithdrawalRequest(uint64,address,uint8)` selector.
+const STAKING_SEL_GET_WITHDRAWAL_REQUEST: [u8; 4] = [0x56u8, 0xfau8, 0x20u8, 0x45u8]
+/// `getConsensusValidatorSet(uint32)` selector.
+const STAKING_SEL_GET_CONSENSUS_VALIDATOR_SET: [u8; 4] = [0xfbu8, 0x29u8, 0xb7u8, 0x29u8]
+/// `getSnapshotValidatorSet(uint32)` selector.
+const STAKING_SEL_GET_SNAPSHOT_VALIDATOR_SET: [u8; 4] = [0xdeu8, 0x66u8, 0xa3u8, 0x68u8]
+/// `getExecutionValidatorSet(uint32)` selector.
+const STAKING_SEL_GET_EXECUTION_VALIDATOR_SET: [u8; 4] = [0x7cu8, 0xb0u8, 0x74u8, 0xdfu8]
+/// `getDelegations(address,uint64)` selector.
+const STAKING_SEL_GET_DELEGATIONS: [u8; 4] = [0x4fu8, 0xd6u8, 0x60u8, 0x50u8]
+/// `getDelegators(uint64,address)` selector.
+const STAKING_SEL_GET_DELEGATORS: [u8; 4] = [0xa0u8, 0x84u8, 0x3au8, 0x26u8]
+
+// Storage namespaces (monad-revm `staking::storage`).
+const STAKING_NS_VALSET_EXECUTION: u8 = 0x01u8
+const STAKING_NS_VALSET_CONSENSUS: u8 = 0x02u8
+const STAKING_NS_VALSET_SNAPSHOT: u8 = 0x03u8
+const STAKING_NS_CONSENSUS_STAKE: u8 = 0x04u8
+const STAKING_NS_SNAPSHOT_STAKE: u8 = 0x05u8
+const STAKING_NS_VAL_EXECUTION: u8 = 0x09u8
+const STAKING_NS_DELEGATOR: u8 = 0x0bu8
+const STAKING_NS_WITHDRAWAL_REQUEST: u8 = 0x0cu8
+
+const STAKING_VALSET_PAGE: u64 = 100
+const STAKING_LINKED_LIST_PAGE: u64 = 50
+
+const STAKING_SENTINEL_ADDRESS: Address = Address {
+    hi: 0xFFFF_FFFFu32,
+    mid: 0xFFFF_FFFF_FFFF_FFFFu64,
+    lo: 0xFFFF_FFFF_FFFF_FFFFu64,
+}
+
+/// Result of invoking the staking precompile (mirrors the `0x1001` outcome style).
+pub enum StakingPrecompileOutcome {
+    Ok { gas_used: u64, output: Vec<u8> },
+    OutOfGas,
+    Revert { output: Vec<u8> },
+}
+
+/// Decoded delegator linked-list node (storage slots 6-7).
+@derive(Copy)
+priv struct StakingListNode {
+    inext: u64,
+    iprev: u64,
+    anext: Address,
+    aprev: Address,
+}
+
+@inline
+pub fn is_staking_precompile(addr: Address) -> bool {
+    addr.hi == 0u32 && addr.mid == 0 && addr.lo == 4096
+}
+
+priv fn staking_ascii(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    out.push_bytes(raw)
+    out
+}
+
+priv fn staking_fallback(gas_limit: u64) -> StakingPrecompileOutcome {
+    if gas_limit < STAKING_GAS_FALLBACK {
+        return .OutOfGas
+    }
+    return .Revert { output: staking_ascii("method not supported") }
+}
+
+// =============================================================================
+// Storage key layout
+// =============================================================================
+
+// Key format `namespace(1) || val_id(8) || padding(23)`, slot added to LSB.
+priv fn staking_key_u64(ns: u8, id: u64, slot: u8) -> blood_u256.U256 {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = ns
+    for i in 0..8 {
+        key[1 + i] = ((id >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    key[31] = slot
+    blood_u256.U256.from_be_bytes(key) ?? blood_u256.ZERO
+}
+
+// Key format `namespace(1) || val_id(8) || address(20) || padding(3)`, slot added to LSB.
+priv fn staking_key_delegator(val_id: u64, addr: Address, slot: u8) -> blood_u256.U256 {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = STAKING_NS_DELEGATOR
+    for i in 0..8 {
+        key[1 + i] = ((val_id >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    let ab: [u8; 20] = addr.to_bytes()
+    for i in 0..20 {
+        key[9 + i] = ab[i]
+    }
+    key[31] = slot
+    blood_u256.U256.from_be_bytes(key) ?? blood_u256.ZERO
+}
+
+// Key format `namespace(1) || val_id(8) || address(20) || withdraw_id(1) || padding(2)`, slot added to LSB.
+priv fn staking_key_withdrawal(
+    val_id: u64,
+    addr: Address,
+    withdraw_id: u8,
+    slot: u8,
+) -> blood_u256.U256 {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = STAKING_NS_WITHDRAWAL_REQUEST
+    for i in 0..8 {
+        key[1 + i] = ((val_id >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    let ab: [u8; 20] = addr.to_bytes()
+    for i in 0..20 {
+        key[9 + i] = ab[i]
+    }
+    key[29] = withdraw_id
+    key[31] = slot
+    blood_u256.U256.from_be_bytes(key) ?? blood_u256.ZERO
+}
+
+// Validator-set storage array: `base_ns || 0...0 || index(8)` (index 0 = length).
+priv fn staking_key_valset(base_ns: u8, index: u64) -> blood_u256.U256 {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = base_ns
+    for i in 0..8 {
+        key[24 + i] = ((index >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    blood_u256.U256.from_be_bytes(key) ?? blood_u256.ZERO
+}
+
+// =============================================================================
+// Input decoding (dirty high bits ignored, low bytes used; exact fixed size)
+// =============================================================================
+
+priv fn staking_arg_u64(input: [u8], word_off: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 {
+        out = (out << 8) | input[word_off + 24 + i].to_u64()
+    }
+    out
+}
+
+priv fn staking_arg_u32(input: [u8], word_off: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..4 {
+        out = (out << 8) | input[word_off + 28 + i].to_u64()
+    }
+    out
+}
+
+priv fn staking_arg_addr(input: [u8], word_off: u64) -> Address {
+    let b: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        b[i] = input[word_off + 12 + i]
+    }
+    Address.from_bytes20(b)
+}
+
+// =============================================================================
+// Storage decoding / ABI encoding helpers
+// =============================================================================
+
+// Reads a big-endian u64 from bytes `off..off+8` of a 32-byte word.
+priv fn staking_word_be_u64(raw: [u8; 32], off: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 {
+        out = (out << 8) | raw[off + i].to_u64()
+    }
+    out
+}
+
+// ABI-encodes a uint256 into word `word_idx` of `out`.
+priv fn staking_put_u256(mut out: Vec<u8>, word_idx: u64, v: blood_u256.U256) {
+    let raw: [u8; 32] = v.to_be_bytes()
+    let base: u64 = word_idx * 32
+    for i in 0..32 {
+        out[base + i] = raw[i]
+    }
+}
+
+// ABI-encodes a uint64 / uint32 / bool (right-aligned) into word `word_idx`.
+priv fn staking_put_u64(mut out: Vec<u8>, word_idx: u64, v: u64) {
+    let base: u64 = word_idx * 32
+    for i in 0..8 {
+        out[base + 24 + i] = ((v >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn staking_put_bool(mut out: Vec<u8>, word_idx: u64, b: bool) {
+    if b {
+        out[word_idx * 32 + 31] = 1u8
+    }
+}
+
+// ABI-encodes an address (right-aligned 20 bytes) into word `word_idx`.
+priv fn staking_put_addr(mut out: Vec<u8>, word_idx: u64, a: Address) {
+    let raw: [u8; 20] = a.to_bytes()
+    let base: u64 = word_idx * 32
+    for i in 0..20 {
+        out[base + 12 + i] = raw[i]
+    }
+}
+
+priv fn staking_read_node(
+    mut state: WorldState,
+    val_id: u64,
+    delegator: Address,
+) -> StakingListNode {
+    let slot6: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_delegator(val_id, delegator, 6u8),
+    ).to_be_bytes()
+    let slot7: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_delegator(val_id, delegator, 7u8),
+    ).to_be_bytes()
+    // Slot 6: [inext: u64 (8B)] [iprev: u64 (8B)] [anext bytes 0..16 (16B)]
+    // Slot 7: [anext bytes 16..20 (4B)] [aprev: address (20B)] [padding (8B)]
+    let inext: u64 = staking_word_be_u64(slot6, 0)
+    let iprev: u64 = staking_word_be_u64(slot6, 8)
+    let anext_bytes: [u8; 20] = [0u8; 20]
+    for i in 0..16 {
+        anext_bytes[i] = slot6[16 + i]
+    }
+    for i in 0..4 {
+        anext_bytes[16 + i] = slot7[i]
+    }
+    let aprev_bytes: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        aprev_bytes[i] = slot7[4 + i]
+    }
+    StakingListNode {
+        inext,
+        iprev,
+        anext: Address.from_bytes20(anext_bytes),
+        aprev: Address.from_bytes20(aprev_bytes),
+    }
+}
+
+// =============================================================================
+// Handlers
+// =============================================================================
+
+priv fn staking_h_get_epoch(
+    mut state: WorldState,
+    value: blood_u256.U256,
+    gas_limit: u64,
+) -> StakingPrecompileOutcome {
+    if !value.is_zero() {
+        return .Revert { output: staking_ascii("value non-zero") }
+    }
+    if gas_limit < STAKING_GAS_GET_EPOCH {
+        return .OutOfGas
+    }
+    // Global slot 1 = epoch (u64 left-aligned), slot 2 = in-boundary flag.
+    let epoch_raw: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        blood_u256.U256.from_u64(1),
+    ).to_be_bytes()
+    let in_boundary: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        blood_u256.U256.from_u64(2),
+    )
+    let out: Vec<u8> = Vec.filled<u8>(64, 0u8)
+    // ABI uint64 right-aligns the big-endian value in the low 8 bytes of the word.
+    for i in 0..8 {
+        out[24 + i] = epoch_raw[i]
+    }
+    if !in_boundary.is_zero() {
+        out[63] = 1u8
+    }
+    return .Ok { gas_used: STAKING_GAS_GET_EPOCH, output: move out }
+}
+
+priv fn staking_h_get_proposer_val_id(
+    mut state: WorldState,
+    value: blood_u256.U256,
+    gas_limit: u64,
+) -> StakingPrecompileOutcome {
+    if !value.is_zero() {
+        return .Revert { output: staking_ascii("value non-zero") }
+    }
+    if gas_limit < STAKING_GAS_GET_PROPOSER_VAL_ID {
+        return .OutOfGas
+    }
+    // Global slot 4 = current block proposer validator id (u64 left-aligned).
+    let raw: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        blood_u256.U256.from_u64(4),
+    ).to_be_bytes()
+    let out: Vec<u8> = Vec.filled<u8>(32, 0u8)
+    for i in 0..8 {
+        out[24 + i] = raw[i]
+    }
+    return .Ok { gas_used: STAKING_GAS_GET_PROPOSER_VAL_ID, output: move out }
+}
+
+// getValidator(uint64) => (address authAddress, uint64 flags, uint256 stake,
+//   uint256 accRewardPerToken, uint256 commission, uint256 unclaimedRewards,
+//   uint256 consensusStake, uint256 consensusCommission,
+//   uint256 snapshotStake, uint256 snapshotCommission,
+//   bytes secpPubkey, bytes blsPubkey)
+priv fn staking_h_get_validator(
+    mut state: WorldState,
+    input: [u8],
+    value: blood_u256.U256,
+    gas_limit: u64,
+) -> StakingPrecompileOutcome {
+    if !value.is_zero() {
+        return .Revert { output: staking_ascii("value non-zero") }
+    }
+    if gas_limit < STAKING_GAS_GET_VALIDATOR {
+        return .OutOfGas
+    }
+    let data_len: u64 = input.len() - 4
+    if data_len < 32 {
+        return .Revert { output: staking_ascii("input too short") }
+    }
+    if data_len > 32 {
+        return .Revert { output: staking_ascii("invalid input") }
+    }
+    let val_id: u64 = staking_arg_u64(input, 4)
+
+    // ValExecution 8 slots (namespace 0x09).
+    let stake: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_VAL_EXECUTION, val_id, 0u8),
+    )
+    let acc_reward: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_VAL_EXECUTION, val_id, 1u8),
+    )
+    let commission: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_VAL_EXECUTION, val_id, 2u8),
+    )
+    let k0: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_VAL_EXECUTION, val_id, 3u8),
+    ).to_be_bytes()
+    let k1: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_VAL_EXECUTION, val_id, 4u8),
+    ).to_be_bytes()
+    let k2: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_VAL_EXECUTION, val_id, 5u8),
+    ).to_be_bytes()
+    let af: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_VAL_EXECUTION, val_id, 6u8),
+    ).to_be_bytes()
+    let unclaimed: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_VAL_EXECUTION, val_id, 7u8),
+    )
+    let consensus_stake: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_CONSENSUS_STAKE, val_id, 0u8),
+    )
+    let consensus_commission: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_CONSENSUS_STAKE, val_id, 1u8),
+    )
+    let snapshot_stake: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_SNAPSHOT_STAKE, val_id, 0u8),
+    )
+    let snapshot_commission: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_u64(STAKING_NS_SNAPSHOT_STAKE, val_id, 1u8),
+    )
+
+    let auth_bytes: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        auth_bytes[i] = af[i]
+    }
+    let auth: Address = Address.from_bytes20(auth_bytes)
+    let flags: u64 = staking_word_be_u64(af, 20)
+
+    // Head: 10 static words + 2 dynamic-bytes offsets = 12 words (384 bytes).
+    // Tail: secp bytes 33 (len word + 2 data words = 96) at 384,
+    //       bls bytes 48 (len word + 2 data words = 96) at 480. Total 576.
+    let out: Vec<u8> = Vec.filled<u8>(576, 0u8)
+    staking_put_addr(mut out, 0, auth)
+    staking_put_u64(mut out, 1, flags)
+    staking_put_u256(mut out, 2, stake)
+    staking_put_u256(mut out, 3, acc_reward)
+    staking_put_u256(mut out, 4, commission)
+    staking_put_u256(mut out, 5, unclaimed)
+    staking_put_u256(mut out, 6, consensus_stake)
+    staking_put_u256(mut out, 7, consensus_commission)
+    staking_put_u256(mut out, 8, snapshot_stake)
+    staking_put_u256(mut out, 9, snapshot_commission)
+    staking_put_u64(mut out, 10, 384u64)
+    staking_put_u64(mut out, 11, 480u64)
+    staking_put_u64(mut out, 12, 33u64)
+    // keys_concat (96B) = secp[0..33] + bls[33..81]
+    for i in 0..32 {
+        out[416 + i] = k0[i]
+    }
+    out[448] = k1[0]
+    for i in 0..31 {
+        out[512 + i] = k1[1 + i]
+    }
+    for i in 0..17 {
+        out[543 + i] = k2[i]
+    }
+    staking_put_u64(mut out, 15, 48u64)
+    return .Ok { gas_used: STAKING_GAS_GET_VALIDATOR, output: move out }
+}
+
+// getDelegator(uint64,address) => (uint256 stake, uint256 accRewardPerToken,
+//   uint256 unclaimedRewards, uint256 deltaStake, uint256 nextDeltaStake,
+//   uint64 deltaEpoch, uint64 nextDeltaEpoch)
+priv fn staking_h_get_delegator(
+    mut state: WorldState,
+    input: [u8],
+    value: blood_u256.U256,
+    gas_limit: u64,
+) -> StakingPrecompileOutcome {
+    if !value.is_zero() {
+        return .Revert { output: staking_ascii("value non-zero") }
+    }
+    if gas_limit < STAKING_GAS_GET_DELEGATOR {
+        return .OutOfGas
+    }
+    let data_len: u64 = input.len() - 4
+    if data_len < 64 {
+        return .Revert { output: staking_ascii("input too short") }
+    }
+    if data_len > 64 {
+        return .Revert { output: staking_ascii("invalid input") }
+    }
+    let val_id: u64 = staking_arg_u64(input, 4)
+    let delegator: Address = staking_arg_addr(input, 36)
+
+    let stake: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_delegator(val_id, delegator, 0u8),
+    )
+    let acc_reward: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_delegator(val_id, delegator, 1u8),
+    )
+    let rewards: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_delegator(val_id, delegator, 2u8),
+    )
+    let delta_stake: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_delegator(val_id, delegator, 3u8),
+    )
+    let next_delta_stake: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_delegator(val_id, delegator, 4u8),
+    )
+    let epochs_raw: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_delegator(val_id, delegator, 5u8),
+    ).to_be_bytes()
+    let delta_epoch: u64 = staking_word_be_u64(epochs_raw, 0)
+    let next_delta_epoch: u64 = staking_word_be_u64(epochs_raw, 8)
+
+    let out: Vec<u8> = Vec.filled<u8>(224, 0u8)
+    staking_put_u256(mut out, 0, stake)
+    staking_put_u256(mut out, 1, acc_reward)
+    staking_put_u256(mut out, 2, rewards)
+    staking_put_u256(mut out, 3, delta_stake)
+    staking_put_u256(mut out, 4, next_delta_stake)
+    staking_put_u64(mut out, 5, delta_epoch)
+    staking_put_u64(mut out, 6, next_delta_epoch)
+    return .Ok { gas_used: STAKING_GAS_GET_DELEGATOR, output: move out }
+}
+
+// getWithdrawalRequest(uint64,address,uint8) => (uint256 withdrawalAmount,
+//   uint256 accRewardPerToken, uint64 withdrawEpoch)
+priv fn staking_h_get_withdrawal_request(
+    mut state: WorldState,
+    input: [u8],
+    value: blood_u256.U256,
+    gas_limit: u64,
+) -> StakingPrecompileOutcome {
+    if !value.is_zero() {
+        return .Revert { output: staking_ascii("value non-zero") }
+    }
+    if gas_limit < STAKING_GAS_GET_WITHDRAWAL_REQUEST {
+        return .OutOfGas
+    }
+    let data_len: u64 = input.len() - 4
+    if data_len < 96 {
+        return .Revert { output: staking_ascii("input too short") }
+    }
+    if data_len > 96 {
+        return .Revert { output: staking_ascii("invalid input") }
+    }
+    let val_id: u64 = staking_arg_u64(input, 4)
+    let delegator: Address = staking_arg_addr(input, 36)
+    let withdraw_id: u8 = input[99]
+
+    let amount: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_withdrawal(val_id, delegator, withdraw_id, 0u8),
+    )
+    let accumulator: blood_u256.U256 = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_withdrawal(val_id, delegator, withdraw_id, 1u8),
+    )
+    let epoch_raw: [u8; 32] = state.sload(
+        STAKING_PRECOMPILE_ADDRESS,
+        staking_key_withdrawal(val_id, delegator, withdraw_id, 2u8),
+    ).to_be_bytes()
+    let epoch: u64 = staking_word_be_u64(epoch_raw, 0)
+
+    let out: Vec<u8> = Vec.filled<u8>(96, 0u8)
+    staking_put_u256(mut out, 0, amount)
+    staking_put_u256(mut out, 1, accumulator)
+    staking_put_u64(mut out, 2, epoch)
+    return .Ok { gas_used: STAKING_GAS_GET_WITHDRAWAL_REQUEST, output: move out }
+}
+
+// getConsensusValidatorSet / getSnapshotValidatorSet / getExecutionValidatorSet
+// (uint32 startIndex) => (bool isDone, uint32 nextIndex, uint64[] valIds)
+priv fn staking_h_get_validator_set(
+    mut state: WorldState,
+    input: [u8],
+    value: blood_u256.U256,
+    gas_limit: u64,
+    base_ns: u8,
+    gas_cost: u64,
+) -> StakingPrecompileOutcome {
+    if !value.is_zero() {
+        return .Revert { output: staking_ascii("value non-zero") }
+    }
+    if gas_limit < gas_cost {
+        return .OutOfGas
+    }
+    let data_len: u64 = input.len() - 4
+    if data_len < 32 {
+        return .Revert { output: staking_ascii("input too short") }
+    }
+    if data_len > 32 {
+        return .Revert { output: staking_ascii("invalid input") }
+    }
+    let start: u64 = staking_arg_u32(input, 4)
+    let length: u64 = staking_word_be_u64(
+        state.sload(
+            STAKING_PRECOMPILE_ADDRESS,
+            staking_key_valset(base_ns, 0u64),
+        ).to_be_bytes(),
+        0,
+    )
+    let remaining: u64 = if length > start { length - start } else { 0u64 }
+    let count: u64 = if remaining > STAKING_VALSET_PAGE { STAKING_VALSET_PAGE } else { remaining }
+    let ids: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let raw: [u8; 32] = state.sload(
+            STAKING_PRECOMPILE_ADDRESS,
+            staking_key_valset(base_ns, 1u64 + start + i),
+        ).to_be_bytes()
+        ids.push(staking_word_be_u64(raw, 0))
+    }
+    let next_index: u64 = (start + count) & 0xFFFF_FFFFu64
+    let done: bool = next_index >= length
+
+    // ABI: head (bool, uint32, offset=96), tail (len word + count words).
+    let out: Vec<u8> = Vec.filled<u8>(128 + 32 * count, 0u8)
+    staking_put_bool(mut out, 0, done)
+    staking_put_u64(mut out, 1, next_index)
+    staking_put_u64(mut out, 2, 96u64)
+    staking_put_u64(mut out, 3, count)
+    for i in 0..count {
+        staking_put_u64(mut out, 4 + i, ids[i])
+    }
+    return .Ok { gas_used: gas_cost, output: move out }
+}
+
+// getDelegations(address delegator, uint64 startValId)
+//   => (bool isDone, uint64 nextValId, uint64[] valIds)
+priv fn staking_h_get_delegations(
+    mut state: WorldState,
+    input: [u8],
+    value: blood_u256.U256,
+    gas_limit: u64,
+) -> StakingPrecompileOutcome {
+    if !value.is_zero() {
+        return .Revert { output: staking_ascii("value non-zero") }
+    }
+    if gas_limit < STAKING_GAS_GET_DELEGATIONS {
+        return .OutOfGas
+    }
+    let data_len: u64 = input.len() - 4
+    if data_len < 64 {
+        return .Revert { output: staking_ascii("input too short") }
+    }
+    if data_len > 64 {
+        return .Revert { output: staking_ascii("invalid input") }
+    }
+    let delegator: Address = staking_arg_addr(input, 4)
+    let start_val_id: u64 = staking_arg_u64(input, 36)
+
+    let ptr: u64 = if start_val_id == 0 {
+        let sentinel: StakingListNode = staking_read_node(mut state, std.u64.MAX, delegator)
+        sentinel.inext
+    } else {
+        start_val_id
+    }
+    let done: bool = true
+    let next_val_id: u64 = 0
+    let ids: Vec<u64> = Vec.with_capacity<u64>(STAKING_LINKED_LIST_PAGE)
+    if ptr == 0 {
+        // Empty list.
+    } else {
+        let first: StakingListNode = staking_read_node(mut state, ptr, delegator)
+        if first.iprev == 0 {
+            // Bogus pointer, not in list.
+            next_val_id = ptr
+        } else {
+            let current_ptr: u64 = ptr
+            let current_inext: u64 = first.inext
+            let count: u64 = 0
+            while current_ptr != 0 && count < STAKING_LINKED_LIST_PAGE {
+                ids.push(current_ptr)
+                let next: u64 = current_inext
+                count += 1
+                if next != 0 && count < STAKING_LINKED_LIST_PAGE {
+                    let next_node: StakingListNode = staking_read_node(mut state, next, delegator)
+                    current_inext = next_node.inext
+                }
+                current_ptr = next
+            }
+            next_val_id = current_ptr
+            done = current_ptr == 0
+        }
+    }
+
+    let count_out: u64 = ids.len()
+    let out: Vec<u8> = Vec.filled<u8>(128 + 32 * count_out, 0u8)
+    staking_put_bool(mut out, 0, done)
+    staking_put_u64(mut out, 1, next_val_id)
+    staking_put_u64(mut out, 2, 96u64)
+    staking_put_u64(mut out, 3, count_out)
+    for i in 0..count_out {
+        staking_put_u64(mut out, 4 + i, ids[i])
+    }
+    return .Ok { gas_used: STAKING_GAS_GET_DELEGATIONS, output: move out }
+}
+
+// getDelegators(uint64 validatorId, address startDelegator)
+//   => (bool isDone, address nextDelegator, address[] delegators)
+priv fn staking_h_get_delegators(
+    mut state: WorldState,
+    input: [u8],
+    value: blood_u256.U256,
+    gas_limit: u64,
+) -> StakingPrecompileOutcome {
+    if !value.is_zero() {
+        return .Revert { output: staking_ascii("value non-zero") }
+    }
+    if gas_limit < STAKING_GAS_GET_DELEGATORS {
+        return .OutOfGas
+    }
+    let data_len: u64 = input.len() - 4
+    if data_len < 64 {
+        return .Revert { output: staking_ascii("input too short") }
+    }
+    if data_len > 64 {
+        return .Revert { output: staking_ascii("invalid input") }
+    }
+    let val_id: u64 = staking_arg_u64(input, 4)
+    let start_delegator: Address = staking_arg_addr(input, 36)
+
+    let ptr: Address = if start_delegator.is_zero() {
+        let sentinel: StakingListNode = staking_read_node(mut state, val_id, STAKING_SENTINEL_ADDRESS)
+        sentinel.anext
+    } else {
+        start_delegator
+    }
+    let done: bool = true
+    let next_delegator: Address = ZERO_ADDRESS
+    let delegators: Vec<Address> = Vec.with_capacity<Address>(STAKING_LINKED_LIST_PAGE)
+    if ptr.is_zero() {
+        // Empty list.
+    } else {
+        let first: StakingListNode = staking_read_node(mut state, val_id, ptr)
+        if first.aprev.is_zero() {
+            // Bogus pointer, not in list.
+            next_delegator = ptr
+        } else {
+            let current_ptr: Address = ptr
+            let current_anext: Address = first.anext
+            let count: u64 = 0
+            while !current_ptr.is_zero() && count < STAKING_LINKED_LIST_PAGE {
+                delegators.push(current_ptr)
+                let next: Address = current_anext
+                count += 1
+                if !next.is_zero() && count < STAKING_LINKED_LIST_PAGE {
+                    let next_node: StakingListNode = staking_read_node(mut state, val_id, next)
+                    current_anext = next_node.anext
+                }
+                current_ptr = next
+            }
+            next_delegator = current_ptr
+            done = current_ptr.is_zero()
+        }
+    }
+
+    let count_out: u64 = delegators.len()
+    let out: Vec<u8> = Vec.filled<u8>(128 + 32 * count_out, 0u8)
+    staking_put_bool(mut out, 0, done)
+    staking_put_addr(mut out, 1, next_delegator)
+    staking_put_u64(mut out, 2, 96u64)
+    staking_put_u64(mut out, 3, count_out)
+    for i in 0..count_out {
+        staking_put_addr(mut out, 4 + i, delegators[i])
+    }
+    return .Ok { gas_used: STAKING_GAS_GET_DELEGATORS, output: move out }
+}
+
+/// Executes a direct, non-static `CALL` to the Monad staking precompile `0x1000`.
+/// `is_call_scheme` is true only for CALL (not CALLCODE/DELEGATECALL/STATICCALL).
+priv fn staking_precompile_call(
+    mut state: WorldState,
+    gas_limit: u64,
+    input: [u8],
+    value: blood_u256.U256,
+    is_static: bool,
+    is_call_scheme: bool,
+) -> StakingPrecompileOutcome {
+    // Only direct non-static CALL is accepted; other schemes revert consuming all gas.
+    if !is_call_scheme || is_static {
+        return .Revert { output: Vec.new<u8>() }
+    }
+    if input.len() < 4 {
+        return staking_fallback(gas_limit)
+    }
+
+    // getEpoch() => (uint64 epoch, bool inEpochDelayPeriod)
+    if input[0] == STAKING_SEL_GET_EPOCH[0] && input[1] == STAKING_SEL_GET_EPOCH[1]
+        && input[2] == STAKING_SEL_GET_EPOCH[2] && input[3] == STAKING_SEL_GET_EPOCH[3] {
+        return staking_h_get_epoch(mut state, value, gas_limit)
+    }
+    // getProposerValId() => uint64
+    if input[0] == STAKING_SEL_GET_PROPOSER_VAL_ID[0] && input[1] == STAKING_SEL_GET_PROPOSER_VAL_ID[1]
+        && input[2] == STAKING_SEL_GET_PROPOSER_VAL_ID[2] && input[3] == STAKING_SEL_GET_PROPOSER_VAL_ID[3] {
+        return staking_h_get_proposer_val_id(mut state, value, gas_limit)
+    }
+    // getValidator(uint64)
+    if input[0] == STAKING_SEL_GET_VALIDATOR[0] && input[1] == STAKING_SEL_GET_VALIDATOR[1]
+        && input[2] == STAKING_SEL_GET_VALIDATOR[2] && input[3] == STAKING_SEL_GET_VALIDATOR[3] {
+        return staking_h_get_validator(mut state, input, value, gas_limit)
+    }
+    // getDelegator(uint64,address)
+    if input[0] == STAKING_SEL_GET_DELEGATOR[0] && input[1] == STAKING_SEL_GET_DELEGATOR[1]
+        && input[2] == STAKING_SEL_GET_DELEGATOR[2] && input[3] == STAKING_SEL_GET_DELEGATOR[3] {
+        return staking_h_get_delegator(mut state, input, value, gas_limit)
+    }
+    // getWithdrawalRequest(uint64,address,uint8)
+    if input[0] == STAKING_SEL_GET_WITHDRAWAL_REQUEST[0]
+        && input[1] == STAKING_SEL_GET_WITHDRAWAL_REQUEST[1]
+        && input[2] == STAKING_SEL_GET_WITHDRAWAL_REQUEST[2]
+        && input[3] == STAKING_SEL_GET_WITHDRAWAL_REQUEST[3] {
+        return staking_h_get_withdrawal_request(mut state, input, value, gas_limit)
+    }
+    // getConsensusValidatorSet(uint32)
+    if input[0] == STAKING_SEL_GET_CONSENSUS_VALIDATOR_SET[0]
+        && input[1] == STAKING_SEL_GET_CONSENSUS_VALIDATOR_SET[1]
+        && input[2] == STAKING_SEL_GET_CONSENSUS_VALIDATOR_SET[2]
+        && input[3] == STAKING_SEL_GET_CONSENSUS_VALIDATOR_SET[3] {
+        return staking_h_get_validator_set(
+            mut state,
+            input,
+            value,
+            gas_limit,
+            STAKING_NS_VALSET_CONSENSUS,
+            STAKING_GAS_GET_CONSENSUS_VALIDATOR_SET,
+        )
+    }
+    // getSnapshotValidatorSet(uint32)
+    if input[0] == STAKING_SEL_GET_SNAPSHOT_VALIDATOR_SET[0]
+        && input[1] == STAKING_SEL_GET_SNAPSHOT_VALIDATOR_SET[1]
+        && input[2] == STAKING_SEL_GET_SNAPSHOT_VALIDATOR_SET[2]
+        && input[3] == STAKING_SEL_GET_SNAPSHOT_VALIDATOR_SET[3] {
+        return staking_h_get_validator_set(
+            mut state,
+            input,
+            value,
+            gas_limit,
+            STAKING_NS_VALSET_SNAPSHOT,
+            STAKING_GAS_GET_SNAPSHOT_VALIDATOR_SET,
+        )
+    }
+    // getExecutionValidatorSet(uint32)
+    if input[0] == STAKING_SEL_GET_EXECUTION_VALIDATOR_SET[0]
+        && input[1] == STAKING_SEL_GET_EXECUTION_VALIDATOR_SET[1]
+        && input[2] == STAKING_SEL_GET_EXECUTION_VALIDATOR_SET[2]
+        && input[3] == STAKING_SEL_GET_EXECUTION_VALIDATOR_SET[3] {
+        return staking_h_get_validator_set(
+            mut state,
+            input,
+            value,
+            gas_limit,
+            STAKING_NS_VALSET_EXECUTION,
+            STAKING_GAS_GET_EXECUTION_VALIDATOR_SET,
+        )
+    }
+    // getDelegations(address,uint64)
+    if input[0] == STAKING_SEL_GET_DELEGATIONS[0] && input[1] == STAKING_SEL_GET_DELEGATIONS[1]
+        && input[2] == STAKING_SEL_GET_DELEGATIONS[2] && input[3] == STAKING_SEL_GET_DELEGATIONS[3] {
+        return staking_h_get_delegations(mut state, input, value, gas_limit)
+    }
+    // getDelegators(uint64,address)
+    if input[0] == STAKING_SEL_GET_DELEGATORS[0] && input[1] == STAKING_SEL_GET_DELEGATORS[1]
+        && input[2] == STAKING_SEL_GET_DELEGATORS[2] && input[3] == STAKING_SEL_GET_DELEGATORS[3] {
+        return staking_h_get_delegators(mut state, input, value, gas_limit)
+    }
+
+    // Remaining selectors (writes, syscalls) are not implemented; match the
+    // canonical unknown-selector fallback rather than a generic error.
+    staking_fallback(gas_limit)
+}

@@ -1,0 +1,1384 @@
+namespace cyte
+
+// =============================================================================
+// cyte RPC layer — Monad mainnet JSON-RPC client + replay-data builders
+// =============================================================================
+//
+// TRANSPORT
+//   HTTPS JSON-RPC is performed by shelling out to `curl.exe` through
+//   `std.sys.Process` (package cap `.Process`, plus `.Env` for %TEMP% and `.Fs`
+//   for the request/response scratch files). Each call writes a JSON-RPC body to
+//   `%TEMP%\cyte-rpc-<ns>-req.json`, runs
+//       curl.exe -sS --max-time <T> -X POST -H "Content-Type: application/json"
+//                --data-binary @req.json <url> -o resp.json -w "%{http_code}"
+//   and parses `resp.json` with `std.json.Value.parse`. A JSON-RPC request body
+//   is written to a file instead of passed on the command line so Windows
+//   argument quoting never touches the payload.
+//
+// ENDPOINT FALLBACK
+//   Default endpoint order: rpc.monad.xyz -> rpc2.monad.xyz ->
+//   rpc-mainnet.monadinfra.com -> rpc1.monad.xyz (all four serve
+//   `debug_traceTransaction` / `debug_traceBlockByNumber` with prestateTracer;
+//   measure with research/rpc-capabilities.md). `--rpc URL` pins one endpoint.
+//   Per endpoint: up to 2 attempts on transport errors / HTTP 429 / 5xx /
+//   rate-limit JSON-RPC errors. "Method not available on this plan" errors
+//   (rpc3 -32053, dRPC code 35, -32601, ...) skip straight to the next
+//   endpoint. Definitive application errors (invalid params, transaction not
+//   found, ...) are returned immediately without trying other endpoints.
+//
+// PUBLIC API (used by cli/trace_cmd.blood, tests, and other commands)
+//   struct ReplayTxData {
+//       pub tx: monocyte.TxEnv               // reconstructed tx (Monad semantics)
+//       pub block: monocyte.BlockEnv         // header of the tx's block, chainId = 143
+//       pub state: monocyte.WorldState       // prestate tracer accounts/slots (+code)
+//       pub prestate_accounts: u64           // accounts seeded from prestateTracer
+//       pub prestate_slots: u64              // storage slots seeded from prestateTracer
+//       pub hash: str                        // "0x..." tx hash
+//       pub receipt_status_ok: bool          // receipt status == 0x1
+//       pub receipt_gas_used: u64            // receipt gasUsed (on Monad == gasLimit)
+//       pub receipt_logs: Vec<monocyte.Log>  // expected logs from the receipt
+//       pub tx_type: u8                      // 0 legacy, 1 access-list, 2 EIP-1559, ...
+//   }
+//   struct BlockReplayData { pub block: monocyte.BlockEnv, pub txs: Vec<ReplayTxData> }
+//   fn fetch_tx_replay(tx_hash) -> Option<ReplayTxData>
+//   fn fetch_tx_replay_with_rpc(tx_hash, rpc_url) -> Option<ReplayTxData>
+//   fn fetch_tx_replay_checked(tx_hash, rpc_url) -> ReplayTxData fails { RpcError }
+//   fn fetch_block_replay(block_id) -> Option<BlockReplayData>
+//   fn fetch_block_replay_with_rpc(block_id, rpc_url) -> Option<BlockReplayData>
+//   fn fetch_block_replay_checked(block_id, rpc_url) -> BlockReplayData fails { RpcError }
+//   Pure (network-free) parsers, also used by cli/rpc_tests.blood:
+//   rpc_parse_block_env, rpc_parse_tx, rpc_parse_receipt, rpc_parse_prestate,
+//   rpc_build_replay, hex helpers rpc_hex_to_u256/u64/bytes/address.
+//
+// PRESTATE SEMANTICS
+//   `debug_traceTransaction(hash, {"tracer":"prestateTracer"})` returns the
+//   world state immediately BEFORE that transaction: an object keyed by
+//   lowercase address with `balance` (hex quantity), `nonce` (JSON number!),
+//   optional `code` (hex), optional `storage` ({32-byte slot: 32-byte value}),
+//   optional `codeHash`. It contains the sender, coinbase, and every account /
+//   slot the transaction touches, which is exactly what is needed to replay the
+//   tx from scratch: those accounts are loaded into a fresh WorldState.
+//   `debug_traceBlockByNumber(block, {"tracer":"prestateTracer"})` returns an
+//   array parallel to the block's transactions of `{txHash, result: <prestate>}`
+//   where every `result` is the prestate of THAT transaction (not cumulative) —
+//   so each ReplayTxData in a block carries its own independent state snapshot.
+//
+// GOTCHAS
+//   * Monad charges gas on the transaction gas LIMIT (no unused-gas refund), so
+//     receipts show gasUsed == gasLimit; compare replayed status + logs, not gas.
+//   * Monad staking/system txs to 0x...1000 can report gas = 0x0 / gasUsed = 0x0.
+//   * BlockEnv uses block.mixHash as PREVRANDAO, block.miner as coinbase,
+//     excessBlobGas -> calc_blob_base_fee. block_hashes gets the exact parent
+//     hash (number-1 -> parentHash); older ancestors fall back to synthetic
+//     hashes because ancestors are not fetched (synthetic_block_hashes = true).
+//   * Type-2 txs map maxFeePerGas -> gas_price, maxPriorityFeePerGas ->
+//     max_priority_fee_per_gas (the EVM derives effective_gas_price from
+//     basefee + tip, matching the RPC `gasPrice` field). Legacy/type-1 txs use
+//     gasPrice as gas_price with no priority fee. Type-3 blob txs map
+//     maxFeePerBlobGas/blobVersionedHashes (the Monad EVM rejects them);
+//     type-4 (EIP-7702, authorizationList) sets is_type4_tx = true.
+//   * `nonce` in prestateTracer JSON is a plain JSON number; parser accepts
+//     both numbers and hex strings.
+//   * JSON-RPC errors usually arrive with HTTP 200 (dRPC uses HTTP 400), so the
+//     body's `error` field is what is classified, never the HTTP status alone.
+// =============================================================================
+
+/// Monad mainnet chain id (0x8f).
+pub const MONAD_CHAIN_ID: u64 = 143
+
+pub struct ReplayTxData {
+    pub tx: monocyte.TxEnv
+    pub block: monocyte.BlockEnv
+    pub state: monocyte.WorldState
+    pub prestate_accounts: u64
+    pub prestate_slots: u64
+    pub hash: str
+    pub receipt_status_ok: bool
+    pub receipt_gas_used: u64
+    pub receipt_logs: Vec<monocyte.Log>
+    pub tx_type: u8
+}
+
+pub struct BlockReplayData {
+    pub block: monocyte.BlockEnv
+    pub txs: Vec<ReplayTxData>
+}
+
+pub struct ParsedTx {
+    pub tx: monocyte.TxEnv
+    pub tx_type: u8
+}
+
+pub struct ParsedReceipt {
+    pub status_ok: bool
+    pub gas_used: u64
+    pub logs: Vec<monocyte.Log>
+}
+
+@derive(Copy)
+pub struct PrestateStats {
+    pub accounts: u64
+    pub slots: u64
+}
+
+/// Error payload for the `fails { RpcError }` fetch functions.
+pub struct RpcError {
+    pub message: str
+}
+
+/// Result of a single JSON-RPC call (after endpoint fallback + retries).
+pub struct RpcAttempt {
+    pub ok: bool
+    pub result: std.json.Value
+    pub error: str
+    pub code: i64
+    pub http_status: u64
+    pub transport_ok: bool
+    pub endpoint: str
+}
+
+/// Per-command RPC context (endpoint list + scratch file paths).
+pub struct RpcContext {
+    pub endpoints: Vec<str>
+    pub req_path: str
+    pub resp_path: str
+    pub timeout_s: u64
+    /// Optional wall-clock budget for a whole `rpc_call_batch` (0 = no cap);
+    /// stops walking fallback endpoints once exceeded.
+    pub total_timeout_s: u64
+}
+
+pub fn default_endpoints() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("https://rpc.monad.xyz")
+    v.push("https://rpc2.monad.xyz")
+    v.push("https://rpc-mainnet.monadinfra.com")
+    v.push("https://rpc1.monad.xyz")
+    v
+}
+
+pub fn RpcContext.new(rpc_override: str) -> RpcContext needs { std.sys.Env } {
+    let endpoints: Vec<str> = Vec.new<str>()
+    if rpc_override != "" {
+        endpoints.push(rpc_override.clone())
+    } else {
+        let defs: Vec<str> = default_endpoints()
+        for i in 0..defs.len() {
+            endpoints.push(defs[i].clone())
+        }
+    }
+    let tmp: str = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "."
+    let stamp: u64 = std.perf.now_ns()
+    let req_path: str = std.path.join(tmp, "cyte-rpc-${stamp}-req.json")
+    let resp_path: str = std.path.join(tmp, "cyte-rpc-${stamp}-resp.json")
+    RpcContext {
+        endpoints: move endpoints,
+        req_path: move req_path,
+        resp_path: move resp_path,
+        timeout_s: 60u64,
+        total_timeout_s: 0u64,
+    }
+}
+
+// =============================================================================
+// Hex helpers
+// =============================================================================
+
+/// Parses an RPC hex quantity ("0x8f", "0x0", "0x174876e800") into U256.
+/// Empty / "0x" -> zero. Also accepts decimal strings (e.g. prestate nonces).
+pub fn rpc_hex_to_u256(s: str) -> blood_u256.U256 {
+    if s == "" || s == "0x" || s == "0X" {
+        return blood_u256.ZERO
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        return blood_u256.U256.from_hex(s) ?? blood_u256.ZERO
+    }
+    blood_u256.U256.from_hex(s) ?? blood_u256.U256.from_dec(s) ?? blood_u256.ZERO
+}
+
+/// Parses an RPC hex quantity into u64 (saturates to u64::MAX on overflow).
+pub fn rpc_hex_to_u64(s: str) -> u64 {
+    let v: blood_u256.U256 = rpc_hex_to_u256(s)
+    monocyte.u256_to_u64_opt(v) ?? std.u64.MAX
+}
+
+pub fn rpc_hex_to_address(s: str) -> monocyte.Address {
+    monocyte.Address.from_u256(rpc_hex_to_u256(s))
+}
+
+/// Decodes RPC hex data ("0x...", possibly empty, possibly odd-length) into bytes.
+pub fn rpc_hex_to_bytes(s: str) -> Vec<u8> {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let start: u64 = if n >= 2 && bytes[0] == '0' && (bytes[1] == 'x' || bytes[1] == 'X') {
+        2
+    } else {
+        0
+    }
+    if start >= n {
+        return Vec.new<u8>()
+    }
+    let rem: u64 = n - start
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem + 1)
+    if (rem % 2) == 1 {
+        buf.push_byte('0')
+    }
+    buf.push_bytes(bytes[start..n])
+    let digits: str = buf.to_str() ?? ""
+    monocyte.hex_decode(digits) ?? Vec.new<u8>()
+}
+
+/// True for "0x" followed by exactly 64 hex digits.
+pub fn rpc_is_tx_hash(s: str) -> bool {
+    if s.len() != 66 || !s.starts_with("0x") {
+        return false
+    }
+    let b: [u8] = s
+    for i in 2..66 {
+        let c: u8 = b[i]
+        let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn rpc_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c >= 'A' && c <= 'Z' {
+            buf.push_byte(c - 'A' + 'a')
+        } else {
+            buf.push_byte(c)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn rpc_contains(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0 {
+        return true
+    }
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen
+    for i in 0..(limit + 1) {
+        let matched: bool = for j in 0..nlen {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Escapes a string for embedding inside a JSON string literal.
+pub fn rpc_json_escape(s: str) -> str {
+    let b: [u8] = s
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '"' {
+            buf.push_str("\\\"")
+        } else if c == '\\' {
+            buf.push_str("\\\\")
+        } else if c == '\n' {
+            buf.push_str("\\n")
+        } else if c == '\r' {
+            buf.push_str("\\r")
+        } else if c == '\t' {
+            buf.push_str("\\t")
+        } else if c < 0x20u8 {
+            buf.push_byte(' ')
+        } else {
+            buf.push_byte(c)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+// =============================================================================
+// JSON field helpers (lenient: missing/null/wrong type -> default)
+// =============================================================================
+
+priv fn rj_has(obj: std.json.Value, key: str) -> bool {
+    obj.get_view(key).is_some()
+}
+
+priv fn rj_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+/// Reads a u64 that may be encoded either as a JSON number (prestateTracer
+/// `nonce`) or as a hex/decimal string.
+priv fn rj_u64(obj: std.json.Value, key: str) -> u64 {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return n
+        }
+        if v.as_str() is .Some(s) {
+            if s.starts_with("0x") || s.starts_with("0X") {
+                return rpc_hex_to_u64(s)
+            }
+            return std.num.parse_u64(s) ?? rpc_hex_to_u64(s)
+        }
+    }
+    0u64
+}
+
+// =============================================================================
+// JSON-RPC parameter builders
+// =============================================================================
+
+pub fn rpc_params_1(a: str) -> str {
+    "[\"${rpc_json_escape(a)}\"]"
+}
+
+pub fn rpc_params_1_bool(a: str, flag: bool) -> str {
+    let fb: str = if flag { "true" } else { "false" }
+    "[\"${rpc_json_escape(a)}\",${fb}]"
+}
+
+/// `["<a>",{"tracer":"prestateTracer"}]` for debug_traceTransaction /
+/// debug_traceBlockByNumber.
+pub fn rpc_params_trace_prestate(a: str) -> str {
+    "[\"${rpc_json_escape(a)}\",{\"tracer\":\"prestateTracer\"}]"
+}
+
+// =============================================================================
+// Pure JSON -> Monocyte parsers (network-free; used by tests + fetch)
+// =============================================================================
+
+/// A missing header timestamp must not silently select the oldest fork.
+priv fn rpc_require_timestamp(header: std.json.Value) fails { RpcError } {
+    let raw: str = rj_str(header, "timestamp")
+    let ts: u64 = rpc_hex_to_u64(raw)
+    if !raw.starts_with("0x") || ts == 0u64 || ts == std.u64.MAX {
+        fail RpcError { message: "Missing or invalid block timestamp for historical replay" }
+    }
+}
+
+/// Builds a BlockEnv from an `eth_getBlockByNumber`/`eth_getBlockByHash` block object.
+pub fn rpc_parse_block_env(block_v: std.json.Value) -> monocyte.BlockEnv {
+    let env: monocyte.BlockEnv = monocyte.BlockEnv.default()
+    env.coinbase = rpc_hex_to_address(rj_str(block_v, "miner"))
+    env.timestamp = rpc_hex_to_u256(rj_str(block_v, "timestamp"))
+    env.number = rpc_hex_to_u256(rj_str(block_v, "number"))
+    env.prevrandao = rpc_hex_to_u256(rj_str(block_v, "mixHash"))
+    env.gas_limit = rpc_hex_to_u256(rj_str(block_v, "gasLimit"))
+    env.chain_id = blood_u256.U256.from_u64(MONAD_CHAIN_ID)
+    env.basefee = rpc_hex_to_u256(rj_str(block_v, "baseFeePerGas"))
+    let excess_blob_gas: u64 = rpc_hex_to_u64(rj_str(block_v, "excessBlobGas"))
+    env.blob_basefee = monocyte.calc_blob_base_fee(excess_blob_gas)
+    env.synthetic_block_hashes = true
+    // Exact parent hash for the BLOCKHASH(number - 1) query.
+    let parent_hex: str = rj_str(block_v, "parentHash")
+    if parent_hex != "" {
+        let num_opt: Option<u64> = monocyte.u256_to_u64_opt(env.number)
+        if num_opt is .Some(n) {
+            if n > 0 {
+                env.block_hashes.insert(n - 1, monocyte.B256.from_u256(rpc_hex_to_u256(parent_hex)))
+            }
+        }
+    }
+    env
+}
+
+priv fn rpc_parse_access_list(al_v: std.json.Value) -> Vec<monocyte.AccessListItem> {
+    let out: Vec<monocyte.AccessListItem> = Vec.new<monocyte.AccessListItem>()
+    match al_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let addr: monocyte.Address = rpc_hex_to_address(rj_str(item, "address"))
+                let skeys: Vec<blood_u256.U256> = Vec.new<blood_u256.U256>()
+                if item.get_view("storageKeys") is .Some(sk_v) {
+                    match sk_v {
+                        .List { items: k_arr } => {
+                            for ki in 0..k_arr.len() {
+                                let ks: str = k_arr[ki].as_str() ?? "0x0"
+                                skeys.push(rpc_hex_to_u256(ks))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(monocyte.AccessListItem {
+                    address: addr,
+                    storage_keys: move skeys,
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Parses an `eth_getTransactionByHash` result object into a TxEnv.
+pub fn rpc_parse_tx(tx_v: std.json.Value) -> ParsedTx {
+    let tx_type: u8 = rpc_hex_to_u64(rj_str(tx_v, "type")).to_u8()
+    let from: monocyte.Address = rpc_hex_to_address(rj_str(tx_v, "from"))
+    let to_str: str = rj_str(tx_v, "to")
+    let to_opt: Option<monocyte.Address> = if to_str == "" {
+        .None
+    } else {
+        .Some(rpc_hex_to_address(to_str))
+    }
+    let value: blood_u256.U256 = rpc_hex_to_u256(rj_str(tx_v, "value"))
+    let data: Vec<u8> = rpc_hex_to_bytes(rj_str(tx_v, "input"))
+    let gas_limit: u64 = rpc_hex_to_u64(rj_str(tx_v, "gas"))
+    let nonce: u64 = rpc_hex_to_u64(rj_str(tx_v, "nonce"))
+
+    // EIP-1559 (type 2): gas_price carries maxFeePerGas; effective price is
+    // derived by the EVM as basefee + min(maxPriorityFeePerGas, maxFee - basefee).
+    let gas_price: blood_u256.U256 = blood_u256.ZERO
+    let max_priority_fee_per_gas: Option<blood_u256.U256> = .None
+    if rj_has(tx_v, "maxFeePerGas") {
+        gas_price = rpc_hex_to_u256(rj_str(tx_v, "maxFeePerGas"))
+        if rj_has(tx_v, "maxPriorityFeePerGas") {
+            max_priority_fee_per_gas = .Some(rpc_hex_to_u256(rj_str(tx_v, "maxPriorityFeePerGas")))
+        }
+    } else {
+        gas_price = rpc_hex_to_u256(rj_str(tx_v, "gasPrice"))
+    }
+
+    let max_fee_per_blob_gas: Option<blood_u256.U256> = if rj_has(tx_v, "maxFeePerBlobGas") {
+        .Some(rpc_hex_to_u256(rj_str(tx_v, "maxFeePerBlobGas")))
+    } else {
+        .None
+    }
+    let is_type4_tx: bool = rj_has(tx_v, "authorizationList")
+
+    // EIP-7702 (type 4): authorizationList entries → monocyte.Authorization.
+    let auth_list: Vec<monocyte.Authorization> = Vec.new<monocyte.Authorization>()
+    if tx_v.get_view("authorizationList") is .Some(auth_v) {
+        match auth_v {
+            .List { items: auth_arr } => {
+                for ai in 0..auth_arr.len() {
+                    let av = auth_arr[ai]
+                    let chain_id: blood_u256.U256 = rpc_hex_to_u256(rj_str(av, "chainId"))
+                    let address: monocyte.Address = rpc_hex_to_address(rj_str(av, "address"))
+                    let nonce_u: u64 = rj_u64(av, "nonce")
+                    let yp_raw: u64 = if rj_has(av, "yParity") {
+                        rj_u64(av, "yParity")
+                    } else {
+                        rj_u64(av, "v")
+                    }
+                    let r_val: blood_u256.U256 = rpc_hex_to_u256(rj_str(av, "r"))
+                    let s_val: blood_u256.U256 = rpc_hex_to_u256(rj_str(av, "s"))
+                    auth_list.push(monocyte.Authorization {
+                        chain_id,
+                        address,
+                        nonce: nonce_u,
+                        y_parity: yp_raw.to_u8(),
+                        r: r_val,
+                        s: s_val,
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let access_list: Vec<monocyte.AccessListItem> = Vec.new<monocyte.AccessListItem>()
+    if tx_v.get_view("accessList") is .Some(al_v) {
+        access_list = rpc_parse_access_list(al_v)
+    }
+
+    let blob_hashes: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    if tx_v.get_view("blobVersionedHashes") is .Some(bh_v) {
+        match bh_v {
+            .List { items: bh_arr } => {
+                for bi in 0..bh_arr.len() {
+                    let bs: str = bh_arr[bi].as_str() ?? "0x0"
+                    blob_hashes.push(monocyte.B256.from_u256(rpc_hex_to_u256(bs)))
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let tx: monocyte.TxEnv = monocyte.TxEnv {
+        origin: from,
+        caller: from,
+        to: to_opt,
+        value,
+        data: move data,
+        gas_limit,
+        gas_price,
+        max_priority_fee_per_gas,
+        max_fee_per_blob_gas,
+        is_type4_tx,
+        nonce,
+        access_list: move access_list,
+        blob_hashes: move blob_hashes,
+        auth_list: move auth_list,
+    }
+    ParsedTx { tx: move tx, tx_type }
+}
+
+/// Parses an `eth_getTransactionReceipt` result object (status, gasUsed, logs).
+pub fn rpc_parse_receipt(rcpt_v: std.json.Value) -> ParsedReceipt {
+    let status_ok: bool = rpc_hex_to_u64(rj_str(rcpt_v, "status")) == 1
+    let gas_used: u64 = rpc_hex_to_u64(rj_str(rcpt_v, "gasUsed"))
+    let logs: Vec<monocyte.Log> = Vec.new<monocyte.Log>()
+    if rcpt_v.get_view("logs") is .Some(logs_v) {
+        match logs_v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let lv = items[i]
+                    let topics: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+                    if lv.get_view("topics") is .Some(tv) {
+                        match tv {
+                            .List { items: tarr } => {
+                                for ti in 0..tarr.len() {
+                                    let ts: str = tarr[ti].as_str() ?? "0x0"
+                                    topics.push(monocyte.B256.from_u256(rpc_hex_to_u256(ts)))
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let data: Vec<u8> = rpc_hex_to_bytes(rj_str(lv, "data"))
+                    logs.push(monocyte.Log {
+                        address: rpc_hex_to_address(rj_str(lv, "address")),
+                        topics: move topics,
+                        data: move data,
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+    ParsedReceipt {
+        status_ok,
+        gas_used,
+        logs: move logs,
+    }
+}
+
+/// Loads a prestateTracer result object ({address: {balance, nonce, code, storage}})
+/// into a WorldState via set_account/set_storage. Returns how many accounts and
+/// storage slots were seeded.
+pub fn rpc_parse_prestate(
+    mut state: monocyte.WorldState,
+    pre_v: std.json.Value,
+) -> PrestateStats {
+    let accounts: u64 = 0
+    let slots: u64 = 0
+    match pre_v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let addr: monocyte.Address = rpc_hex_to_address(keys[i])
+                let acc_v = values[i]
+                let bal: blood_u256.U256 = rpc_hex_to_u256(rj_str(acc_v, "balance"))
+                let nonce: u64 = rj_u64(acc_v, "nonce")
+                let code: Vec<u8> = rpc_hex_to_bytes(rj_str(acc_v, "code"))
+                state.set_account(addr, bal, nonce, code)
+                accounts += 1
+                if acc_v.get_view("storage") is .Some(st_v) {
+                    match st_v {
+                        .Object { keys: skeys, values: svals } => {
+                            for si in 0..skeys.len() {
+                                let slot: blood_u256.U256 = rpc_hex_to_u256(skeys[si])
+                                let val_str: str = svals[si].as_str() ?? "0x0"
+                                let val: blood_u256.U256 = rpc_hex_to_u256(val_str)
+                                state.set_storage(addr, slot, val)
+                                slots += 1
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    PrestateStats { accounts, slots }
+}
+
+/// Assembles a ReplayTxData from raw JSON objects (tx, receipt, prestate result,
+/// block header). Pure: used by fetch_tx_replay and by offline fixture tests.
+pub fn rpc_build_replay(
+    tx_v: std.json.Value,
+    rcpt_v: std.json.Value,
+    pre_v: std.json.Value,
+    block_v: std.json.Value,
+    hash: str,
+) -> ReplayTxData {
+    let pt: ParsedTx = rpc_parse_tx(tx_v)
+    let pr: ParsedReceipt = rpc_parse_receipt(rcpt_v)
+    let block: monocyte.BlockEnv = rpc_parse_block_env(block_v)
+    let state: monocyte.WorldState = monocyte.WorldState.new()
+    let stats: PrestateStats = rpc_parse_prestate(mut state, pre_v)
+    ReplayTxData {
+        tx: move pt.tx,
+        block: move block,
+        state: move state,
+        prestate_accounts: stats.accounts,
+        prestate_slots: stats.slots,
+        hash: hash.clone(),
+        receipt_status_ok: pr.status_ok,
+        receipt_gas_used: pr.gas_used,
+        receipt_logs: move pr.logs,
+        tx_type: pt.tx_type,
+    }
+}
+
+// =============================================================================
+// Transport: curl.exe via std.sys.Process
+// =============================================================================
+
+priv fn rpc_attempt_err(
+    endpoint: str,
+    error: str,
+    http_status: u64,
+    code: i64,
+    transport_ok: bool,
+) -> RpcAttempt {
+    RpcAttempt {
+        ok: false,
+        result: std.json.Value.Null,
+        error: error.clone(),
+        code,
+        http_status,
+        transport_ok,
+        endpoint: endpoint.clone(),
+    }
+}
+
+priv fn rpc_curl(
+    ctx: RpcContext,
+    endpoint: str,
+    method: str,
+    params_json: str,
+) -> RpcAttempt needs { std.sys.Fs, std.sys.Process } {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params_json}}"
+    std.sys.write_text(ctx.req_path, body) catch {
+        std.sys.IoError { .. } => {
+            return rpc_attempt_err(endpoint, "cannot write request scratch file ${ctx.req_path}", 0, 0, false)
+        }
+    }
+
+    let cmd: std.sys.Command = std.sys.command("curl.exe")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "${ctx.timeout_s}")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@${ctx.req_path}")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, ctx.resp_path)
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{http_code}")
+    std.sys.arg(mut cmd, endpoint)
+    std.sys.timeout(mut cmd, (ctx.timeout_s + 15u64) * 1_000_000_000u64)
+
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => {
+            return rpc_attempt_err(endpoint, "curl.exe could not start or timed out", 0, 0, false)
+        }
+        std.sys.Nonzero { .. } => {
+            return rpc_attempt_err(endpoint, "curl.exe failed (network/DNS error or timeout)", 0, 0, false)
+        }
+    }
+    let http_status: u64 = std.num.parse_u64(out.stdout.trim()) ?? 0
+    let text: str = std.sys.Fs.read_text(ctx.resp_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return rpc_attempt_err(endpoint, "cannot read response scratch file ${ctx.resp_path} (status ${http_status})", http_status, 0, false)
+        }
+    }
+    if text == "" {
+        return rpc_attempt_err(endpoint, "empty HTTP response (status ${http_status})", http_status, 0, false)
+    }
+    let doc: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            return rpc_attempt_err(endpoint, "invalid JSON response (HTTP ${http_status})", http_status, 0, false)
+        }
+    }
+
+    if doc.get_view("error") is .Some(ev) {
+        if !ev.is_null() {
+            let err_code: i64 = 0
+            let err_msg: str = ""
+            if ev.get_view("code") is .Some(cv) {
+                if cv.as_i64() is .Some(c) {
+                    err_code = c
+                }
+            }
+            if ev.get_view("message") is .Some(mv) {
+                if mv.as_str() is .Some(ms) {
+                    err_msg = ms
+                }
+            }
+            if err_msg == "" {
+                err_msg = "JSON-RPC error"
+            }
+            return rpc_attempt_err(endpoint, err_msg, http_status, err_code, true)
+        }
+    }
+    if doc.get_view("result").is_none() {
+        return rpc_attempt_err(endpoint, "malformed JSON-RPC response (no result)", http_status, 0, true)
+    }
+    let result_val: std.json.Value = doc.get("result") ?? std.json.Value.Null
+    if result_val.is_null() {
+        return rpc_attempt_err(endpoint, "null result", http_status, 0, true)
+    }
+    RpcAttempt {
+        ok: true,
+        result: move result_val,
+        error: "",
+        code: 0,
+        http_status,
+        transport_ok: true,
+        endpoint: endpoint.clone(),
+    }
+}
+
+/// Transport hiccups, throttling and server errors are worth retrying on the
+/// same endpoint; definitive JSON-RPC application errors are not.
+priv fn rpc_retryable(att: RpcAttempt) -> bool {
+    if !att.transport_ok {
+        return true
+    }
+    if att.http_status == 429 || att.http_status >= 500 {
+        return true
+    }
+    if att.code == -32005 {
+        return true
+    }
+    if rpc_contains(att.error, "rate limit") || rpc_contains(att.error, "Rate limit") {
+        return true
+    }
+    if rpc_contains(att.error, "too many") || rpc_contains(att.error, "Too many") {
+        return true
+    }
+    if rpc_contains(att.error, "timeout") || rpc_contains(att.error, "temporarily") {
+        return true
+    }
+    if rpc_contains(att.error, "try again") {
+        return true
+    }
+    false
+}
+
+/// Errors that mean "this endpoint cannot serve this method at all" -> skip to
+/// the next endpoint instead of surfacing the error.
+priv fn rpc_endpoint_limited(att: RpcAttempt) -> bool {
+    if att.http_status == 404 || att.http_status == 405 {
+        return true
+    }
+    if att.code == -32053 || att.code == 35 || att.code == -32601 {
+        return true
+    }
+    if rpc_contains(att.error, "not allowed to access") {
+        return true
+    }
+    if rpc_contains(att.error, "not available") {
+        return true
+    }
+    if rpc_contains(att.error, "not supported") {
+        return true
+    }
+    if rpc_contains(att.error, "method not found") {
+        return true
+    }
+    if rpc_contains(att.error, "exceeds") {
+        return true
+    }
+    if rpc_contains(att.error, "block range too large") {
+        return true
+    }
+    false
+}
+
+pub fn rpc_fail_message(what: str, att: RpcAttempt) -> str {
+    if att.error == "null result" {
+        return "${what} returned null result (not found) via ${att.endpoint}"
+    }
+    if att.code != 0 {
+        return "${what} failed via ${att.endpoint}: RPC error ${att.code}: ${att.error}"
+    }
+    return "${what} failed via ${att.endpoint}: ${att.error}"
+}
+
+/// JSON-RPC call with endpoint fallback and retries. Never raises; inspect the
+/// returned RpcAttempt (ok / error / endpoint).
+pub fn rpc_call(
+    ctx: RpcContext,
+    method: str,
+    params_json: str,
+) -> RpcAttempt needs { std.sys.Fs, std.sys.Process } {
+    let last: RpcAttempt = rpc_attempt_err("", "no RPC endpoint configured", 0, 0, false)
+    for ei in 0..ctx.endpoints.len() {
+        let endpoint: str = ctx.endpoints[ei]
+        let tries: u64 = 0
+        while tries < 2 {
+            let att: RpcAttempt = rpc_curl(ctx, endpoint, method, params_json)
+            if att.ok {
+                return att
+            }
+            let retryable: bool = rpc_retryable(att)
+            let limited: bool = rpc_endpoint_limited(att)
+            last = att
+            if !retryable {
+                if limited {
+                    break
+                }
+                return last
+            }
+            tries += 1
+        }
+    }
+    last
+}
+
+// =============================================================================
+// JSON-RPC batch transport (`cyte live`): N calls in one HTTP POST
+// =============================================================================
+
+/// Result of a JSON-RPC batch HTTP call (after endpoint fallback + retries).
+/// `result` is the parsed JSON array on success (per-item errors are inspected
+/// by callers via `rpc_batch_get`).
+pub struct RpcBatchAttempt {
+    pub ok: bool
+    pub result: std.json.Value
+    pub error: str
+    pub code: i64
+    pub http_status: u64
+    pub transport_ok: bool
+    pub endpoint: str
+}
+
+pub struct RpcItem {
+    pub ok: bool
+    pub result: std.json.Value
+    pub error: str
+}
+
+/// One JSON-RPC request object for a batch body (`id` should be >= 1).
+pub fn rpc_batch_item(id: u64, method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params_json}}"
+}
+
+/// Extracts the item with JSON-RPC `id` from a batch result array. `ok` means
+/// the item was found and carries no JSON-RPC `error`; `result` may be null.
+pub fn rpc_batch_get(batch: std.json.Value, id: u64) -> RpcItem {
+    if !batch.is_array() {
+        return RpcItem { ok: false, result: std.json.Value.Null, error: "batch result is not an array" }
+    }
+    let n: u64 = batch.len()
+    for i in 0..n {
+        let item: std.json.Value = batch.at(i) ?? std.json.Value.Null
+        let iid: u64 = match item.get_view("id") {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        if iid != id {
+            continue
+        }
+        if item.get_view("error") is .Some(ev) {
+            if !ev.is_null() {
+                let msg: str = match ev.get_view("message") {
+                    .Some(mv) => mv.as_str() ?? "JSON-RPC error",
+                    .None => "JSON-RPC error",
+                }
+                return RpcItem { ok: false, result: std.json.Value.Null, error: msg.clone() }
+            }
+        }
+        if item.get_view("result") is .Some(_rv) {
+            return RpcItem { ok: true, result: item.get("result") ?? std.json.Value.Null, error: "" }
+        }
+        return RpcItem { ok: false, result: std.json.Value.Null, error: "malformed batch item (no result)" }
+    }
+    RpcItem { ok: false, result: std.json.Value.Null, error: "batch item ${id} missing" }
+}
+
+priv fn rpc_batch_err(
+    endpoint: str,
+    error: str,
+    http_status: u64,
+    code: i64,
+    transport_ok: bool,
+) -> RpcBatchAttempt {
+    RpcBatchAttempt {
+        ok: false,
+        result: std.json.Value.Null,
+        error: error.clone(),
+        code,
+        http_status,
+        transport_ok,
+        endpoint: endpoint.clone(),
+    }
+}
+
+priv fn rpc_curl_batch(
+    ctx: RpcContext,
+    endpoint: str,
+    body_array: str,
+    timeout_s: u64,
+) -> RpcBatchAttempt needs { std.sys.Fs, std.sys.Process } {
+    std.sys.write_text(ctx.req_path, body_array) catch {
+        std.sys.IoError { .. } => {
+            return rpc_batch_err(endpoint, "cannot write request scratch file ${ctx.req_path}", 0, 0, false)
+        }
+    }
+    let cmd: std.sys.Command = std.sys.command("curl.exe")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "${timeout_s}")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@${ctx.req_path}")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, ctx.resp_path)
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{http_code}")
+    std.sys.arg(mut cmd, endpoint)
+    std.sys.timeout(mut cmd, (timeout_s + 15u64) * 1_000_000_000u64)
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => {
+            return rpc_batch_err(endpoint, "curl.exe could not start or timed out", 0, 0, false)
+        }
+        std.sys.Nonzero { .. } => {
+            return rpc_batch_err(endpoint, "curl.exe failed (network/DNS error or timeout)", 0, 0, false)
+        }
+    }
+    let http_status: u64 = std.num.parse_u64(out.stdout.trim()) ?? 0
+    let text: str = std.sys.Fs.read_text(ctx.resp_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return rpc_batch_err(endpoint, "cannot read response scratch file ${ctx.resp_path} (status ${http_status})", http_status, 0, false)
+        }
+    }
+    if text == "" {
+        return rpc_batch_err(endpoint, "empty HTTP response (status ${http_status})", http_status, 0, false)
+    }
+    let doc: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            return rpc_batch_err(endpoint, "invalid JSON response (HTTP ${http_status})", http_status, 0, false)
+        }
+    }
+    if doc.get_view("error") is .Some(ev) {
+        if !ev.is_null() {
+            let err_code: i64 = 0
+            let err_msg: str = ""
+            if ev.get_view("code") is .Some(cv) {
+                if cv.as_i64() is .Some(c) {
+                    err_code = c
+                }
+            }
+            if ev.get_view("message") is .Some(mv) {
+                if mv.as_str() is .Some(ms) {
+                    err_msg = ms
+                }
+            }
+            if err_msg == "" {
+                err_msg = "JSON-RPC error"
+            }
+            return rpc_batch_err(endpoint, err_msg, http_status, err_code, true)
+        }
+    }
+    if !doc.is_array() {
+        return rpc_batch_err(endpoint, "malformed JSON-RPC batch response (not an array)", http_status, 0, false)
+    }
+    if doc.len() == 0 {
+        return rpc_batch_err(endpoint, "empty JSON-RPC batch response", http_status, 0, true)
+    }
+    RpcBatchAttempt {
+        ok: true,
+        result: move doc,
+        error: "",
+        code: 0,
+        http_status,
+        transport_ok: true,
+        endpoint: endpoint.clone(),
+    }
+}
+
+priv fn rpc_batch_retryable(att: RpcBatchAttempt) -> bool {
+    if !att.transport_ok {
+        return true
+    }
+    if att.http_status == 429 || att.http_status >= 500 {
+        return true
+    }
+    if att.code == -32005 {
+        return true
+    }
+    if rpc_contains(att.error, "rate limit") || rpc_contains(att.error, "Rate limit") {
+        return true
+    }
+    if rpc_contains(att.error, "too many") || rpc_contains(att.error, "Too many") {
+        return true
+    }
+    if rpc_contains(att.error, "timeout") || rpc_contains(att.error, "temporarily") {
+        return true
+    }
+    if rpc_contains(att.error, "try again") {
+        return true
+    }
+    false
+}
+
+priv fn rpc_batch_limited(att: RpcBatchAttempt) -> bool {
+    if att.http_status == 404 || att.http_status == 405 {
+        return true
+    }
+    if att.code == -32053 || att.code == 35 || att.code == -32601 {
+        return true
+    }
+    if rpc_contains(att.error, "not allowed to access") {
+        return true
+    }
+    if rpc_contains(att.error, "not available") {
+        return true
+    }
+    if rpc_contains(att.error, "not supported") {
+        return true
+    }
+    if rpc_contains(att.error, "method not found") {
+        return true
+    }
+    if rpc_contains(att.error, "exceeds") {
+        return true
+    }
+    if rpc_contains(att.error, "block range too large") {
+        return true
+    }
+    false
+}
+
+/// JSON-RPC batch call with endpoint fallback. Never raises. Each endpoint is
+/// tried at most once per call (fail fast, then fall back) so a hung or
+/// throttled endpoint cannot stall the caller; callers add backoff between polls.
+pub fn rpc_call_batch(
+    ctx: RpcContext,
+    body_array: str,
+) -> RpcBatchAttempt needs { std.sys.Fs, std.sys.Process } {
+    let last: RpcBatchAttempt = rpc_batch_err("", "no RPC endpoint configured", 0, 0, false)
+    let t0: u64 = std.perf.now_ns()
+    for ei in 0..ctx.endpoints.len() {
+        let eff_s: u64 = ctx.timeout_s
+        if ctx.total_timeout_s > 0u64 {
+            let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+            let budget_ms: u64 = ctx.total_timeout_s * 1000u64
+            if elapsed_ms >= budget_ms {
+                break
+            }
+            let rem_s: u64 = (budget_ms - elapsed_ms + 999u64) / 1000u64
+            if rem_s < eff_s {
+                eff_s = rem_s
+            }
+            if eff_s == 0u64 {
+                break
+            }
+        }
+        let endpoint: str = ctx.endpoints[ei]
+        let att: RpcBatchAttempt = rpc_curl_batch(ctx, endpoint, body_array, eff_s)
+        if att.ok {
+            return att
+        }
+        let retryable: bool = rpc_batch_retryable(att)
+        let limited: bool = rpc_batch_limited(att)
+        last = att
+        if !retryable && !limited {
+            return last
+        }
+    }
+    last
+}
+
+// =============================================================================
+// High-level fetchers
+// =============================================================================
+
+/// Fetches tx + receipt + prestateTracer + block header and builds a replay
+/// snapshot. `rpc_url` == "" uses the default endpoint fallback order; a
+/// non-empty URL pins that single endpoint.
+pub fn fetch_tx_replay_checked(
+    tx_hash: str,
+    rpc_url: str,
+) -> ReplayTxData needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RpcError } {
+    let hash: str = tx_hash.trim()
+    if !rpc_is_tx_hash(hash) {
+        fail RpcError { message: "invalid transaction hash '${hash}' (expected 0x followed by 64 hex digits)" }
+    }
+    let ctx: RpcContext = RpcContext.new(rpc_url)
+    let hash_params: str = rpc_params_1(hash)
+
+    let a_tx: RpcAttempt = rpc_call(ctx, "eth_getTransactionByHash", hash_params)
+    if !a_tx.ok || !a_tx.result.is_object() {
+        fail RpcError { message: rpc_fail_message("eth_getTransactionByHash", a_tx) }
+    }
+    let blk_hex: str = rj_str(a_tx.result, "blockNumber")
+    if blk_hex == "" {
+        fail RpcError { message: "transaction ${hash} is pending (no blockNumber yet)" }
+    }
+
+    let a_rcpt: RpcAttempt = rpc_call(ctx, "eth_getTransactionReceipt", hash_params)
+    if !a_rcpt.ok || !a_rcpt.result.is_object() {
+        fail RpcError { message: rpc_fail_message("eth_getTransactionReceipt", a_rcpt) }
+    }
+
+    let pre_params: str = rpc_params_trace_prestate(hash)
+    let a_pre: RpcAttempt = rpc_call(ctx, "debug_traceTransaction", pre_params)
+    // Some providers keep historical block traces after pruning the tx index.
+    // Only use a block trace for a confirmed transaction with an exact hash match.
+    let state_json: std.json.Value = if !a_pre.ok && rpc_contains(rpc_ascii_lower(a_pre.error), "transaction not found") {
+        let traced: RpcAttempt = rpc_call(ctx, "debug_traceBlockByNumber", rpc_params_trace_prestate(blk_hex))
+        if !traced.ok || !traced.result.is_array() {
+            fail RpcError { message: rpc_fail_message("debug_traceBlockByNumber(prestateTracer)", traced) }
+        }
+        let found: std.json.Value = rpc_prestate_for_tx(traced.result, hash, std.u64.MAX)
+        if !found.is_object() {
+            fail RpcError { message: "Block trace has no matching prestate for transaction ${hash}" }
+        }
+        found
+    } else if a_pre.ok && a_pre.result.is_object() {
+        move a_pre.result
+    } else {
+        fail RpcError { message: rpc_fail_message("debug_traceTransaction(prestateTracer)", a_pre) }
+    }
+
+    let blk_params: str = rpc_params_1_bool(blk_hex, false)
+    let a_blk: RpcAttempt = rpc_call(ctx, "eth_getBlockByNumber", blk_params)
+    if !a_blk.ok || !a_blk.result.is_object() {
+        fail RpcError { message: rpc_fail_message("eth_getBlockByNumber", a_blk) }
+    }
+
+    rpc_require_timestamp(a_blk.result)?
+    rpc_build_replay(a_tx.result, a_rcpt.result, state_json, a_blk.result, hash)
+}
+
+pub fn fetch_tx_replay_with_rpc(tx_hash: str, rpc_url: str) -> Option<ReplayTxData> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let data: ReplayTxData = fetch_tx_replay_checked(tx_hash, rpc_url) catch {
+        RpcError { .. } => return .None
+    }
+    return .Some(data)
+}
+
+pub fn fetch_tx_replay(tx_hash: str) -> Option<ReplayTxData> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fetch_tx_replay_with_rpc(tx_hash, "")
+}
+
+/// `block_id` may be a decimal block number ("135618932"), a hex number
+/// ("0x8156574"), a 32-byte block hash ("0x...", 66 chars) or a tag
+/// ("latest" / "finalized" / "safe" / "earliest").
+pub fn rpc_normalize_block_id(raw: str) -> str {
+    let s: str = raw.trim()
+    if s == "" {
+        return "latest"
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        return rpc_ascii_lower(s)
+    }
+    let is_dec: bool = for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' {
+            break false
+        }
+    } else {
+        true
+    }
+    if is_dec {
+        let n: u64 = std.num.parse_u64(s) ?? 0
+        return blood_u256.U256.from_u64(n).to_hex()
+    }
+    rpc_ascii_lower(s)
+}
+
+/// Returns the prestate `result` object for the tx at `idx` from a
+/// debug_traceBlockByNumber prestateTracer array. Entries are `{txHash, result}`;
+/// match by txHash when present (case-insensitive), else fall back to the index.
+priv fn rpc_prestate_for_tx(trace_list: std.json.Value, tx_hash: str, idx: u64) -> std.json.Value {
+    let want: str = rpc_ascii_lower(tx_hash)
+    let n: u64 = trace_list.len()
+    if idx < n {
+        let e_idx: std.json.Value = trace_list.at(idx) ?? std.json.Value.Null
+        let h_idx: str = rpc_ascii_lower(rj_str(e_idx, "txHash"))
+        if h_idx == "" || h_idx == want {
+            return e_idx.get("result") ?? std.json.Value.Null
+        }
+    }
+    for i in 0..n {
+        let e: std.json.Value = trace_list.at(i) ?? std.json.Value.Null
+        if rpc_ascii_lower(rj_str(e, "txHash")) == want {
+            return e.get("result") ?? std.json.Value.Null
+        }
+    }
+    // An explicit conflicting txHash takes precedence over the index.
+    std.json.Value.Null
+}
+
+/// Fetches a whole block for replay: block with full tx objects, block receipts,
+/// and a per-tx prestateTracer trace for the block. Each ReplayTxData in `txs`
+/// carries its own prestate snapshot and the shared BlockEnv.
+pub fn fetch_block_replay_checked(
+    block_id: str,
+    rpc_url: str,
+) -> BlockReplayData needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RpcError } {
+    let id: str = rpc_normalize_block_id(block_id)
+    let ctx: RpcContext = RpcContext.new(rpc_url)
+    let use_hash: bool = id.len() == 66 && id.starts_with("0x")
+
+    let a_blk: RpcAttempt = if use_hash {
+        rpc_call(ctx, "eth_getBlockByHash", rpc_params_1_bool(id, true))
+    } else {
+        rpc_call(ctx, "eth_getBlockByNumber", rpc_params_1_bool(id, true))
+    }
+    if !a_blk.ok || !a_blk.result.is_object() {
+        fail RpcError { message: rpc_fail_message("eth_getBlockByNumber", a_blk) }
+    }
+    let num_hex: str = rj_str(a_blk.result, "number")
+    let txs_v: std.json.Value = a_blk.result.get("transactions") ?? std.json.Value.Null
+    if !txs_v.is_array() {
+        fail RpcError { message: "block ${id} response has no transactions array" }
+    }
+    let n_txs: u64 = txs_v.len()
+
+    let a_rcpts: RpcAttempt = rpc_call(ctx, "eth_getBlockReceipts", rpc_params_1(num_hex))
+    if !a_rcpts.ok || !a_rcpts.result.is_array() {
+        fail RpcError { message: rpc_fail_message("eth_getBlockReceipts", a_rcpts) }
+    }
+    let n_rcpts: u64 = a_rcpts.result.len()
+    if n_rcpts != n_txs {
+        fail RpcError { message: "eth_getBlockReceipts returned ${n_rcpts} receipts for ${n_txs} transactions in block ${num_hex}" }
+    }
+
+    let trace_params: str = rpc_params_trace_prestate(num_hex)
+    let a_trace: RpcAttempt = rpc_call(ctx, "debug_traceBlockByNumber", trace_params)
+    if !a_trace.ok || !a_trace.result.is_array() {
+        fail RpcError { message: rpc_fail_message("debug_traceBlockByNumber(prestateTracer)", a_trace) }
+    }
+    let n_trace: u64 = a_trace.result.len()
+    if n_trace != n_txs {
+        fail RpcError { message: "debug_traceBlockByNumber returned ${n_trace} trace entries for ${n_txs} transactions in block ${num_hex}" }
+    }
+
+    rpc_require_timestamp(a_blk.result)?
+    let block_env: monocyte.BlockEnv = rpc_parse_block_env(a_blk.result)
+    let txs_out: Vec<ReplayTxData> = Vec.with_capacity<ReplayTxData>(n_txs)
+    for ti in 0..n_txs {
+        let tx_v: std.json.Value = txs_v.at(ti) ?? std.json.Value.Null
+        if !tx_v.is_object() {
+            fail RpcError { message: "block ${num_hex} transaction ${ti} is not a full transaction object" }
+        }
+        let txh: str = rj_str(tx_v, "hash")
+        let rcpt_v: std.json.Value = a_rcpts.result.at(ti) ?? std.json.Value.Null
+        let pre_v: std.json.Value = rpc_prestate_for_tx(a_trace.result, txh, ti)
+        if !pre_v.is_object() {
+            fail RpcError { message: "debug_traceBlockByNumber entry ${ti} (tx ${txh}) has no prestate result" }
+        }
+        let r: ReplayTxData = rpc_build_replay(tx_v, rcpt_v, pre_v, a_blk.result, txh)
+        txs_out.push(move r)
+    }
+    BlockReplayData {
+        block: move block_env,
+        txs: move txs_out,
+    }
+}
+
+/// Fetches block (full txs) + block receipts + prestate trace for a block
+/// NUMBER in ONE JSON-RPC batch HTTP request (`cyte live` deep analysis) and
+/// builds the same BlockReplayData as `fetch_block_replay_checked`.
+pub fn fetch_block_replay_batched(
+    block_id: str,
+    rpc_url: str,
+) -> BlockReplayData needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RpcError } {
+    let id: str = rpc_normalize_block_id(block_id)
+    if id.len() == 66 && id.starts_with("0x") {
+        fail RpcError { message: "fetch_block_replay_batched requires a block number, got hash ${id}" }
+    }
+    let ctx: RpcContext = RpcContext.new(rpc_url)
+    // Deep is optional: bound the wait so a slow/throttled trace call fails the
+    // deep entry instead of starving the live feed.
+    ctx.timeout_s = 4u64
+    ctx.total_timeout_s = 5u64
+    let body: str = "[${rpc_batch_item(1u64, "eth_getBlockByNumber", rpc_params_1_bool(id, true))},${rpc_batch_item(2u64, "eth_getBlockReceipts", rpc_params_1(id))},${rpc_batch_item(3u64, "debug_traceBlockByNumber", rpc_params_trace_prestate(id))}]"
+    let att: RpcBatchAttempt = rpc_call_batch(ctx, body)
+    if !att.ok {
+        fail RpcError { message: "batch fetch failed via ${att.endpoint}: ${att.error}" }
+    }
+    let blk_item: RpcItem = rpc_batch_get(att.result, 1u64)
+    let rc_item: RpcItem = rpc_batch_get(att.result, 2u64)
+    let tr_item: RpcItem = rpc_batch_get(att.result, 3u64)
+    if !blk_item.ok || !blk_item.result.is_object() {
+        fail RpcError { message: "eth_getBlockByNumber batch item failed: ${blk_item.error}" }
+    }
+    if !rc_item.ok || !rc_item.result.is_array() {
+        fail RpcError { message: "eth_getBlockReceipts batch item failed: ${rc_item.error}" }
+    }
+    if !tr_item.ok || !tr_item.result.is_array() {
+        fail RpcError { message: "debug_traceBlockByNumber(prestateTracer) batch item failed: ${tr_item.error}" }
+    }
+    let blk_v: std.json.Value = blk_item.result
+    let rcpts_v: std.json.Value = rc_item.result
+    let trace_v: std.json.Value = tr_item.result
+    let num_hex: str = rj_str(blk_v, "number")
+    let txs_v: std.json.Value = blk_v.get("transactions") ?? std.json.Value.Null
+    if !txs_v.is_array() {
+        fail RpcError { message: "block ${id} response has no transactions array" }
+    }
+    let n_txs: u64 = txs_v.len()
+    let n_rcpts: u64 = rcpts_v.len()
+    if n_rcpts != n_txs {
+        fail RpcError { message: "eth_getBlockReceipts returned ${n_rcpts} receipts for ${n_txs} transactions in block ${num_hex}" }
+    }
+    let n_trace: u64 = trace_v.len()
+    if n_trace != n_txs {
+        fail RpcError { message: "debug_traceBlockByNumber returned ${n_trace} trace entries for ${n_txs} transactions in block ${num_hex}" }
+    }
+    rpc_require_timestamp(blk_v)?
+    let block_env: monocyte.BlockEnv = rpc_parse_block_env(blk_v)
+    let txs_out: Vec<ReplayTxData> = Vec.with_capacity<ReplayTxData>(n_txs)
+    for ti in 0..n_txs {
+        let tx_v: std.json.Value = txs_v.at(ti) ?? std.json.Value.Null
+        if !tx_v.is_object() {
+            fail RpcError { message: "block ${num_hex} transaction ${ti} is not a full transaction object" }
+        }
+        let txh: str = rj_str(tx_v, "hash")
+        let rcpt_v: std.json.Value = rcpts_v.at(ti) ?? std.json.Value.Null
+        let pre_v: std.json.Value = rpc_prestate_for_tx(trace_v, txh, ti)
+        if !pre_v.is_object() {
+            fail RpcError { message: "debug_traceBlockByNumber entry ${ti} (tx ${txh}) has no prestate result" }
+        }
+        let r: ReplayTxData = rpc_build_replay(tx_v, rcpt_v, pre_v, blk_v, txh)
+        txs_out.push(move r)
+    }
+    BlockReplayData { block: move block_env, txs: move txs_out }
+}
+
+pub fn fetch_block_replay_with_rpc(block_id: str, rpc_url: str) -> Option<BlockReplayData> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let data: BlockReplayData = fetch_block_replay_checked(block_id, rpc_url) catch {
+        RpcError { .. } => return .None
+    }
+    return .Some(data)
+}
+
+pub fn fetch_block_replay(block_id: str) -> Option<BlockReplayData> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fetch_block_replay_with_rpc(block_id, "")
+}

@@ -1,0 +1,303 @@
+namespace cyte
+
+// =============================================================================
+// Network-free tests for cli/block_cmd.blood + cli/pages_cmd.blood helpers:
+// page-report merge, prestate -> base-state reconstruction/filtering, system-tx
+// detection, parallel report summarization, and JSON/percentage formatting.
+// =============================================================================
+
+priv fn bt_stat(
+    addr: u64,
+    page: u64,
+    reads: u64,
+    writes: u64,
+    gas: u64,
+    cold: u64,
+) -> monocyte.PageStat {
+    monocyte.PageStat {
+        address: monocyte.Address.from_u64(addr),
+        page: blood_u256.U256.from_u64(page),
+        reads: reads,
+        writes: writes,
+        gas_spent: gas,
+        cold_loads: cold,
+    }
+}
+
+test "block_t_page_stat_add_and_merge_reports" {
+    let a: monocyte.PageStat = bt_stat(0xaa, 1, 2, 1, 100, 1)
+    let b: monocyte.PageStat = bt_stat(0xaa, 1, 3, 2, 900, 0)
+    let sum: monocyte.PageStat = block_page_stat_add(a, b)
+    assert sum.address == a.address
+    assert sum.page == a.page
+    assert sum.reads == 5
+    assert sum.writes == 3
+    assert sum.gas_spent == 1000
+    assert sum.cold_loads == 1
+
+    // Report A: 0xaa/1 (gas 100), 0xbb/0 (gas 8100)
+    let pa: Vec<monocyte.PageStat> = Vec.new<monocyte.PageStat>()
+    pa.push(bt_stat(0xaa, 1, 2, 1, 100, 1))
+    pa.push(bt_stat(0xbb, 0, 1, 0, 8100, 1))
+    let ra: monocyte.PageReport = monocyte.PageReport {
+        pages: move pa,
+        total_storage_gas: 8200,
+        total_gas_used: 22000,
+        page_count: 2,
+    }
+    // Report B: 0xaa/1 (gas 900), 0xcc/5 (gas 29200)
+    let pb: Vec<monocyte.PageStat> = Vec.new<monocyte.PageStat>()
+    pb.push(bt_stat(0xaa, 1, 3, 2, 900, 0))
+    pb.push(bt_stat(0xcc, 5, 0, 1, 29200, 0))
+    let rb: monocyte.PageReport = monocyte.PageReport {
+        pages: move pb,
+        total_storage_gas: 30100,
+        total_gas_used: 40000,
+        page_count: 2,
+    }
+    let reports: Vec<monocyte.PageReport> = Vec.new<monocyte.PageReport>()
+    reports.push(move ra)
+    reports.push(move rb)
+    let merged: monocyte.PageReport = merge_page_reports(reports)
+    assert merged.page_count == 3
+    assert merged.total_storage_gas == 38300
+    assert merged.total_gas_used == 62000
+    assert merged.pages.len() == 3
+    // Sorted by gas_spent descending: 0xcc/5 (29200), 0xbb/0 (8100), 0xaa/1 (1000)
+    assert merged.pages[0].address == monocyte.Address.from_u64(0xcc)
+    assert merged.pages[0].page == blood_u256.U256.from_u64(5)
+    assert merged.pages[0].gas_spent == 29200
+    assert merged.pages[1].address == monocyte.Address.from_u64(0xbb)
+    assert merged.pages[1].gas_spent == 8100
+    assert merged.pages[2].address == monocyte.Address.from_u64(0xaa)
+    assert merged.pages[2].reads == 5
+    assert merged.pages[2].writes == 3
+    assert merged.pages[2].gas_spent == 1000
+    assert merged.pages[2].cold_loads == 1
+
+    // Empty merge
+    let empty_reports: Vec<monocyte.PageReport> = Vec.new<monocyte.PageReport>()
+    let empty: monocyte.PageReport = merge_page_reports(empty_reports)
+    assert empty.page_count == 0
+    assert empty.pages.len() == 0
+    assert empty.total_storage_gas == 0
+    assert empty.total_gas_used == 0
+}
+
+test "block_t_prestate_merge_filters_earlier_writes" {
+    let a: monocyte.Address = monocyte.Address.from_u64(0xaa)
+    let b: monocyte.Address = monocyte.Address.from_u64(0xbb)
+    let s5: blood_u256.U256 = blood_u256.U256.from_u64(5)
+    let s200: blood_u256.U256 = blood_u256.U256.from_u64(200)
+    let s300: blood_u256.U256 = blood_u256.U256.from_u64(300)
+
+    // tx0 prestate: account A with code, slots 5 and 200.
+    let st0: monocyte.WorldState = monocyte.WorldState.new()
+    st0.set_account(a, blood_u256.U256.from_u64(100), 1, [0x60u8, 0x00u8])
+    st0.set_storage(a, s5, blood_u256.U256.from_u64(7))
+    st0.set_storage(a, s200, blood_u256.U256.from_u64(9))
+
+    let base: monocyte.WorldState = monocyte.WorldState.new()
+    let earlier: Set<monocyte.AccessKey> = Set.new<monocyte.AccessKey>()
+    let snap0: PrestateSnapshot = snapshot_prestate(st0)
+    assert snap0.accounts.len() == 1
+    assert snap0.slots.len() == 2
+    let ms0: BaseMergeStats = apply_prestate_snapshot(mut base, snap0, earlier)
+    assert ms0.accounts_added == 1
+    assert ms0.accounts_skipped == 0
+    assert ms0.slots_added == 2
+    assert ms0.slots_skipped == 0
+    assert base.balance_of(a) == blood_u256.U256.from_u64(100)
+    assert base.nonce_of(a) == 1
+    assert base.sload(a, s5) == blood_u256.U256.from_u64(7)
+    assert base.sload(a, s200) == blood_u256.U256.from_u64(9)
+    let code_a: Vec<u8> = base.copy_code(a)
+    assert code_a.len() == 2
+    assert code_a[0] == 0x60u8
+    assert code_a[1] == 0x00u8
+
+    // Simulate tx0 writes: nonce of A, slot 5 of A.
+    let _i1 = earlier.insert(monocyte.AccessKey.Nonce { address: a })
+    let _i2 = earlier.insert(monocyte.AccessKey.Storage { address: a, slot: s5 })
+
+    // tx1 prestate: A has post-tx0 nonce/balance, changed slot 5, new slot 300; new account B.
+    let st1: monocyte.WorldState = monocyte.WorldState.new()
+    st1.set_account(a, blood_u256.U256.from_u64(99), 2, [0x60u8, 0x00u8])
+    st1.set_storage(a, s5, blood_u256.U256.from_u64(77))
+    st1.set_storage(a, s300, blood_u256.U256.from_u64(11))
+    st1.set_account(b, blood_u256.U256.from_u64(5), 0, [])
+    let snap1: PrestateSnapshot = snapshot_prestate(st1)
+    let ms1: BaseMergeStats = apply_prestate_snapshot(mut base, snap1, earlier)
+    // A skipped (Nonce written earlier); B added (untouched earlier).
+    assert ms1.accounts_added == 1
+    assert ms1.accounts_skipped == 1
+    // slot 5 skipped (Storage written earlier); slot 300 added.
+    assert ms1.slots_added == 1
+    assert ms1.slots_skipped == 1
+    // Block-start values for A are preserved.
+    assert base.balance_of(a) == blood_u256.U256.from_u64(100)
+    assert base.nonce_of(a) == 1
+    assert base.sload(a, s5) == blood_u256.U256.from_u64(7)
+    assert base.sload(a, s300) == blood_u256.U256.from_u64(11)
+    assert base.balance_of(b) == blood_u256.U256.from_u64(5)
+
+    // snapshot_prestate round-trips code bytes (independent copies).
+    let snap2: PrestateSnapshot = snapshot_prestate(base)
+    assert snap2.accounts.len() == 2
+    assert snap2.slots.len() == 3
+}
+
+test "block_t_system_tx_detection" {
+    assert block_system_sender().to_hex() == "0x6f49a8f621353f12378d0046e7d7e4b9b249dc9e"
+
+    let normal: monocyte.TxEnv = monocyte.TxEnv.default()
+    assert !is_system_tx(normal)
+    assert normal.gas_limit == 30_000_000
+
+    // gas_limit == 0 -> system
+    let zero_gas: monocyte.TxEnv = monocyte.TxEnv.default()
+    zero_gas.gas_limit = 0
+    assert is_system_tx(zero_gas)
+
+    // sender (origin) == Monad system sender -> system
+    let sys_sender: monocyte.TxEnv = monocyte.TxEnv.default()
+    sys_sender.origin = block_system_sender()
+    sys_sender.gas_limit = 21000
+    assert is_system_tx(sys_sender)
+
+    // caller == system sender -> system
+    let sys_caller: monocyte.TxEnv = monocyte.TxEnv.default()
+    sys_caller.caller = block_system_sender()
+    assert is_system_tx(sys_caller)
+
+    // copy_tx / copy_block are independent copies
+    let tx_copy: monocyte.TxEnv = block_copy_tx(normal)
+    assert tx_copy.gas_limit == normal.gas_limit
+    assert tx_copy.origin == normal.origin
+    let blk: monocyte.BlockEnv = monocyte.BlockEnv.default()
+    let blk_copy: monocyte.BlockEnv = block_copy_block(blk)
+    assert blk_copy.number == blk.number
+    assert blk_copy.chain_id == blk.chain_id
+}
+
+test "block_t_parallel_summary_and_speedup" {
+    let empty: ParallelSummary = empty_parallel_summary()
+    assert !empty.ran
+    assert empty.critical_path == 0
+    assert empty.wave_counts.len() == 0
+
+    let infos: Vec<monocyte.TxParallelInfo> = Vec.new<monocyte.TxParallelInfo>()
+    let c0: Vec<u64> = Vec.new<u64>()
+    infos.push(monocyte.TxParallelInfo {
+        index: 0,
+        gas_used: 21000,
+        reexecuted: false,
+        conflict_with: move c0,
+        wave: 0,
+        reads: 4,
+        writes: 2,
+    })
+    let c1: Vec<u64> = Vec.new<u64>()
+    c1.push(0)
+    infos.push(monocyte.TxParallelInfo {
+        index: 1,
+        gas_used: 30000,
+        reexecuted: true,
+        conflict_with: move c1,
+        wave: 1,
+        reads: 5,
+        writes: 3,
+    })
+    let c2: Vec<u64> = Vec.new<u64>()
+    c2.push(0)
+    c2.push(1)
+    infos.push(monocyte.TxParallelInfo {
+        index: 2,
+        gas_used: 40000,
+        reexecuted: true,
+        conflict_with: move c2,
+        wave: 1,
+        reads: 6,
+        writes: 1,
+    })
+    let rep: monocyte.ParallelReport = monocyte.ParallelReport {
+        tx_count: 3,
+        reexecutions: 2,
+        conflict_edges: 3,
+        critical_path_txs: 2,
+        serial_equivalent: true,
+        txs: move infos,
+    }
+    let s: ParallelSummary = summarize_parallel(rep)
+    assert s.ran
+    assert s.tx_count == 3
+    assert s.conflicts == 3
+    assert s.reexecutions == 2
+    assert s.critical_path == 2
+    assert s.max_wave == 1
+    assert s.serial_equivalent
+    assert s.waves.len() == 3
+    assert s.waves[0] == 0
+    assert s.waves[1] == 1
+    assert s.waves[2] == 1
+    assert s.wave_counts.len() == 2
+    assert s.wave_counts[0] == 1
+    assert s.wave_counts[1] == 2
+    assert s.conflict_with[0].len() == 0
+    assert s.conflict_with[1].len() == 1
+    assert s.conflict_with[2].len() == 2
+    assert s.conflict_with[2][1] == 1
+    assert !s.reexecuted[0]
+    assert s.reexecuted[1]
+    assert s.gas_used[2] == 40000
+    assert s.reads[1] == 5
+    assert s.writes[2] == 1
+
+    assert block_speedup_str(3, 2) == "1.5"
+    assert block_speedup_str(46, 4) == "11.5"
+    assert block_speedup_str(0, 0) == "0.0"
+    assert block_speedup_str(10, 0) == "0.0"
+}
+
+test "block_t_json_pct_padding_and_mismatch_reason" {
+    assert block_format_pct(1, 4) == "25.0%"
+    assert block_format_pct(1, 3) == "33.3%"
+    assert block_format_pct(0, 0) == "0.0%"
+    assert block_format_pct(100, 100) == "100.0%"
+    assert block_json_bool(true) == "true"
+    assert block_json_bool(false) == "false"
+
+    assert block_pad_left("7", 3) == "  7"
+    assert block_pad_left("1234", 3) == "1234"
+    assert block_pad_right("ab", 4) == "ab  "
+    assert block_pad_right("abcd", 4) == "abcd"
+
+    let v: Vec<u64> = Vec.new<u64>()
+    assert block_u64_vec_json(v) == "[]"
+    v.push(3)
+    v.push(1)
+    v.push(2)
+    assert block_u64_vec_json(v) == "[3,1,2]"
+
+    // JSON escaping of a quote/backslash/newline-bearing reason.
+    let reason: str = "a\"b\\c"
+    let esc: str = rpc_json_escape(reason)
+    assert esc == "a\\\"b\\\\c"
+    let parsed: std.json.Value = std.json.Value.parse("\"${esc}\"") catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+    if parsed.as_str() is .Some(ps) {
+        assert ps == reason
+    } else {
+        assert false
+    }
+
+    // Mismatch reason builder
+    assert block_mismatch_reason(true, true, false, "SUCCESS (SuccessReason.Stop)", true, 0, 0) == ""
+    let r1: str = block_mismatch_reason(false, true, true, "HALT (HaltReason.InvalidOpcode)", true, 0, 0)
+    assert r1 == "tx_invalid; status: replayed=HALT (HaltReason.InvalidOpcode) receipt=ok"
+    let r2: str = block_mismatch_reason(true, false, false, "SUCCESS (SuccessReason.Return)", true, 3, 0)
+    assert r2 == "logs: expected=3 replayed=0"
+    let r3: str = block_mismatch_reason(false, false, false, "REVERT", false, 1, 0)
+    assert r3 == "status: replayed=REVERT receipt=failed; logs: expected=1 replayed=0"
+}

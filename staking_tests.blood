@@ -1,0 +1,978 @@
+namespace monocyte
+
+// =============================================================================
+// Monad staking precompile (0x1000) regression tests
+// =============================================================================
+
+priv fn st_make_evm() -> Evm {
+    let evm: Evm = Evm.new(SpecId.MonadTen)
+    evm.block.chain_id = blood_u256.U256.from_u64(143)
+    evm.block.basefee = blood_u256.ZERO
+    evm
+}
+
+priv fn st_tx(caller: Address, to: Address, gas_limit: u64) -> TxEnv {
+    let tx: TxEnv = TxEnv.default()
+    tx.origin = caller
+    tx.caller = caller
+    tx.to = .Some(to)
+    tx.value = blood_u256.ZERO
+    tx.gas_limit = gas_limit
+    tx.gas_price = blood_u256.ZERO
+    tx
+}
+
+// 32-byte storage word for a left-aligned u64 (Monad staking global slot encoding).
+priv fn st_left_u64(v: u64) -> blood_u256.U256 {
+    blood_u256.U256 { w3: v, w2: 0u64, w1: 0u64, w0: 0u64 }
+}
+
+// -----------------------------------------------------------------------------
+// Forwarder bytecode helpers
+//
+// Contract copies its own calldata to mem[0..], CALLs 0x1000 with an explicit
+// gas amount (PUSH4), then either:
+//   * flag mode: MSTORE the CALL success flag and RETURN 32 bytes (no memory
+//     expansion beyond the calldata copy, so tx gas deltas isolate the
+//     precompile gas exactly), or
+//   * return mode: POP the flag and RETURN the returndata (works on revert too).
+// -----------------------------------------------------------------------------
+
+priv fn st_hex8(v: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    let i: u64 = 0
+    while i < 8 {
+        let shift: u64 = (7 - i) * 4
+        buf.push_byte(digits.byte(((v >> shift) & 0xFu64)))
+        i += 1
+    }
+    buf.to_str() ?? ""
+}
+
+// 36 6000 6000 37                         CALLDATACOPY(0, 0, CALLDATASIZE)
+// 6000 6000 36 6000 6000 611000 63<gas>   CALL args: ret(0,0) args(0,size) val=0 to=0x1000 gas
+// f1 6000 52                               CALL; MSTORE(0, flag)
+// 6020 6000 f3                             RETURN(0, 32)
+priv fn st_code_flag(gas: u64) -> str {
+    "36600060003760006000366000600061100063${st_hex8(gas)}f160005260206000f3"
+}
+
+// Same call but POP flag, RETURNDATACOPY(0,0,RETURNDATASIZE), RETURN(0,RETURNDATASIZE).
+priv fn st_code_return(gas: u64) -> str {
+    "36600060003760006000366000600061100063${st_hex8(gas)}f1503d600060003e3d6000f3"
+}
+
+// Same as st_code_return but sends 1 wei value to 0x1000 (non-payable guard test).
+priv fn st_code_return_value1(gas: u64) -> str {
+    "36600060003760006000366000600161100063${st_hex8(gas)}f1503d600060003e3d6000f3"
+}
+
+priv fn st_evm_code(code_hex: str) -> Evm {
+    let evm: Evm = st_make_evm()
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, hex_decode(code_hex) ?? Vec.new<u8>())
+    evm
+}
+
+priv fn st_evm_code_bal(code_hex: str, bal: blood_u256.U256) -> Evm {
+    let evm: Evm = st_make_evm()
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, bal, 0, hex_decode(code_hex) ?? Vec.new<u8>())
+    evm
+}
+
+priv fn st_run(mut evm: Evm, calldata: [u8], gas_limit: u64) -> ExecutionResult {
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let tx: TxEnv = st_tx(sender, target, gas_limit)
+    let data: Vec<u8> = Vec.with_capacity<u8>(calldata.len())
+    data.push_bytes(calldata)
+    tx.data = data
+    evm.transact(move tx)
+}
+
+priv fn st_result_output(res: ExecutionResult) -> Vec<u8> {
+    match res.outcome {
+        .Success { output, .. } => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(output.len())
+            out.push_bytes(output)
+            out
+        }
+        _ => Vec.new<u8>()
+    }
+}
+
+priv fn st_out_word(out: [u8], idx: u64) -> blood_u256.U256 {
+    let b: [u8; 32] = [0u8; 32]
+    let base: u64 = idx * 32
+    for i in 0..32 {
+        b[i] = out[base + i]
+    }
+    blood_u256.U256.from_be_bytes(b) ?? blood_u256.ZERO
+}
+
+priv fn st_ascii(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    out.push_bytes(raw)
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Calldata + test-local storage key builders
+// -----------------------------------------------------------------------------
+
+priv fn st_sel_cd(sel: str) -> Vec<u8> {
+    hex_decode(sel) ?? Vec.new<u8>()
+}
+
+priv fn st_push_u64_word(mut cd: Vec<u8>, v: u64) {
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0..8 {
+        b[24 + i] = ((v >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    for i in 0..32 {
+        cd.push(b[i])
+    }
+}
+
+priv fn st_push_addr_word(mut cd: Vec<u8>, a: Address) {
+    let b: [u8; 20] = a.to_bytes()
+    for _ in 0..12 {
+        cd.push(0u8)
+    }
+    for i in 0..20 {
+        cd.push(b[i])
+    }
+}
+
+// Dirty-high-bits variant: fills the high 12 bytes of an address word with 0xFF.
+priv fn st_push_dirty_addr_word(mut cd: Vec<u8>, a: Address) {
+    let b: [u8; 20] = a.to_bytes()
+    for _ in 0..12 {
+        cd.push(0xFFu8)
+    }
+    for i in 0..20 {
+        cd.push(b[i])
+    }
+}
+
+// Dirty-high-bits variant: fills the high 24 bytes of a uint64 word with 0xFF.
+priv fn st_push_dirty_u64_word(mut cd: Vec<u8>, v: u64) {
+    for _ in 0..24 {
+        cd.push(0xFFu8)
+    }
+    for i in 0..8 {
+        cd.push(((v >> ((7 - i) * 8)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn st_key_u64(ns: u8, id: u64, slot: u8) -> blood_u256.U256 {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = ns
+    for i in 0..8 {
+        key[1 + i] = ((id >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    key[31] = slot
+    blood_u256.U256.from_be_bytes(key) ?? blood_u256.ZERO
+}
+
+priv fn st_key_del(val_id: u64, addr: Address, slot: u8) -> blood_u256.U256 {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = 0x0bu8
+    for i in 0..8 {
+        key[1 + i] = ((val_id >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    let ab: [u8; 20] = addr.to_bytes()
+    for i in 0..20 {
+        key[9 + i] = ab[i]
+    }
+    key[31] = slot
+    blood_u256.U256.from_be_bytes(key) ?? blood_u256.ZERO
+}
+
+priv fn st_key_wd(val_id: u64, addr: Address, wd: u8, slot: u8) -> blood_u256.U256 {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = 0x0cu8
+    for i in 0..8 {
+        key[1 + i] = ((val_id >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    let ab: [u8; 20] = addr.to_bytes()
+    for i in 0..20 {
+        key[9 + i] = ab[i]
+    }
+    key[29] = wd
+    key[31] = slot
+    blood_u256.U256.from_be_bytes(key) ?? blood_u256.ZERO
+}
+
+priv fn st_key_valset(base_ns: u8, idx: u64) -> blood_u256.U256 {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = base_ns
+    for i in 0..8 {
+        key[24 + i] = ((idx >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    blood_u256.U256.from_be_bytes(key) ?? blood_u256.ZERO
+}
+
+// Packs a ListNode into delegator slots 6-7 (reference layout from monad-revm types.rs).
+priv fn st_put_node(
+    mut evm: Evm,
+    val_id: u64,
+    delegator: Address,
+    inext: u64,
+    iprev: u64,
+    anext: Address,
+    aprev: Address,
+) {
+    let s6: [u8; 32] = [0u8; 32]
+    let s7: [u8; 32] = [0u8; 32]
+    for i in 0..8 {
+        s6[i] = ((inext >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+        s6[8 + i] = ((iprev >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    let ab: [u8; 20] = anext.to_bytes()
+    let pb: [u8; 20] = aprev.to_bytes()
+    for i in 0..16 {
+        s6[16 + i] = ab[i]
+    }
+    for i in 0..4 {
+        s7[i] = ab[16 + i]
+    }
+    for i in 0..20 {
+        s7[4 + i] = pb[i]
+    }
+    evm.state.set_storage(
+        STAKING_PRECOMPILE_ADDRESS,
+        st_key_del(val_id, delegator, 6u8),
+        blood_u256.U256.from_be_bytes(s6) ?? blood_u256.ZERO,
+    )
+    evm.state.set_storage(
+        STAKING_PRECOMPILE_ADDRESS,
+        st_key_del(val_id, delegator, 7u8),
+        blood_u256.U256.from_be_bytes(s7) ?? blood_u256.ZERO,
+    )
+}
+
+const ST_SENTINEL_ADDR_HEX: str = "0xffffffffffffffffffffffffffffffffffffffff"
+
+// =============================================================================
+// Existing global getters
+// =============================================================================
+
+// Bytecode: CALL 0x1000 with selector `sel` at mem[0..4], copy ret into mem[0x20..],
+// POP success flag, RETURN the returndata.  (CALL uses gas=100000, value=0.)
+// For selector 0xfbacb0be (getProposerValId): exec = 15+21+201+2+3+3 = 245 gas.
+// For selector 0x757991a8 (getEpoch):        exec = 15+21+301+2+3+3 = 345 gas.
+const ST_CODE_GET_PROPOSER: str = "63fbacb0be60e01b60005260206020600460006000611000620186a0f15060206020f3"
+const ST_CODE_GET_EPOCH: str = "63757991a860e01b60005260406020600460006000611000620186a0f15060406020f3"
+
+test "staking_get_proposer_val_id_matches_prestate_and_gas" {
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let evm: Evm = st_make_evm()
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, hex_decode(ST_CODE_GET_PROPOSER) ?? Vec.new<u8>())
+    // Global slot 4 = proposer validator id (left-aligned u64 0xa5), as in real prestate.
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, blood_u256.U256.from_u64(4), st_left_u64(0xa5u64))
+    // Exact gas: 21,000 intrinsic + 245 execution (100 warm access + 1 mem + 100 staking + pushes).
+    // Before the fix (0x1000 failed closed consuming all forwarded gas) this halts OutOfGas.
+    let tx: TxEnv = st_tx(sender, target, 21_245)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert res.gas_used == 21_245
+    match res.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 32
+            for i in 0..24 { assert output[i] == 0u8 }
+            for i in 24..31 { assert output[i] == 0u8 }
+            assert output[31] == 0xa5u8
+        }
+        _ => { assert false }
+    }
+}
+
+test "staking_get_epoch_encodes_epoch_and_boundary" {
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let evm: Evm = st_make_evm()
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, hex_decode(ST_CODE_GET_EPOCH) ?? Vec.new<u8>())
+    // Global slot 1 = epoch (left-aligned u64 7), slot 2 = in-boundary flag (non-zero).
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, blood_u256.U256.from_u64(1), st_left_u64(7u64))
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, blood_u256.U256.from_u64(2), blood_u256.U256.from_u64(1))
+    // Exact gas: 21,000 intrinsic + 345 execution (100 warm access + 1 mem + 200 staking + pushes).
+    let tx: TxEnv = st_tx(sender, target, 21_345)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert res.gas_used == 21_345
+    match res.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 64
+            for i in 0..31 { assert output[i] == 0u8 }
+            assert output[31] == 7u8
+            for i in 32..63 { assert output[i] == 0u8 }
+            assert output[63] == 1u8
+        }
+        _ => { assert false }
+    }
+}
+
+// =============================================================================
+// getValidator(uint64)
+// =============================================================================
+
+priv fn st_setup_validator(mut evm: Evm, val_id: u64) {
+    let stake: blood_u256.U256 = blood_u256.U256.from_hex("0x1111111111111111111111111111111111111111111111111111111111111111") ?? blood_u256.ZERO
+    let acc: blood_u256.U256 = blood_u256.U256.from_hex("0x2222222222222222222222222222222222222222222222222222222222222222") ?? blood_u256.ZERO
+    let commission: blood_u256.U256 = blood_u256.U256.from_hex("0x3333333333333333333333333333333333333333333333333333333333333333") ?? blood_u256.ZERO
+    let unclaimed: blood_u256.U256 = blood_u256.U256.from_hex("0x4444444444444444444444444444444444444444444444444444444444444444") ?? blood_u256.ZERO
+    let cons_stake: blood_u256.U256 = blood_u256.U256.from_u64(0x5555)
+    let cons_comm: blood_u256.U256 = blood_u256.U256.from_u64(0x6666)
+    let snap_stake: blood_u256.U256 = blood_u256.U256.from_u64(0x7777)
+    let snap_comm: blood_u256.U256 = blood_u256.U256.from_u64(0x8888)
+
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x09u8, val_id, 0u8), stake)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x09u8, val_id, 1u8), acc)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x09u8, val_id, 2u8), commission)
+
+    let k0: [u8; 32] = [0u8; 32]
+    let k1: [u8; 32] = [0u8; 32]
+    let k2: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        k0[i] = (0x10u64 + i).to_u8()
+        k1[i] = (0x40u64 + i).to_u8()
+        k2[i] = (0x80u64 + i).to_u8()
+    }
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x09u8, val_id, 3u8), blood_u256.U256.from_be_bytes(k0) ?? blood_u256.ZERO)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x09u8, val_id, 4u8), blood_u256.U256.from_be_bytes(k1) ?? blood_u256.ZERO)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x09u8, val_id, 5u8), blood_u256.U256.from_be_bytes(k2) ?? blood_u256.ZERO)
+
+    // Slot 6: auth address (20 bytes) + flags (u64 BE at bytes 20..28) + padding.
+    let auth: Address = Address.from_hex("0x1234567890abcdef1234567890abcdef12345678") ?? ZERO_ADDRESS
+    let ab: [u8; 20] = auth.to_bytes()
+    let af: [u8; 32] = [0u8; 32]
+    for i in 0..20 {
+        af[i] = ab[i]
+    }
+    let flags: u64 = 0x0102030405060708u64
+    for i in 0..8 {
+        af[20 + i] = ((flags >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x09u8, val_id, 6u8), blood_u256.U256.from_be_bytes(af) ?? blood_u256.ZERO)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x09u8, val_id, 7u8), unclaimed)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x04u8, val_id, 0u8), cons_stake)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x04u8, val_id, 1u8), cons_comm)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x05u8, val_id, 0u8), snap_stake)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_u64(0x05u8, val_id, 1u8), snap_comm)
+}
+
+priv fn st_get_validator_cd(val_id: u64) -> Vec<u8> {
+    let cd: Vec<u8> = st_sel_cd("0x2b6d639a")
+    st_push_u64_word(mut cd, val_id)
+    cd
+}
+
+test "staking_get_validator_encoding_and_gas" {
+    let val_id: u64 = 7u64
+    let cd: Vec<u8> = st_get_validator_cd(val_id)
+
+    // Exact gas threshold: 97,200 works, 97,199 is OutOfGas (CALL flag 0).
+    let evm_ok: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_VALIDATOR))
+    st_setup_validator(mut evm_ok, val_id)
+    let res_ok: ExecutionResult = st_run(mut evm_ok, cd, 2_000_000)
+    let ok_gas: u64 = res_ok.gas_used
+    let out_ok: Vec<u8> = st_result_output(res_ok)
+    assert out_ok.len() == 32
+    assert st_out_word(out_ok, 0) == blood_u256.U256.from_u64(1)
+
+    let evm_oog: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_VALIDATOR - 1))
+    st_setup_validator(mut evm_oog, val_id)
+    let res_oog: ExecutionResult = st_run(mut evm_oog, cd, 2_000_000)
+    let oog_gas: u64 = res_oog.gas_used
+    let out_oog: Vec<u8> = st_result_output(res_oog)
+    assert out_oog.len() == 32
+    assert st_out_word(out_oog, 0) == blood_u256.ZERO
+    // Success consumed exactly the requested 97,200 child gas.
+    assert ok_gas - oog_gas == 1u64
+
+    // Full 576-byte ABI output.
+    let evm: Evm = st_evm_code(st_code_return(200_000))
+    st_setup_validator(mut evm, val_id)
+    let out: Vec<u8> = st_result_output(st_run(mut evm, cd, 2_000_000))
+    assert out.len() == 576
+    let auth: Address = Address.from_hex("0x1234567890abcdef1234567890abcdef12345678") ?? ZERO_ADDRESS
+    assert st_out_word(out, 0) == auth.to_u256()
+    assert st_out_word(out, 1) == blood_u256.U256.from_u64(0x0102030405060708u64)
+    assert st_out_word(out, 2) == (blood_u256.U256.from_hex("0x1111111111111111111111111111111111111111111111111111111111111111") ?? blood_u256.ZERO)
+    assert st_out_word(out, 3) == (blood_u256.U256.from_hex("0x2222222222222222222222222222222222222222222222222222222222222222") ?? blood_u256.ZERO)
+    assert st_out_word(out, 4) == (blood_u256.U256.from_hex("0x3333333333333333333333333333333333333333333333333333333333333333") ?? blood_u256.ZERO)
+    assert st_out_word(out, 5) == (blood_u256.U256.from_hex("0x4444444444444444444444444444444444444444444444444444444444444444") ?? blood_u256.ZERO)
+    assert st_out_word(out, 6) == blood_u256.U256.from_u64(0x5555)
+    assert st_out_word(out, 7) == blood_u256.U256.from_u64(0x6666)
+    assert st_out_word(out, 8) == blood_u256.U256.from_u64(0x7777)
+    assert st_out_word(out, 9) == blood_u256.U256.from_u64(0x8888)
+    // Dynamic bytes offsets: secp at 384, bls at 480.
+    assert st_out_word(out, 10) == blood_u256.U256.from_u64(384)
+    assert st_out_word(out, 11) == blood_u256.U256.from_u64(480)
+    assert st_out_word(out, 12) == blood_u256.U256.from_u64(33)
+    // secp = k0[0..32] + k1[0]
+    assert out[416] == 0x10u8
+    assert out[447] == 0x2fu8
+    assert out[448] == 0x40u8
+    // padding 449..480 zero
+    for i in 449..480 {
+        assert out[i] == 0u8
+    }
+    assert st_out_word(out, 15) == blood_u256.U256.from_u64(48)
+    // bls = k1[1..32] + k2[0..17]
+    assert out[512] == 0x41u8
+    assert out[542] == 0x5fu8
+    assert out[543] == 0x80u8
+    assert out[559] == 0x90u8
+    for i in 560..576 {
+        assert out[i] == 0u8
+    }
+
+    // Unknown validator: zero head, offsets/lengths still present.
+    let evm_zero: Evm = st_evm_code(st_code_return(200_000))
+    let out_z: Vec<u8> = st_result_output(st_run(mut evm_zero, cd, 2_000_000))
+    assert out_z.len() == 576
+    for w in 0..10 {
+        assert st_out_word(out_z, w) == blood_u256.ZERO
+    }
+    assert st_out_word(out_z, 10) == blood_u256.U256.from_u64(384)
+    assert st_out_word(out_z, 11) == blood_u256.U256.from_u64(480)
+    assert st_out_word(out_z, 12) == blood_u256.U256.from_u64(33)
+    assert st_out_word(out_z, 15) == blood_u256.U256.from_u64(48)
+}
+
+test "staking_get_validator_literal_storage_key_and_dirty_high_bits" {
+    // Literal slot 6 key for val_id 7: ns 0x09 || val_id(8) || padding(23) + 6.
+    let key_hex: str = "0x0900000000000000070000000000000000000000000000000000000000000006"
+    let auth: Address = Address.from_hex("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? ZERO_ADDRESS
+    let ab: [u8; 20] = auth.to_bytes()
+    let af: [u8; 32] = [0u8; 32]
+    for i in 0..20 {
+        af[i] = ab[i]
+    }
+    af[27] = 0x05u8 // flags = 5
+
+    let evm: Evm = st_evm_code(st_code_return(200_000))
+    evm.state.set_storage(
+        STAKING_PRECOMPILE_ADDRESS,
+        blood_u256.U256.from_hex(key_hex) ?? blood_u256.ZERO,
+        blood_u256.U256.from_be_bytes(af) ?? blood_u256.ZERO,
+    )
+
+    // Dirty high 24 bytes of the uint64 argument word are ignored.
+    let cd: Vec<u8> = st_sel_cd("0x2b6d639a")
+    st_push_dirty_u64_word(mut cd, 7u64)
+    let out: Vec<u8> = st_result_output(st_run(mut evm, cd, 2_000_000))
+    assert out.len() == 576
+    assert st_out_word(out, 0) == auth.to_u256()
+    assert st_out_word(out, 1) == blood_u256.U256.from_u64(5)
+}
+
+// =============================================================================
+// getDelegator(uint64,address)
+// =============================================================================
+
+test "staking_get_delegator_encoding_and_gas" {
+    let val_id: u64 = 5u64
+    let del: Address = Address.from_hex("0xa1b2c3d4e5f60718293a4b5c6d7e8f9012345678") ?? ZERO_ADDRESS
+    let cd: Vec<u8> = st_sel_cd("0x573c1ce0")
+    st_push_u64_word(mut cd, val_id)
+    st_push_addr_word(mut cd, del)
+
+    // Exact gas threshold 184,900.
+    let evm_ok: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_DELEGATOR))
+    let res_ok: ExecutionResult = st_run(mut evm_ok, cd, 2_000_000)
+    let ok_gas: u64 = res_ok.gas_used
+    let out_ok: Vec<u8> = st_result_output(res_ok)
+    assert st_out_word(out_ok, 0) == blood_u256.U256.from_u64(1)
+
+    let evm_oog: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_DELEGATOR - 1))
+    let res_oog: ExecutionResult = st_run(mut evm_oog, cd, 2_000_000)
+    let oog_gas: u64 = res_oog.gas_used
+    let out_oog: Vec<u8> = st_result_output(res_oog)
+    assert st_out_word(out_oog, 0) == blood_u256.ZERO
+    assert ok_gas - oog_gas == 1u64
+
+    let evm: Evm = st_evm_code(st_code_return(300_000))
+    let stake: blood_u256.U256 = blood_u256.U256.from_u64(0x1111)
+    let acc: blood_u256.U256 = blood_u256.U256.from_u64(0x2222)
+    let rewards: blood_u256.U256 = blood_u256.U256.from_u64(0x3333)
+    let delta: blood_u256.U256 = blood_u256.U256.from_u64(0x4444)
+    let next_delta: blood_u256.U256 = blood_u256.U256.from_u64(0x5555)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_del(val_id, del, 0u8), stake)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_del(val_id, del, 1u8), acc)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_del(val_id, del, 2u8), rewards)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_del(val_id, del, 3u8), delta)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_del(val_id, del, 4u8), next_delta)
+    // Slot 5 packs delta_epoch (bytes 0..8) + next_delta_epoch (bytes 8..16).
+    let ep: [u8; 32] = [0u8; 32]
+    let de: u64 = 9u64
+    let nde: u64 = 12u64
+    for i in 0..8 {
+        ep[i] = ((de >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+        ep[8 + i] = ((nde >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_del(val_id, del, 5u8), blood_u256.U256.from_be_bytes(ep) ?? blood_u256.ZERO)
+
+    let out: Vec<u8> = st_result_output(st_run(mut evm, cd, 2_000_000))
+    assert out.len() == 224
+    assert st_out_word(out, 0) == stake
+    assert st_out_word(out, 1) == acc
+    assert st_out_word(out, 2) == rewards
+    assert st_out_word(out, 3) == delta
+    assert st_out_word(out, 4) == next_delta
+    assert st_out_word(out, 5) == blood_u256.U256.from_u64(9)
+    assert st_out_word(out, 6) == blood_u256.U256.from_u64(12)
+}
+
+// =============================================================================
+// getWithdrawalRequest(uint64,address,uint8)
+// =============================================================================
+
+test "staking_get_withdrawal_request_encoding_and_gas" {
+    let val_id: u64 = 3u64
+    let del: Address = Address.from_hex("0xb1b2c3d4e5f60718293a4b5c6d7e8f9012345678") ?? ZERO_ADDRESS
+    let wd: u8 = 2u8
+    let cd: Vec<u8> = st_sel_cd("0x56fa2045")
+    st_push_u64_word(mut cd, val_id)
+    st_push_addr_word(mut cd, del)
+    st_push_u64_word(mut cd, wd.to_u64())
+
+    let evm_ok: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_WITHDRAWAL_REQUEST))
+    let res_ok: ExecutionResult = st_run(mut evm_ok, cd, 2_000_000)
+    let ok_gas: u64 = res_ok.gas_used
+    let out_ok: Vec<u8> = st_result_output(res_ok)
+    assert st_out_word(out_ok, 0) == blood_u256.U256.from_u64(1)
+
+    let evm_oog: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_WITHDRAWAL_REQUEST - 1))
+    let res_oog: ExecutionResult = st_run(mut evm_oog, cd, 2_000_000)
+    let oog_gas: u64 = res_oog.gas_used
+    let out_oog: Vec<u8> = st_result_output(res_oog)
+    assert st_out_word(out_oog, 0) == blood_u256.ZERO
+    assert ok_gas - oog_gas == 1u64
+
+    let evm: Evm = st_evm_code(st_code_return(100_000))
+    let amount: blood_u256.U256 = blood_u256.U256.from_u64(0x123456)
+    let acc: blood_u256.U256 = blood_u256.U256.from_u64(0xabcdef)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_wd(val_id, del, wd, 0u8), amount)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_wd(val_id, del, wd, 1u8), acc)
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_wd(val_id, del, wd, 2u8), st_left_u64(4u64))
+
+    let out: Vec<u8> = st_result_output(st_run(mut evm, cd, 2_000_000))
+    assert out.len() == 96
+    assert st_out_word(out, 0) == amount
+    assert st_out_word(out, 1) == acc
+    assert st_out_word(out, 2) == blood_u256.U256.from_u64(4)
+}
+
+// =============================================================================
+// Validator sets (consensus / snapshot / execution)
+// =============================================================================
+
+test "staking_validator_sets_encoding_pagination_and_gas" {
+    // Consensus set: 3 validators [11, 22, 33], read from index 1.
+    let cd: Vec<u8> = st_sel_cd("0xfb29b729")
+    st_push_u64_word(mut cd, 1u64)
+
+    let evm_ok: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_CONSENSUS_VALIDATOR_SET))
+    evm_ok.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 0u64), st_left_u64(3u64))
+    evm_ok.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 1u64), st_left_u64(11u64))
+    evm_ok.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 2u64), st_left_u64(22u64))
+    evm_ok.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 3u64), st_left_u64(33u64))
+    let res_ok: ExecutionResult = st_run(mut evm_ok, cd, 2_000_000)
+    let ok_gas: u64 = res_ok.gas_used
+    let out_ok: Vec<u8> = st_result_output(res_ok)
+    assert st_out_word(out_ok, 0) == blood_u256.U256.from_u64(1)
+
+    let evm_oog: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_CONSENSUS_VALIDATOR_SET - 1))
+    evm_oog.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 0u64), st_left_u64(3u64))
+    let res_oog: ExecutionResult = st_run(mut evm_oog, cd, 2_000_000)
+    let oog_gas: u64 = res_oog.gas_used
+    let out_oog: Vec<u8> = st_result_output(res_oog)
+    assert st_out_word(out_oog, 0) == blood_u256.ZERO
+    assert ok_gas - oog_gas == 1u64
+
+    let evm: Evm = st_evm_code(st_code_return(900_000))
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 0u64), st_left_u64(3u64))
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 1u64), st_left_u64(11u64))
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 2u64), st_left_u64(22u64))
+    evm.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 3u64), st_left_u64(33u64))
+    let out: Vec<u8> = st_result_output(st_run(mut evm, cd, 2_000_000))
+    assert out.len() == 192
+    assert st_out_word(out, 0) == blood_u256.U256.from_u64(1) // isDone
+    assert st_out_word(out, 1) == blood_u256.U256.from_u64(3) // nextIndex
+    assert st_out_word(out, 2) == blood_u256.U256.from_u64(96) // offset
+    assert st_out_word(out, 3) == blood_u256.U256.from_u64(2) // length
+    assert st_out_word(out, 4) == blood_u256.U256.from_u64(22)
+    assert st_out_word(out, 5) == blood_u256.U256.from_u64(33)
+
+    // Snapshot set: 1 validator [77], start 0.
+    let cd_snap: Vec<u8> = st_sel_cd("0xde66a368")
+    st_push_u64_word(mut cd_snap, 0u64)
+    let evm_s: Evm = st_evm_code(st_code_return(900_000))
+    evm_s.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x03u8, 0u64), st_left_u64(1u64))
+    evm_s.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x03u8, 1u64), st_left_u64(77u64))
+    let out_s: Vec<u8> = st_result_output(st_run(mut evm_s, cd_snap, 2_000_000))
+    assert out_s.len() == 160
+    assert st_out_word(out_s, 0) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_s, 1) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_s, 2) == blood_u256.U256.from_u64(96)
+    assert st_out_word(out_s, 3) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_s, 4) == blood_u256.U256.from_u64(77)
+
+    // Execution set empty -> done=true, next=0, count=0.
+    let cd_exec: Vec<u8> = st_sel_cd("0x7cb074df")
+    st_push_u64_word(mut cd_exec, 0u64)
+    let evm_e: Evm = st_evm_code(st_code_return(900_000))
+    let out_e: Vec<u8> = st_result_output(st_run(mut evm_e, cd_exec, 2_000_000))
+    assert out_e.len() == 128
+    assert st_out_word(out_e, 0) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_e, 1) == blood_u256.U256.from_u64(0)
+    assert st_out_word(out_e, 2) == blood_u256.U256.from_u64(96)
+    assert st_out_word(out_e, 3) == blood_u256.U256.from_u64(0)
+
+    // Start beyond length -> done=true, nextIndex=start, empty.
+    let cd_beyond: Vec<u8> = st_sel_cd("0xfb29b729")
+    st_push_u64_word(mut cd_beyond, 5u64)
+    let evm_b: Evm = st_evm_code(st_code_return(900_000))
+    evm_b.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x02u8, 0u64), st_left_u64(3u64))
+    let out_b: Vec<u8> = st_result_output(st_run(mut evm_b, cd_beyond, 2_000_000))
+    assert out_b.len() == 128
+    assert st_out_word(out_b, 0) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_b, 1) == blood_u256.U256.from_u64(5)
+    assert st_out_word(out_b, 3) == blood_u256.U256.from_u64(0)
+
+    // Pagination: execution set with 120 ids, page limit 100.
+    let evm_p: Evm = st_evm_code(st_code_return(2_000_000))
+    evm_p.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x01u8, 0u64), st_left_u64(120u64))
+    for i in 0..120 {
+        evm_p.state.set_storage(
+            STAKING_PRECOMPILE_ADDRESS,
+            st_key_valset(0x01u8, 1u64 + i),
+            st_left_u64(1000u64 + i),
+        )
+    }
+    let cd_p0: Vec<u8> = st_sel_cd("0x7cb074df")
+    st_push_u64_word(mut cd_p0, 0u64)
+    let out_p0: Vec<u8> = st_result_output(st_run(mut evm_p, cd_p0, 3_000_000))
+    assert out_p0.len() == 3328
+    assert st_out_word(out_p0, 0) == blood_u256.U256.from_u64(0) // isDone false
+    assert st_out_word(out_p0, 1) == blood_u256.U256.from_u64(100) // nextIndex 100
+    assert st_out_word(out_p0, 2) == blood_u256.U256.from_u64(96)
+    assert st_out_word(out_p0, 3) == blood_u256.U256.from_u64(100)
+    assert st_out_word(out_p0, 4) == blood_u256.U256.from_u64(1000)
+    assert st_out_word(out_p0, 103) == blood_u256.U256.from_u64(1099)
+
+    let evm_p2: Evm = st_evm_code(st_code_return(2_000_000))
+    evm_p2.state.set_storage(STAKING_PRECOMPILE_ADDRESS, st_key_valset(0x01u8, 0u64), st_left_u64(120u64))
+    for i in 0..120 {
+        evm_p2.state.set_storage(
+            STAKING_PRECOMPILE_ADDRESS,
+            st_key_valset(0x01u8, 1u64 + i),
+            st_left_u64(1000u64 + i),
+        )
+    }
+    let cd_p1: Vec<u8> = st_sel_cd("0x7cb074df")
+    st_push_u64_word(mut cd_p1, 100u64)
+    let out_p1: Vec<u8> = st_result_output(st_run(mut evm_p2, cd_p1, 3_000_000))
+    assert out_p1.len() == 768
+    assert st_out_word(out_p1, 0) == blood_u256.U256.from_u64(1) // isDone true
+    assert st_out_word(out_p1, 1) == blood_u256.U256.from_u64(120)
+    assert st_out_word(out_p1, 3) == blood_u256.U256.from_u64(20)
+    assert st_out_word(out_p1, 4) == blood_u256.U256.from_u64(1100)
+    assert st_out_word(out_p1, 23) == blood_u256.U256.from_u64(1119)
+}
+
+// =============================================================================
+// getDelegations(address,uint64)
+// =============================================================================
+
+test "staking_get_delegations_linked_list_and_gas" {
+    let del: Address = Address.from_hex("0xc1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4") ?? ZERO_ADDRESS
+    let sentinel_id: u64 = std.u64.MAX
+
+    // List: sentinel -> 5 -> 9 -> end.
+    let cd: Vec<u8> = st_sel_cd("0x4fd66050")
+    st_push_addr_word(mut cd, del)
+    st_push_u64_word(mut cd, 0u64)
+
+    let evm_ok: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_DELEGATIONS))
+    st_put_node(mut evm_ok, sentinel_id, del, 5u64, 0u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    st_put_node(mut evm_ok, 5u64, del, 9u64, sentinel_id, ZERO_ADDRESS, ZERO_ADDRESS)
+    st_put_node(mut evm_ok, 9u64, del, 0u64, 5u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    let res_ok: ExecutionResult = st_run(mut evm_ok, cd, 2_000_000)
+    let ok_gas: u64 = res_ok.gas_used
+    let out_ok: Vec<u8> = st_result_output(res_ok)
+    assert st_out_word(out_ok, 0) == blood_u256.U256.from_u64(1)
+
+    let evm_oog: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_DELEGATIONS - 1))
+    st_put_node(mut evm_oog, sentinel_id, del, 5u64, 0u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    st_put_node(mut evm_oog, 5u64, del, 9u64, sentinel_id, ZERO_ADDRESS, ZERO_ADDRESS)
+    st_put_node(mut evm_oog, 9u64, del, 0u64, 5u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    let res_oog: ExecutionResult = st_run(mut evm_oog, cd, 2_000_000)
+    let oog_gas: u64 = res_oog.gas_used
+    let out_oog: Vec<u8> = st_result_output(res_oog)
+    assert st_out_word(out_oog, 0) == blood_u256.ZERO
+    assert ok_gas - oog_gas == 1u64
+
+    let evm: Evm = st_evm_code(st_code_return(900_000))
+    st_put_node(mut evm, sentinel_id, del, 5u64, 0u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    st_put_node(mut evm, 5u64, del, 9u64, sentinel_id, ZERO_ADDRESS, ZERO_ADDRESS)
+    st_put_node(mut evm, 9u64, del, 0u64, 5u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    let out: Vec<u8> = st_result_output(st_run(mut evm, cd, 2_000_000))
+    assert out.len() == 192
+    assert st_out_word(out, 0) == blood_u256.U256.from_u64(1) // isDone
+    assert st_out_word(out, 1) == blood_u256.U256.from_u64(0) // nextValId
+    assert st_out_word(out, 2) == blood_u256.U256.from_u64(96) // offset
+    assert st_out_word(out, 3) == blood_u256.U256.from_u64(2) // count
+    assert st_out_word(out, 4) == blood_u256.U256.from_u64(5)
+    assert st_out_word(out, 5) == blood_u256.U256.from_u64(9)
+
+    // Start at 9 -> just [9].
+    let evm2: Evm = st_evm_code(st_code_return(900_000))
+    st_put_node(mut evm2, sentinel_id, del, 5u64, 0u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    st_put_node(mut evm2, 5u64, del, 9u64, sentinel_id, ZERO_ADDRESS, ZERO_ADDRESS)
+    st_put_node(mut evm2, 9u64, del, 0u64, 5u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    let cd9: Vec<u8> = st_sel_cd("0x4fd66050")
+    st_push_addr_word(mut cd9, del)
+    st_push_u64_word(mut cd9, 9u64)
+    let out9: Vec<u8> = st_result_output(st_run(mut evm2, cd9, 2_000_000))
+    assert out9.len() == 160
+    assert st_out_word(out9, 0) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out9, 1) == blood_u256.U256.from_u64(0)
+    assert st_out_word(out9, 3) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out9, 4) == blood_u256.U256.from_u64(9)
+
+    // Bogus start pointer (iprev == 0): done=true, nextValId=ptr, empty.
+    let evm3: Evm = st_evm_code(st_code_return(900_000))
+    st_put_node(mut evm3, sentinel_id, del, 5u64, 0u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    let cd7: Vec<u8> = st_sel_cd("0x4fd66050")
+    st_push_addr_word(mut cd7, del)
+    st_push_u64_word(mut cd7, 7u64)
+    let out7: Vec<u8> = st_result_output(st_run(mut evm3, cd7, 2_000_000))
+    assert out7.len() == 128
+    assert st_out_word(out7, 0) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out7, 1) == blood_u256.U256.from_u64(7)
+    assert st_out_word(out7, 3) == blood_u256.U256.from_u64(0)
+
+    // Empty list for another delegator.
+    let del_empty: Address = Address.from_hex("0xd1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4") ?? ZERO_ADDRESS
+    let evm4: Evm = st_evm_code(st_code_return(900_000))
+    let cd_e: Vec<u8> = st_sel_cd("0x4fd66050")
+    st_push_addr_word(mut cd_e, del_empty)
+    st_push_u64_word(mut cd_e, 0u64)
+    let out_e: Vec<u8> = st_result_output(st_run(mut evm4, cd_e, 2_000_000))
+    assert out_e.len() == 128
+    assert st_out_word(out_e, 0) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_e, 1) == blood_u256.U256.from_u64(0)
+    assert st_out_word(out_e, 3) == blood_u256.U256.from_u64(0)
+
+    // Dirty high bits in the address word still resolve the same delegator.
+    let evm5: Evm = st_evm_code(st_code_return(900_000))
+    st_put_node(mut evm5, sentinel_id, del, 5u64, 0u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    st_put_node(mut evm5, 5u64, del, 0u64, sentinel_id, ZERO_ADDRESS, ZERO_ADDRESS)
+    let cd_dirty: Vec<u8> = st_sel_cd("0x4fd66050")
+    st_push_dirty_addr_word(mut cd_dirty, del)
+    st_push_u64_word(mut cd_dirty, 0u64)
+    let out_dirty: Vec<u8> = st_result_output(st_run(mut evm5, cd_dirty, 2_000_000))
+    assert out_dirty.len() == 160
+    assert st_out_word(out_dirty, 4) == blood_u256.U256.from_u64(5)
+
+    // Pagination: 52 nodes -> first page 50 (done=false, next=51), second page 2.
+    let evm_p: Evm = st_evm_code(st_code_return(2_000_000))
+    st_put_node(mut evm_p, sentinel_id, del, 1u64, 0u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    for i in 1..53 {
+        let nxt: u64 = if i == 52 { 0u64 } else { i + 1u64 }
+        let prv: u64 = if i == 1 { sentinel_id } else { i - 1u64 }
+        st_put_node(mut evm_p, i, del, nxt, prv, ZERO_ADDRESS, ZERO_ADDRESS)
+    }
+    let cd_p: Vec<u8> = st_sel_cd("0x4fd66050")
+    st_push_addr_word(mut cd_p, del)
+    st_push_u64_word(mut cd_p, 0u64)
+    let out_p: Vec<u8> = st_result_output(st_run(mut evm_p, cd_p, 3_000_000))
+    assert out_p.len() == 1728
+    assert st_out_word(out_p, 0) == blood_u256.U256.from_u64(0) // isDone false
+    assert st_out_word(out_p, 1) == blood_u256.U256.from_u64(51) // nextValId
+    assert st_out_word(out_p, 3) == blood_u256.U256.from_u64(50)
+    assert st_out_word(out_p, 4) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_p, 53) == blood_u256.U256.from_u64(50)
+
+    let evm_p2: Evm = st_evm_code(st_code_return(2_000_000))
+    st_put_node(mut evm_p2, sentinel_id, del, 1u64, 0u64, ZERO_ADDRESS, ZERO_ADDRESS)
+    for i in 1..53 {
+        let nxt: u64 = if i == 52 { 0u64 } else { i + 1u64 }
+        let prv: u64 = if i == 1 { sentinel_id } else { i - 1u64 }
+        st_put_node(mut evm_p2, i, del, nxt, prv, ZERO_ADDRESS, ZERO_ADDRESS)
+    }
+    let cd_p2: Vec<u8> = st_sel_cd("0x4fd66050")
+    st_push_addr_word(mut cd_p2, del)
+    st_push_u64_word(mut cd_p2, 51u64)
+    let out_p2: Vec<u8> = st_result_output(st_run(mut evm_p2, cd_p2, 3_000_000))
+    assert out_p2.len() == 192
+    assert st_out_word(out_p2, 0) == blood_u256.U256.from_u64(1) // isDone true
+    assert st_out_word(out_p2, 1) == blood_u256.U256.from_u64(0)
+    assert st_out_word(out_p2, 3) == blood_u256.U256.from_u64(2)
+    assert st_out_word(out_p2, 4) == blood_u256.U256.from_u64(51)
+    assert st_out_word(out_p2, 5) == blood_u256.U256.from_u64(52)
+}
+
+// =============================================================================
+// getDelegators(uint64,address)
+// =============================================================================
+
+test "staking_get_delegators_linked_list_and_gas" {
+    let val_id: u64 = 4u64
+    let sentinel_addr: Address = Address.from_hex(ST_SENTINEL_ADDR_HEX) ?? ZERO_ADDRESS
+    let a: Address = Address.from_hex("0xe1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4") ?? ZERO_ADDRESS
+    let b: Address = Address.from_hex("0xf1f2f3f4f5f6f7f8f9fafbfcfdfeff0001020304") ?? ZERO_ADDRESS
+
+    let cd: Vec<u8> = st_sel_cd("0xa0843a26")
+    st_push_u64_word(mut cd, val_id)
+    st_push_addr_word(mut cd, ZERO_ADDRESS)
+
+    let evm_ok: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_DELEGATORS))
+    st_put_node(mut evm_ok, val_id, sentinel_addr, 0u64, 0u64, a, sentinel_addr)
+    st_put_node(mut evm_ok, val_id, a, 0u64, 0u64, b, sentinel_addr)
+    st_put_node(mut evm_ok, val_id, b, 0u64, 0u64, ZERO_ADDRESS, a)
+    let res_ok: ExecutionResult = st_run(mut evm_ok, cd, 2_000_000)
+    let ok_gas: u64 = res_ok.gas_used
+    let out_ok: Vec<u8> = st_result_output(res_ok)
+    assert st_out_word(out_ok, 0) == blood_u256.U256.from_u64(1)
+
+    let evm_oog: Evm = st_evm_code(st_code_flag(STAKING_GAS_GET_DELEGATORS - 1))
+    st_put_node(mut evm_oog, val_id, sentinel_addr, 0u64, 0u64, a, sentinel_addr)
+    st_put_node(mut evm_oog, val_id, a, 0u64, 0u64, b, sentinel_addr)
+    st_put_node(mut evm_oog, val_id, b, 0u64, 0u64, ZERO_ADDRESS, a)
+    let res_oog: ExecutionResult = st_run(mut evm_oog, cd, 2_000_000)
+    let oog_gas: u64 = res_oog.gas_used
+    let out_oog: Vec<u8> = st_result_output(res_oog)
+    assert st_out_word(out_oog, 0) == blood_u256.ZERO
+    assert ok_gas - oog_gas == 1u64
+
+    let evm: Evm = st_evm_code(st_code_return(900_000))
+    st_put_node(mut evm, val_id, sentinel_addr, 0u64, 0u64, a, sentinel_addr)
+    st_put_node(mut evm, val_id, a, 0u64, 0u64, b, sentinel_addr)
+    st_put_node(mut evm, val_id, b, 0u64, 0u64, ZERO_ADDRESS, a)
+    let out: Vec<u8> = st_result_output(st_run(mut evm, cd, 2_000_000))
+    assert out.len() == 192
+    assert st_out_word(out, 0) == blood_u256.U256.from_u64(1) // isDone
+    assert st_out_word(out, 1) == ZERO_ADDRESS.to_u256() // nextDelegator
+    assert st_out_word(out, 2) == blood_u256.U256.from_u64(96)
+    assert st_out_word(out, 3) == blood_u256.U256.from_u64(2)
+    assert st_out_word(out, 4) == a.to_u256()
+    assert st_out_word(out, 5) == b.to_u256()
+
+    // Start at b -> just [b].
+    let evm2: Evm = st_evm_code(st_code_return(900_000))
+    st_put_node(mut evm2, val_id, sentinel_addr, 0u64, 0u64, a, sentinel_addr)
+    st_put_node(mut evm2, val_id, a, 0u64, 0u64, b, sentinel_addr)
+    st_put_node(mut evm2, val_id, b, 0u64, 0u64, ZERO_ADDRESS, a)
+    let cd_b: Vec<u8> = st_sel_cd("0xa0843a26")
+    st_push_u64_word(mut cd_b, val_id)
+    st_push_addr_word(mut cd_b, b)
+    let out_b: Vec<u8> = st_result_output(st_run(mut evm2, cd_b, 2_000_000))
+    assert out_b.len() == 160
+    assert st_out_word(out_b, 0) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_b, 1) == ZERO_ADDRESS.to_u256()
+    assert st_out_word(out_b, 3) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_b, 4) == b.to_u256()
+
+    // Bogus start pointer (aprev == 0): done=true, next=ptr, empty.
+    let c: Address = Address.from_hex("0x1112131415161718191a1b1c1d1e1f2021222324") ?? ZERO_ADDRESS
+    let evm3: Evm = st_evm_code(st_code_return(900_000))
+    st_put_node(mut evm3, val_id, sentinel_addr, 0u64, 0u64, a, sentinel_addr)
+    let cd_c: Vec<u8> = st_sel_cd("0xa0843a26")
+    st_push_u64_word(mut cd_c, val_id)
+    st_push_addr_word(mut cd_c, c)
+    let out_c: Vec<u8> = st_result_output(st_run(mut evm3, cd_c, 2_000_000))
+    assert out_c.len() == 128
+    assert st_out_word(out_c, 0) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_c, 1) == c.to_u256()
+    assert st_out_word(out_c, 3) == blood_u256.U256.from_u64(0)
+
+    // Empty list for validator 5.
+    let evm4: Evm = st_evm_code(st_code_return(900_000))
+    let cd_e: Vec<u8> = st_sel_cd("0xa0843a26")
+    st_push_u64_word(mut cd_e, 5u64)
+    st_push_addr_word(mut cd_e, ZERO_ADDRESS)
+    let out_e: Vec<u8> = st_result_output(st_run(mut evm4, cd_e, 2_000_000))
+    assert out_e.len() == 128
+    assert st_out_word(out_e, 0) == blood_u256.U256.from_u64(1)
+    assert st_out_word(out_e, 1) == ZERO_ADDRESS.to_u256()
+    assert st_out_word(out_e, 3) == blood_u256.U256.from_u64(0)
+}
+
+// =============================================================================
+// Errors, decode rules, value guard, fallback
+// =============================================================================
+
+test "staking_new_selectors_error_strings_and_value_guard" {
+    // getValidator with no args -> "input too short".
+    let cd_short: Vec<u8> = st_sel_cd("0x2b6d639a")
+    let evm: Evm = st_evm_code(st_code_return(200_000))
+    let out: Vec<u8> = st_result_output(st_run(mut evm, cd_short, 2_000_000))
+    assert out == st_ascii("input too short")
+
+    // getValidator with 64 bytes of args -> "invalid input".
+    let cd_long: Vec<u8> = st_sel_cd("0x2b6d639a")
+    st_push_u64_word(mut cd_long, 1u64)
+    st_push_u64_word(mut cd_long, 2u64)
+    let evm2: Evm = st_evm_code(st_code_return(200_000))
+    let out2: Vec<u8> = st_result_output(st_run(mut evm2, cd_long, 2_000_000))
+    assert out2 == st_ascii("invalid input")
+
+    // getDelegator with 32 bytes (only val_id) -> "input too short".
+    let cd_d1: Vec<u8> = st_sel_cd("0x573c1ce0")
+    st_push_u64_word(mut cd_d1, 1u64)
+    let evm3: Evm = st_evm_code(st_code_return(200_000))
+    let out3: Vec<u8> = st_result_output(st_run(mut evm3, cd_d1, 2_000_000))
+    assert out3 == st_ascii("input too short")
+
+    // getWithdrawalRequest with 64 bytes (missing withdrawId) -> "input too short".
+    let cd_w1: Vec<u8> = st_sel_cd("0x56fa2045")
+    st_push_u64_word(mut cd_w1, 1u64)
+    st_push_addr_word(mut cd_w1, ZERO_ADDRESS)
+    let evm4: Evm = st_evm_code(st_code_return(200_000))
+    let out4: Vec<u8> = st_result_output(st_run(mut evm4, cd_w1, 2_000_000))
+    assert out4 == st_ascii("input too short")
+
+    // Value non-zero guard is checked before gas: even 50 gas reverts "value non-zero".
+    let evm_v: Evm = st_evm_code_bal(st_code_return_value1(50), blood_u256.U256.from_u64(1))
+    let cd_v: Vec<u8> = st_get_validator_cd(7u64)
+    let out_v: Vec<u8> = st_result_output(st_run(mut evm_v, cd_v, 2_000_000))
+    assert out_v == st_ascii("value non-zero")
+
+    // Same with enough gas.
+    let evm_v2: Evm = st_evm_code_bal(st_code_return_value1(200_000), blood_u256.U256.from_u64(1))
+    let cd_v2: Vec<u8> = st_get_validator_cd(7u64)
+    let out_v2: Vec<u8> = st_result_output(st_run(mut evm_v2, cd_v2, 2_000_000))
+    assert out_v2 == st_ascii("value non-zero")
+
+    // Unknown selector fallback: 40,000 gas required, then revert "method not supported".
+    let cd_unk: Vec<u8> = st_sel_cd("0xdeadbeef")
+    st_push_u64_word(mut cd_unk, 1u64)
+    let evm_f: Evm = st_evm_code(st_code_return(STAKING_GAS_FALLBACK))
+    let out_f: Vec<u8> = st_result_output(st_run(mut evm_f, cd_unk, 2_000_000))
+    assert out_f == st_ascii("method not supported")
+
+    let cd_unk2: Vec<u8> = st_sel_cd("0xdeadbeef")
+    st_push_u64_word(mut cd_unk2, 1u64)
+    let evm_f2: Evm = st_evm_code(st_code_return(STAKING_GAS_FALLBACK - 1))
+    let out_f2: Vec<u8> = st_result_output(st_run(mut evm_f2, cd_unk2, 2_000_000))
+    assert out_f2.len() == 0
+
+    // Short input (< 4 bytes) also hits fallback.
+    let cd_tiny: Vec<u8> = st_sel_cd("0x1234")
+    let evm_t: Evm = st_evm_code(st_code_return(STAKING_GAS_FALLBACK))
+    let out_t: Vec<u8> = st_result_output(st_run(mut evm_t, cd_tiny, 2_000_000))
+    assert out_t == st_ascii("method not supported")
+}

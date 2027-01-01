@@ -1,0 +1,545 @@
+namespace cyte
+
+// =============================================================================
+// Network-free tests for cli/serve_cmd.blood pure helpers:
+// MIME map, percent-decoding, query parsing, request validation, static path
+// safety, fixture-name rules, integer params, wasm_embed.js metadata parsing,
+// and CLI port parsing. No sockets, no filesystem, no RPC.
+// =============================================================================
+
+test "serve_t_mime_types" {
+    assert serve_mime_for("index.html") == "text/html; charset=utf-8"
+    assert serve_mime_for("style.css") == "text/css; charset=utf-8"
+    assert serve_mime_for("app.js") == "text/javascript; charset=utf-8"
+    assert serve_mime_for("mod.mjs") == "text/javascript; charset=utf-8"
+    assert serve_mime_for("data/receipts.json") == "application/json; charset=utf-8"
+    assert serve_mime_for("x.svg") == "image/svg+xml"
+    assert serve_mime_for("x.png") == "image/png"
+    assert serve_mime_for("x.jpg") == "image/jpeg"
+    assert serve_mime_for("x.jpeg") == "image/jpeg"
+    assert serve_mime_for("x.ico") == "image/x-icon"
+    assert serve_mime_for("monocyte.wasm") == "application/wasm"
+    assert serve_mime_for("x.txt") == "text/plain; charset=utf-8"
+    assert serve_mime_for("README.md") == "text/plain; charset=utf-8"
+    assert serve_mime_for("app.js.map") == "application/json; charset=utf-8"
+    assert serve_mime_for("font.woff2") == "font/woff2"
+    assert serve_mime_for("INDEX.HTML") == "text/html; charset=utf-8"
+    assert serve_mime_for("noext") == "application/octet-stream"
+    assert serve_mime_for("a.dir/file") == "application/octet-stream"
+    assert serve_mime_for("") == "application/octet-stream"
+}
+
+test "serve_t_pct_decode" {
+    assert serve_pct_decode_strict("bad%20name!") == .Some("bad name!")
+    assert serve_pct_decode_strict("%3A%2F%2F") == .Some("://")
+    assert serve_pct_decode_strict("a%2fb") == .Some("a/b")
+    assert serve_pct_decode_strict("plain") == .Some("plain")
+    assert serve_pct_decode_strict("a+b") == .Some("a+b")
+    assert serve_pct_decode_strict("%E2%9C%93") == .Some("✓")
+    assert serve_pct_decode_strict("%zz") == .None
+    assert serve_pct_decode_strict("%2") == .None
+    assert serve_pct_decode_strict("abc%") == .None
+    assert serve_pct_decode_strict("%FF") == .None
+    assert serve_pct_decode("a+b%20c", true, false) == .Some("a b c")
+    assert serve_pct_decode("x%zz", false, false) == .Some("x%zz")
+    assert serve_pct_decode("x%", false, false) == .Some("x%")
+}
+
+test "serve_t_query_get" {
+    let q: str = "tx=0xabc&rpc=https%3A%2F%2Frpc.monad.xyz&limit=5&flag&empty=&tx=second&q=a+b"
+    assert serve_query_get(q, "tx") == .Some("0xabc")
+    assert serve_query_get(q, "rpc") == .Some("https://rpc.monad.xyz")
+    assert serve_query_get(q, "limit") == .Some("5")
+    assert serve_query_get(q, "flag") == .Some("")
+    assert serve_query_get(q, "empty") == .Some("")
+    assert serve_query_get(q, "q") == .Some("a b")
+    assert serve_query_get(q, "missing") == .None
+    assert serve_query_get("", "tx") == .None
+    assert serve_query_get("a=1&&b=2", "b") == .Some("2")
+    assert serve_query_get("na%6De=x", "name") == .Some("x")
+}
+
+test "serve_t_resolve_static" {
+    match serve_resolve_static("/") {
+        ServePath.Ok { rel } => { assert rel == "index.html" },
+        _ => { assert false },
+    }
+    match serve_resolve_static("/style.css") {
+        ServePath.Ok { rel } => { assert rel == "style.css" },
+        _ => { assert false },
+    }
+    match serve_resolve_static("/data/receipts.json") {
+        ServePath.Ok { rel } => { assert rel == "data/receipts.json" },
+        _ => { assert false },
+    }
+    match serve_resolve_static("/app%2Ejs") {
+        ServePath.Ok { rel } => { assert rel == "app.js" },
+        _ => { assert false },
+    }
+    match serve_resolve_static("/vendor/cyte.exe") {
+        ServePath.NotFound => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("/VENDOR/cyte.exe") {
+        ServePath.NotFound => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("/vendor") {
+        ServePath.NotFound => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("/.git/config") {
+        ServePath.NotFound => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("/..%2f..%2fbuild%2fcyte.exe") {
+        ServePath.NotFound => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("/../serve.mjs") {
+        ServePath.NotFound => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("/data/../serve.mjs") {
+        ServePath.NotFound => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("/bad%zz") {
+        ServePath.BadEncoding => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("/a%5C..%5Cb") {
+        ServePath.Forbidden => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("/C:/Windows/win.ini") {
+        ServePath.Forbidden => {},
+        _ => { assert false },
+    }
+    match serve_resolve_static("relative") {
+        ServePath.NotFound => {},
+        _ => { assert false },
+    }
+}
+
+test "serve_t_block_id" {
+    assert serve_is_block_id("latest")
+    assert serve_is_block_id("earliest")
+    assert serve_is_block_id("pending")
+    assert serve_is_block_id("safe")
+    assert serve_is_block_id("finalized")
+    assert serve_is_block_id("0x8156574")
+    assert serve_is_block_id("0xdeadbeefdeadbeef")
+    assert serve_is_block_id("135618932")
+    assert serve_is_block_id("0")
+    assert !serve_is_block_id("")
+    assert !serve_is_block_id("bogus")
+    assert !serve_is_block_id("0x")
+    assert !serve_is_block_id("0xzz")
+    assert !serve_is_block_id("0X12")
+    assert !serve_is_block_id("-1")
+    assert !serve_is_block_id("12a")
+    assert !serve_is_block_id("latest ")
+    let h64: str = "0x"
+    for _ in 0..64u64 {
+        h64.push("a")
+    }
+    assert serve_is_block_id(h64)
+    h64.push("a")
+    assert !serve_is_block_id(h64)
+    let d20: str = "1"
+    for _ in 0..19u64 {
+        d20.push("2")
+    }
+    assert serve_is_block_id(d20)
+    d20.push("3")
+    assert !serve_is_block_id(d20)
+}
+
+test "serve_t_rpc_url" {
+    assert serve_is_rpc_url("https://rpc.monad.xyz")
+    assert serve_is_rpc_url("http://127.0.0.1:8545")
+    assert serve_is_rpc_url("HTTPS://RPC.EXAMPLE.COM/path?x=1")
+    assert !serve_is_rpc_url("ftp://evil")
+    assert !serve_is_rpc_url("file:///x")
+    assert !serve_is_rpc_url("https://")
+    assert !serve_is_rpc_url("http://")
+    assert !serve_is_rpc_url("https://a b")
+    assert !serve_is_rpc_url("https://a\"b")
+    assert !serve_is_rpc_url("https://a<b>")
+    assert !serve_is_rpc_url(" https://x")
+    let long: str = "https://"
+    for _ in 0..501u64 {
+        long.push("a")
+    }
+    assert !serve_is_rpc_url(long)
+    let ok: str = "https://"
+    for _ in 0..500u64 {
+        ok.push("a")
+    }
+    assert serve_is_rpc_url(ok)
+}
+
+test "serve_t_fixture_names" {
+    assert serve_fixture_name_ok("block-unlock")
+    assert serve_fixture_name_ok("Trace_USDC-2.0")
+    assert serve_fixture_name_ok("receipts")
+    assert serve_fixture_name_ok("a")
+    assert !serve_fixture_name_ok("")
+    assert !serve_fixture_name_ok("-bad")
+    assert !serve_fixture_name_ok(".hidden")
+    assert !serve_fixture_name_ok("bad name!")
+    assert !serve_fixture_name_ok("a..b")
+    assert !serve_fixture_name_ok("a/b")
+    let max_ok: str = "a"
+    for _ in 0..80u64 {
+        max_ok.push("b")
+    }
+    assert serve_fixture_name_ok(max_ok)
+    max_ok.push("c")
+    assert !serve_fixture_name_ok(max_ok)
+    assert serve_strip_json_suffix("block-unlock.json") == "block-unlock"
+    assert serve_strip_json_suffix("block-unlock.JSON") == "block-unlock"
+    assert serve_strip_json_suffix("block-unlock") == "block-unlock"
+    assert serve_strip_json_suffix("a.jsonx") == "a.jsonx"
+    assert serve_strip_json_suffix("x.json.json") == "x.json"
+}
+
+test "serve_t_int_param" {
+    let a: ServeInt = serve_int_param("", "limit", 1u64, 200_000u64, 200_000u64)
+    assert !a.present && a.value == 200_000u64 && a.error == ""
+    let b: ServeInt = serve_int_param("123", "limit", 1u64, 200_000u64, 200_000u64)
+    assert b.present && b.value == 123u64 && b.error == ""
+    let c: ServeInt = serve_int_param("abc", "limit", 1u64, 200_000u64, 200_000u64)
+    assert !c.present && c.error == "'limit' must be an integer"
+    let d: ServeInt = serve_int_param("0", "max", 1u64, 100_000u64, 0u64)
+    assert !d.present && d.error == "'max' must be in 1..100000"
+    let e: ServeInt = serve_int_param("100001", "max", 1u64, 100_000u64, 0u64)
+    assert !e.present && e.error == "'max' must be in 1..100000"
+    let f: ServeInt = serve_int_param("1234567890123", "limit", 1u64, 200_000u64, 200_000u64)
+    assert !f.present && f.error == "'limit' must be an integer"
+    let g: ServeInt = serve_int_param("200000", "limit", 1u64, 200_000u64, 200_000u64)
+    assert g.present && g.value == 200_000u64
+}
+
+test "serve_t_wasm_embed" {
+    let sha: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let text: str = "window.MONOCYTE_WASM = { bytes: 303061, sha256: \"${sha}\", imports: 0 };"
+    match serve_wasm_from_embed(text) {
+        .Some(w) => {
+            assert w.bytes == 303061
+            assert w.has_sha
+            assert w.sha256 == sha
+        },
+        .None => { assert false },
+    }
+    match serve_wasm_from_embed("bytes: 12") {
+        .Some(w) => {
+            assert w.bytes == 12
+            assert !w.has_sha
+            assert w.sha256 == ""
+        },
+        .None => { assert false },
+    }
+    match serve_wasm_from_embed("bytes: 12, sha256: \"abcd\"") {
+        .Some(w) => {
+            assert w.bytes == 12
+            assert !w.has_sha
+        },
+        .None => { assert false },
+    }
+    match serve_wasm_from_embed("bytes: abc") {
+        .Some(_) => { assert false },
+        .None => {},
+    }
+    match serve_wasm_from_embed("no metadata here") {
+        .Some(_) => { assert false },
+        .None => {},
+    }
+}
+
+test "serve_t_parse_port" {
+    assert serve_parse_port("8756") == .Some(8756u16)
+    assert serve_parse_port("1024") == .Some(1024u16)
+    assert serve_parse_port("65535") == .Some(65535u16)
+    assert serve_parse_port("80") == .None
+    assert serve_parse_port("1023") == .None
+    assert serve_parse_port("65536") == .None
+    assert serve_parse_port("0") == .None
+    assert serve_parse_port("abc") == .None
+    assert serve_parse_port("") == .None
+    assert serve_parse_port("-1") == .None
+    assert serve_parse_port("123456") == .None
+}
+
+test "serve_t_extract_error" {
+    let j: str = "{\"ok\":false,\"command\":\"trace\",\"tx\":\"0x1\",\"error\":\"eth_getTransactionByHash returned null result (not found) via https://rpc.monad.xyz\"}"
+    assert serve_extract_error(j, "trace") == "eth_getTransactionByHash returned null result (not found) via https://rpc.monad.xyz"
+    assert serve_extract_error("{\"ok\":false,\"error\":\"bad \\\"quote\\\" here\"}", "pages") == "bad \"quote\" here"
+    assert serve_extract_error("not json", "block") == "cyte block failed"
+    assert serve_extract_error("{\"ok\":false}", "trace") == "cyte trace failed"
+}
+
+test "serve_t_parent_dir" {
+    assert serve_parent_dir("C:\\a\\b\\c.exe") == .Some("C:\\a\\b")
+    assert serve_parent_dir("C:\\a\\b") == .Some("C:\\a")
+    assert serve_parent_dir("C:\\x.exe") == .Some("C:\\")
+    assert serve_parent_dir("/a/b/c") == .Some("/a/b")
+    assert serve_parent_dir("a/b") == .Some("a")
+    assert serve_parent_dir("a/b/") == .Some("a")
+    assert serve_parent_dir("file") == .None
+    assert serve_parent_dir("") == .None
+    assert serve_parent_dir("/") == .None
+}
+
+test "serve_t_live_meta_and_missing" {
+    provide { std.sys.SystemFs } {
+    assert serve_live_meta_json(104000, 100000, "x") == "{\"command\":\"cyte live\",\"source\":\"live\",\"age_ms\":4000,\"stale\":false,\"binary\":\"x\"}"
+    assert serve_live_meta_json(105000, 100000, "x").contains("\"age_ms\":5000,\"stale\":false")
+    assert serve_live_meta_json(105001, 100000, "x").contains("\"age_ms\":5001,\"stale\":true")
+    assert serve_live_meta_json(90000, 100000, "x").contains("\"age_ms\":0,\"stale\":false")
+    assert serve_live_meta_json(200000, 100000, "C:\\a\\cyte.exe").contains("\"binary\":\"C:\\\\a\\\\cyte.exe\"")
+
+    let stamp: u64 = std.perf.now_ns()
+    let base: str = "scratch/serve_live_missing_${stamp}"
+    let (st, body): (u16, str) = serve_live_feed_response(base, 104000, "cyte.exe")
+    assert st == 404u16
+    let ej: std.json.Value = std.json.Value.parse(body)?
+    assert (ej.get("ok") ?? std.json.Value.Null).as_bool() == .Some(false)
+    assert (ej.get("error") ?? std.json.Value.Null).as_str() == .Some("live feed not running")
+    let (st2, body2): (u16, str) = serve_live_blocks_response(base, "", 104000, "cyte.exe")
+    assert st2 == 404u16
+    assert body2 == body
+    let (st3, body3): (u16, str) = serve_live_status_response(base, 104000)
+    assert st3 == 200u16
+    let sj: std.json.Value = std.json.Value.parse(body3)?
+    assert (sj.get("running") ?? std.json.Value.Null).as_bool() == .Some(false)
+    assert (sj.get("stale") ?? std.json.Value.Null).as_bool() == .Some(true)
+    assert (sj.get("age_ms") ?? std.json.Value.Null).as_u64() == .Some(0u64)
+    assert (sj.get("head") ?? std.json.Value.Null).as_u64() == .Some(0u64)
+    assert (sj.get("blocks") ?? std.json.Value.Null).as_u64() == .Some(0u64)
+    assert (sj.get("generated_at_ms") ?? std.json.Value.Null).as_u64() == .Some(0u64)
+    }
+}
+
+test "serve_t_live_feed_blocks_status" {
+    provide { std.sys.SystemFs } {
+    let stamp: u64 = std.perf.now_ns()
+    let base: str = "scratch/serve_live_fixture_${stamp}"
+    std.sys.Fs.make_dir_all(base)?
+    let feed_json: str = "{\"schema\":1,\"generated_at_ms\":100000,\"rpc\":\"https://rpc.monad.xyz\",\"head\":42,\"blocks\":[{\"number\":42,\"hash\":\"0xaa\",\"tx_count\":1,\"txs\":[]},{\"number\":41,\"hash\":\"0xbb\",\"tx_count\":2,\"txs\":[]}],\"deep_blocks\":[],\"stats\":{\"tps_x10\":0}}"
+    std.sys.write_text(std.path.join(base, "feed.json"), feed_json)?
+
+    let exe: str = "C:\\x\\cyte.exe"
+    let (st, body): (u16, str) = serve_live_feed_response(base, 104000, exe)
+    assert st == 200u16
+    let doc: std.json.Value = std.json.Value.parse(body)?
+    assert (doc.get("schema") ?? std.json.Value.Null).as_u64() == .Some(1u64)
+    assert (doc.get("head") ?? std.json.Value.Null).as_u64() == .Some(42u64)
+    let meta: std.json.Value = doc.get("_meta") ?? std.json.Value.Null
+    assert (meta.get("command") ?? std.json.Value.Null).as_str() == .Some("cyte live")
+    assert (meta.get("source") ?? std.json.Value.Null).as_str() == .Some("live")
+    assert (meta.get("age_ms") ?? std.json.Value.Null).as_u64() == .Some(4000u64)
+    assert (meta.get("stale") ?? std.json.Value.Null).as_bool() == .Some(false)
+    assert (meta.get("binary") ?? std.json.Value.Null).as_str() == .Some(exe.clone())
+
+    let (st_stale, body_stale): (u16, str) = serve_live_feed_response(base, 106000, exe)
+    assert st_stale == 200u16
+    let doc2: std.json.Value = std.json.Value.parse(body_stale)?
+    let meta2: std.json.Value = doc2.get("_meta") ?? std.json.Value.Null
+    assert (meta2.get("age_ms") ?? std.json.Value.Null).as_u64() == .Some(6000u64)
+    assert (meta2.get("stale") ?? std.json.Value.Null).as_bool() == .Some(true)
+
+    let (sst, sbody): (u16, str) = serve_live_status_response(base, 104000)
+    assert sst == 200u16
+    let sd: std.json.Value = std.json.Value.parse(sbody)?
+    assert (sd.get("running") ?? std.json.Value.Null).as_bool() == .Some(true)
+    assert (sd.get("age_ms") ?? std.json.Value.Null).as_u64() == .Some(4000u64)
+    assert (sd.get("stale") ?? std.json.Value.Null).as_bool() == .Some(false)
+    assert (sd.get("head") ?? std.json.Value.Null).as_u64() == .Some(42u64)
+    assert (sd.get("rpc") ?? std.json.Value.Null).as_str() == .Some("https://rpc.monad.xyz")
+    assert (sd.get("blocks") ?? std.json.Value.Null).as_u64() == .Some(2u64)
+    assert (sd.get("generated_at_ms") ?? std.json.Value.Null).as_u64() == .Some(100000u64)
+
+    let (bst, bbody): (u16, str) = serve_live_blocks_response(base, "", 104000, exe)
+    assert bst == 200u16
+    let bd: std.json.Value = std.json.Value.parse(bbody)?
+    assert (bd.get("head") ?? std.json.Value.Null).as_u64() == .Some(42u64)
+    let bl: std.json.Value = bd.get("blocks") ?? std.json.Value.Null
+    assert bl.len() == 2
+    assert ((bl.at(0u64) ?? std.json.Value.Null).get("number") ?? std.json.Value.Null).as_u64() == .Some(42u64)
+    assert ((bl.at(1u64) ?? std.json.Value.Null).get("number") ?? std.json.Value.Null).as_u64() == .Some(41u64)
+    let bmeta: std.json.Value = bd.get("_meta") ?? std.json.Value.Null
+    assert (bmeta.get("command") ?? std.json.Value.Null).as_str() == .Some("cyte live")
+    assert (bmeta.get("source") ?? std.json.Value.Null).as_str() == .Some("live")
+    assert (bmeta.get("age_ms") ?? std.json.Value.Null).as_u64() == .Some(4000u64)
+    assert (bmeta.get("stale") ?? std.json.Value.Null).as_bool() == .Some(false)
+    assert (bmeta.get("binary") ?? std.json.Value.Null).as_str() == .Some(exe.clone())
+
+    let (lst, lbody): (u16, str) = serve_live_blocks_response(base, "1", 104000, exe)
+    assert lst == 200u16
+    let ld: std.json.Value = std.json.Value.parse(lbody)?
+    let lbl: std.json.Value = ld.get("blocks") ?? std.json.Value.Null
+    assert lbl.len() == 1
+    assert ((lbl.at(0u64) ?? std.json.Value.Null).get("number") ?? std.json.Value.Null).as_u64() == .Some(42u64)
+    let (hst, hbody): (u16, str) = serve_live_blocks_response(base, "100", 104000, exe)
+    assert hst == 200u16
+    let hd: std.json.Value = std.json.Value.parse(hbody)?
+    assert (hd.get("blocks") ?? std.json.Value.Null).len() == 2
+
+    let (zst, zbody): (u16, str) = serve_live_blocks_response(base, "0", 104000, exe)
+    assert zst == 400u16
+    assert zbody.contains("'limit' must be in 1..40")
+    let (ast, abody): (u16, str) = serve_live_blocks_response(base, "abc", 104000, exe)
+    assert ast == 400u16
+    assert abody.contains("'limit' must be an integer")
+
+    std.sys.write_text(std.path.join(base, "feed.json"), "{not json")?
+    let (cst, cbody): (u16, str) = serve_live_feed_response(base, 104000, exe)
+    assert cst == 500u16
+    assert cbody.contains("live feed unreadable")
+    let (ust, ubody): (u16, str) = serve_live_status_response(base, 104000)
+    assert ust == 200u16
+    assert ubody.contains("\"running\":false")
+
+    std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "serve_t_text_helpers" {
+    assert serve_contains_ci("the transaction is NOT FOUND on chain", "not found")
+    assert serve_contains_ci("returned NULL RESULT (not found)", "null result")
+    assert !serve_contains_ci("all good", "not found")
+    assert serve_contains_ci("anything", "")
+    assert serve_starts_with_ci("/VENDOR/cyte.exe", "/vendor/")
+    assert !serve_starts_with_ci("/vend", "/vendor/")
+    assert serve_find("abc bytes: 5", "bytes:") == .Some(4u64)
+    assert serve_find("abc", "zz") == .None
+    assert serve_bytes_slice("hello world", 6u64, 11u64) == "world"
+    assert serve_slice_from("--port=8756", 7u64) == "8756"
+    assert serve_lower_str("AbC.HtMl") == "abc.html"
+}
+
+// =============================================================================
+// /api/bloodwork (network-free: static scan + query validation)
+// =============================================================================
+
+priv fn serve_t_bw_400(query: str, needle: str) -> bool {
+    let (st, body): (u16, str) = serve_bloodwork_static_response(query)
+    if st != 400u16 {
+        return false
+    }
+    let doc: std.json.Value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let ok_v: bool = (doc.get("ok") ?? std.json.Value.Null).as_bool() ?? true
+    let err: str = (doc.get("error") ?? std.json.Value.Null).as_str() ?? ""
+    !ok_v && err != "" && (needle == "" || err.contains(needle)) && body.contains("\"ok\":false")
+}
+
+test "serve_t_bloodwork_static_scan" {
+    // Slots 0, 128, 256 -> page-hostile-static-storage Bleed, score 85.
+    let (st, body): (u16, str) = serve_bloodwork_static_response("code=0x60005450608054506101005450")
+    assert st == 200u16
+    let doc: std.json.Value = std.json.Value.parse(body)?
+    assert (doc.get("tool") ?? std.json.Value.Null).as_str() == .Some("bloodwork")
+    assert (doc.get("schema") ?? std.json.Value.Null).as_u64() == .Some(1u64)
+    assert (doc.get("spec") ?? std.json.Value.Null).as_str() == .Some("monad")
+    assert (doc.get("score") ?? std.json.Value.Null).as_u64() == .Some(85u64)
+    let counts: std.json.Value = doc.get("counts") ?? std.json.Value.Null
+    assert (counts.get("bleed") ?? std.json.Value.Null).as_u64() == .Some(1u64)
+    let findings: std.json.Value = doc.get("findings") ?? std.json.Value.Null
+    assert findings.len() == 1u64
+    assert ((findings.at(0u64) ?? std.json.Value.Null).get("id") ?? std.json.Value.Null).as_str() == .Some("page-hostile-static-storage")
+    assert (doc.get("stats") ?? std.json.Value.Null).is_object()
+
+    // Explicit spec: cancun CLZ -> 2 info, score 98.
+    let (st2, body2): (u16, str) = serve_bloodwork_static_response("code=0x60011e00&spec=cancun")
+    assert st2 == 200u16
+    let doc2: std.json.Value = std.json.Value.parse(body2)?
+    assert (doc2.get("spec") ?? std.json.Value.Null).as_str() == .Some("cancun")
+    assert (doc2.get("score") ?? std.json.Value.Null).as_u64() == .Some(98u64)
+
+    // Empty "0x" bytecode is valid (clean score 100); no-0x hex is accepted.
+    let (st3, body3): (u16, str) = serve_bloodwork_static_response("code=0x")
+    assert st3 == 200u16
+    assert body3.contains("\"tool\":\"bloodwork\"")
+    assert body3.contains("\"score\":100,")
+    let (st4, _b4): (u16, str) = serve_bloodwork_static_response("code=600100")
+    assert st4 == 200u16
+
+    // Pure parse -> scan helper and additive _meta merge.
+    match serve_bloodwork_parse("code=0x600100") {
+        ServeBloodworkPlan.Static { spec, code } => {
+            assert spec == monocyte.SpecId.MonadTen
+            assert code.len() == 3u64
+            assert serve_bloodwork_scan(spec, code).contains("\"tool\":\"bloodwork\"")
+        },
+        _ => assert false,
+    }
+    assert serve_bloodwork_with_meta("{\"a\":1}", "{\"b\":2}") == "{\"a\":1,\"_meta\":{\"b\":2}}"
+    assert serve_bloodwork_with_meta("nojson", "{}") == "nojson"
+}
+
+test "serve_t_bloodwork_validation" {
+    // Missing / bad code -> 400 JSON.
+    assert serve_t_bw_400("", "missing mode")
+    assert serve_t_bw_400("spec=monad", "missing mode")
+    assert serve_t_bw_400("code=", "code")
+    assert serve_t_bw_400("code=%20", "code")
+    assert serve_t_bw_400("code=0xzz", "code")
+    assert serve_t_bw_400("code=0x123", "code")
+
+    // Unknown spec -> 400.
+    assert serve_t_bw_400("code=0x00&spec=bogus", "spec")
+    assert serve_t_bw_400("tx=0x0000000000000000000000000000000000000000000000000000000000000001&spec=shanghai", "spec")
+
+    // Mutually exclusive modes -> 400.
+    assert serve_t_bw_400("code=0x00&tx=0x0000000000000000000000000000000000000000000000000000000000000001", "only one")
+    assert serve_t_bw_400("tx=0x0000000000000000000000000000000000000000000000000000000000000001&address=0x0000000000000000000000000000000000000001", "only one")
+
+    // Invalid tx hash / rpc -> 400.
+    assert serve_t_bw_400("tx=0x123", "tx must be")
+    assert serve_t_bw_400("tx=", "tx must be")
+    assert serve_t_bw_400("tx=0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "tx must be")
+    assert serve_t_bw_400("tx=0x0000000000000000000000000000000000000000000000000000000000000001&rpc=ftp://x", "rpc must be")
+
+    // Invalid address / rpc -> 400.
+    assert serve_t_bw_400("address=0x123", "address must be")
+    assert serve_t_bw_400("address=", "address must be")
+    assert serve_t_bw_400("address=0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "address must be")
+    assert serve_t_bw_400("address=0x754704bc059f8c67012fed69bc8a327a5aafb603&rpc=notaurl", "rpc must be")
+
+    // Valid live plans (no network touched).
+    match serve_bloodwork_parse("tx=0x0000000000000000000000000000000000000000000000000000000000000001") {
+        ServeBloodworkPlan.Tx { spec, tx, rpc } => {
+            assert spec == monocyte.SpecId.MonadTen
+            assert tx == "0x0000000000000000000000000000000000000000000000000000000000000001"
+            assert rpc == ""
+        },
+        _ => assert false,
+    }
+    match serve_bloodwork_parse("address=0x754704bc059f8c67012fed69bc8a327a5aafb603&spec=frontier&rpc=https%3A%2F%2Frpc.monad.xyz") {
+        ServeBloodworkPlan.Address { spec, address, rpc } => {
+            assert spec == monocyte.SpecId.Frontier
+            assert address == "0x754704bc059f8c67012fed69bc8a327a5aafb603"
+            assert rpc == "https://rpc.monad.xyz"
+        },
+        _ => assert false,
+    }
+    match serve_bloodwork_parse("code=600100&spec=constantinople") {
+        ServeBloodworkPlan.Static { spec, code } => {
+            assert spec == monocyte.SpecId.Constantinople
+            assert code.len() == 3u64
+        },
+        _ => assert false,
+    }
+    match serve_bloodwork_parse("code=0x00&spec=%20") {
+        ServeBloodworkPlan.Static { spec, code } => {
+            assert spec == monocyte.SpecId.MonadTen
+            assert code.len() == 1u64
+        },
+        _ => assert false,
+    }
+    assert serve_bloodwork_error_body("bad \"x\"") == "{\"ok\":false,\"error\":\"bad \\\"x\\\"\"}"
+}

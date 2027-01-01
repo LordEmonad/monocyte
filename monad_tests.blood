@@ -1,0 +1,756 @@
+namespace monocyte
+
+// =============================================================================
+// Monocyte — Monad `MONAD_TEN` (MIP-8) conformance tests
+//
+// Vectors come from:
+//  - Monad docs (opcode-pricing.md "Cost examples", differences.md), and
+//  - live `anvil --network monad` probes (Foundry v1.11.0, hardfork MonadTen):
+//    `Monad Exec` = 21,000 intrinsic + Σ structLogs gasCost.
+// =============================================================================
+
+priv fn monad_is_halt(res: ExecutionResult, reason: HaltReason) -> bool {
+    match res.outcome {
+        .Halt { reason: r } => r == reason
+        _ => false
+    }
+}
+
+priv fn monad_out_hex(res: ExecutionResult) -> str {
+    match res.outcome {
+        .Success { output, .. } => hex_encode_prefixed(output)
+        _ => "0x"
+    }
+}
+
+priv fn monad_ss(gas_left: u64, page_warm: bool, written: bool, net: i64, high: i64, changes: bool, cur_zero: bool, new_zero: bool) -> Option<MonadSStoreCharge> {
+    monad_sstore_cost(gas_left, MonadSStoreView { page_warm, written, net, high, changes, cur_zero, new_zero })
+}
+/// Runs `code` as a top-level transaction to `0x42` under `spec`, with `slots[i] => values[i]`
+/// pre-seeded in the target's storage. Returns the execution result (gas includes 21,000 intrinsic).
+priv fn monad_session_run(spec: SpecId, code: Vec<u8>, slots: [u64], values: [u64], gas_limit: u64) -> ExecutionResult {
+    let evm: Evm = Evm.new(spec)
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    for i in 0..slots.len() {
+        evm.state.set_storage(target, blood_u256.U256.from_u64(slots[i]), blood_u256.U256.from_u64(values[i]))
+    }
+    let tx: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    evm.transact(move tx)
+}
+
+// =============================================================================
+// 1. Gas schedule units (Monad docs cost examples)
+// =============================================================================
+
+test "monad_gas_sstore_page_model_examples" {
+    // SSTORE a fresh slot, first access to its page: 27,900 = 100 + 8,000 + 2,800 + 17,000.
+    assert monad_ss(50_000, false, false, 0i64, 0i64, true, true, false) == .Some(MonadSStoreCharge { gas: 27_900, written: true, net: 1i64, high: 1i64 })
+    // SSTORE a fresh slot in a page already written: 17,100 = 100 + 17,000.
+    assert monad_ss(50_000, true, true, 1i64, 1i64, true, true, false) == .Some(MonadSStoreCharge { gas: 17_100, written: true, net: 2i64, high: 2i64 })
+    // SSTORE over a non-zero slot, first access to its page: 10,900 = 100 + 8,000 + 2,800.
+    assert monad_ss(50_000, false, false, 0i64, 0i64, true, false, false) == .Some(MonadSStoreCharge { gas: 10_900, written: true, net: 0i64, high: 0i64 })
+    // SSTORE over a non-zero slot in a page already written: 100.
+    assert monad_ss(50_000, true, true, 0i64, 0i64, true, false, false) == .Some(MonadSStoreCharge { gas: 100, written: true, net: 0i64, high: 0i64 })
+    // No-op SSTORE: base + page load only (8,100 cold, 100 warm).
+    assert monad_ss(50_000, false, false, 0i64, 0i64, false, false, false) == .Some(MonadSStoreCharge { gas: 8_100, written: false, net: 0i64, high: 0i64 })
+    assert monad_ss(50_000, true, false, 0i64, 0i64, false, false, false) == .Some(MonadSStoreCharge { gas: 100, written: false, net: 0i64, high: 0i64 })
+    // Clearing a non-zero slot lowers the page's net slot count (no refund in the page model).
+    assert monad_ss(50_000, false, false, 0i64, 0i64, true, false, true) == .Some(MonadSStoreCharge { gas: 10_900, written: true, net: -1i64, high: 0i64 })
+    // Creating a slot to replace one cleared earlier in the same page is not charged for growth.
+    assert monad_ss(50_000, true, true, -1i64, 0i64, true, true, false) == .Some(MonadSStoreCharge { gas: 100, written: true, net: 0i64, high: 0i64 })
+    // EIP-2200 sentry: gas_left <= 2300 fails.
+    assert monad_ss(2_300, true, false, 0i64, 0i64, true, true, false) == .None
+    assert monad_ss(2_301, false, false, 0i64, 0i64, true, true, false) == .Some(MonadSStoreCharge { gas: 27_900, written: true, net: 1i64, high: 1i64 })
+    // Warm-but-unwritten page (e.g. after SLOAD): 100 base + 2,800 page write + 17,000 growth.
+    assert monad_ss(2_301, true, false, 0i64, 0i64, true, true, false) == .Some(MonadSStoreCharge { gas: 19_900, written: true, net: 1i64, high: 1i64 })
+}
+
+test "monad_gas_memory_limits_and_prices" {
+    // Linear memory: total cost floor(words / 2), capped at 262,144 words (8 MB).
+    assert memory_cost_for(SpecId.MonadTen, 0) == .Some(0)
+    assert memory_cost_for(SpecId.MonadTen, 1) == .Some(0)
+    assert memory_cost_for(SpecId.MonadTen, 2) == .Some(1)
+    assert memory_cost_for(SpecId.MonadTen, 256) == .Some(128)
+    assert memory_cost_for(SpecId.MonadTen, 262_144) == .Some(131_072)
+    assert memory_cost_for(SpecId.MonadTen, 262_145) == .None
+    assert memory_cost_for(SpecId.Cancun, 256) == .Some(896)
+    assert memory_expansion_cost(SpecId.MonadTen, 1, 32, 32) == .Some((1, 2))
+    assert memory_expansion_cost(SpecId.MonadTen, 0, 0, 8192) == .Some((128, 256))
+    // Code / initcode limits: 128 KB / 256 KB on Monad (24 KB / 48 KB on Ethereum).
+    assert max_code_size(SpecId.MonadTen) == 131_072
+    assert max_initcode_size(SpecId.MonadTen) == 262_144
+    assert max_code_size(SpecId.Cancun) == 24_576
+    assert max_initcode_size(SpecId.Cancun) == 49_152
+    // Repriced cold access.
+    assert sload_cost(SpecId.MonadTen, false) == 8_100
+    assert sload_cost(SpecId.MonadTen, true) == 100
+    assert balance_cost(SpecId.MonadTen, false) == 10_100
+    assert extcode_access_cost(SpecId.MonadTen, false) == 10_100
+    assert extcodehash_cost(SpecId.MonadTen, false) == 10_100
+    assert call_access_cost(SpecId.MonadTen, false) == 10_100
+    assert balance_cost(SpecId.MonadTen, true) == 100
+}
+
+// =============================================================================
+// 2. SLOAD / SSTORE through bytecode (anvil `--network monad` probes)
+// =============================================================================
+
+test "monad_sload_page_pricing_matches_anvil" {
+    // Slots 0, 1 (page 0) then 200 (page 1): 8,100 + 100 + 8,100 + 15 opcode gas = 16,315.
+    let code1: Vec<u8> = hex_decode("600054506001545060c85450")?
+    let r1: ExecutionResult = run_bytecode(SpecId.MonadTen, code1, [], 100_000)
+    assert r1.gas_used == 16_315
+    // Slots 128 and 255 share page 1: 8,100 + 100 + 10 = 8,210.
+    let code2: Vec<u8> = hex_decode("6080545060ff5450")?
+    let r2: ExecutionResult = run_bytecode(SpecId.MonadTen, code2, [], 100_000)
+    assert r2.gas_used == 8_210
+    // Slots 127 and 128 straddle the page boundary: 8,100 + 8,100 + 10 = 16,210.
+    let code3: Vec<u8> = hex_decode("607f545060805450")?
+    let r3: ExecutionResult = run_bytecode(SpecId.MonadTen, code3, [], 100_000)
+    assert r3.gas_used == 16_210
+    // Ethereum keeps per-slot cold costs: 2,100 × 3 + 15 = 6,315.
+    let rc: ExecutionResult = run_bytecode(SpecId.Cancun, code1, [], 100_000)
+    assert rc.gas_used == 6_315
+}
+
+test "monad_sstore_page_pricing_matches_anvil" {
+    // Fresh slot 0: 27,900 + 6 = 27,906 (anvil tx total 48,906 incl. 21,000).
+    let c1: Vec<u8> = hex_decode("6001600055")?
+    assert run_bytecode(SpecId.MonadTen, c1, [], 100_000).gas_used == 27_906
+    // Fresh slot 0 then fresh slot 1 (same already-written page): 27,906 + 17,100 + 6 = 45,012.
+    let c2: Vec<u8> = hex_decode("60016000556002600155")?
+    assert run_bytecode(SpecId.MonadTen, c2, [], 100_000).gas_used == 45_012
+    // 0→1 then 0→2 on slot 0: 27,900 + 100 + 12 = 28,012.
+    let c3: Vec<u8> = hex_decode("60016000556002600055")?
+    assert run_bytecode(SpecId.MonadTen, c3, [], 100_000).gas_used == 28_012
+    // No-op SSTORE 0→0 on a cold page: 100 base + 8,000 page load + 6 = 8,106.
+    let c4: Vec<u8> = hex_decode("6000600055")?
+    assert run_bytecode(SpecId.MonadTen, c4, [], 100_000).gas_used == 8_106
+    // SLOAD slot 0 (cold page) then SSTORE fresh slot 1 (same warm page, no load): 8,100 + 19,900 + 11 = 28,011.
+    let c5: Vec<u8> = hex_decode("600054506001600155")?
+    assert run_bytecode(SpecId.MonadTen, c5, [], 100_000).gas_used == 28_011
+}
+
+test "monad_sstore_preseeded_sequences_match_anvil" {
+    // Overwrite preseeded slot 0 (42 → 7): 10,900 + 6 + 21,000 = 31,906.
+    let c1: Vec<u8> = hex_decode("6007600055")?
+    let r1: ExecutionResult = monad_session_run(SpecId.MonadTen, c1, [0u64], [42u64], 100_000)
+    assert r1.gas_used == 31_906
+    // Fresh slot 0 (page 0) then overwrite preseeded slot 128 (page 1, first access): 27,900 + 10,900 + 12 + 21,000 = 59,812.
+    let c2: Vec<u8> = hex_decode("60016000556009608055")?
+    let r2: ExecutionResult = monad_session_run(SpecId.MonadTen, c2, [128u64], [42u64], 100_000)
+    assert r2.gas_used == 59_812
+    // Fresh slot 128 (page 1) then overwrite preseeded slot 129 (same written page): 27,900 + 100 + 12 + 21,000 = 49,012.
+    let c3: Vec<u8> = hex_decode("60016080556009608155")?
+    let r3: ExecutionResult = monad_session_run(SpecId.MonadTen, c3, [129u64], [42u64], 100_000)
+    assert r3.gas_used == 49_012
+    // Clear preseeded slot 0, then write fresh slot 1 (no growth charge — net slots back to baseline): 10,900 + 100 + 12 + 21,000 = 32,012.
+    let c4: Vec<u8> = hex_decode("60006000556001600155")?
+    let r4: ExecutionResult = monad_session_run(SpecId.MonadTen, c4, [0u64], [42u64], 100_000)
+    assert r4.gas_used == 32_012
+    // Same, then one more fresh slot — net slots reach a new high-water mark: +17,100 + 6 → 49,118.
+    let c5: Vec<u8> = hex_decode("600060005560016001556002600255")?
+    let r5: ExecutionResult = monad_session_run(SpecId.MonadTen, c5, [0u64], [42u64], 100_000)
+    assert r5.gas_used == 49_118
+    // Fresh → clear → fresh → fresh on an empty page: 27,900 + 100 + 100 + 17,100 + 24 + 21,000 = 66,224.
+    let c6: Vec<u8> = hex_decode("6001600055600060005560026001556003600255")?
+    let r6: ExecutionResult = monad_session_run(SpecId.MonadTen, c6, [], [], 100_000)
+    assert r6.gas_used == 66_224
+}
+
+// =============================================================================
+// 3. Linear memory, 8 MB cap, cold accounts, CLZ
+// =============================================================================
+
+test "monad_memory_linear_and_cap" {
+    // MSTORE 1 word: floor(1/2) = 0 expansion gas → 9 total (Cancun: 12).
+    let c1: Vec<u8> = hex_decode("6001600052")?
+    assert run_bytecode(SpecId.MonadTen, c1, [], 100_000).gas_used == 9
+    assert run_bytecode(SpecId.Cancun, c1, [], 100_000).gas_used == 12
+    // MSTORE reaching 256 words (8,192 bytes): 128 expansion gas → 3 + 3 + 3 + 128 = 137 (Cancun: 905).
+    let c2: Vec<u8> = hex_decode("6001611fe052")?
+    assert run_bytecode(SpecId.MonadTen, c2, [], 100_000).gas_used == 137
+    assert run_bytecode(SpecId.Cancun, c2, [], 100_000).gas_used == 905
+    // MSTORE8 at the last byte of the 8 MB cap: 262,144 words → 131,072 expansion gas + 9 = 131,081.
+    let c3: Vec<u8> = hex_decode("6001627fffff53")?
+    assert run_bytecode(SpecId.MonadTen, c3, [], 200_000).gas_used == 131_081
+    // One byte past the 8 MB cap: exceptional halt, all frame gas consumed.
+    let c4: Vec<u8> = hex_decode("60016280000053")?
+    let r4: ExecutionResult = run_bytecode(SpecId.MonadTen, c4, [], 200_000)
+    assert monad_is_halt(r4, HaltReason.MemoryLimitOOG)
+    assert r4.gas_used == 200_000
+}
+
+test "monad_cold_account_access_pricing" {
+    // BALANCE of a cold account (0x1234): 10,100 + PUSH2 3 = 10,103 (Cancun: 2,603).
+    let c1: Vec<u8> = hex_decode("61123431")?
+    assert run_bytecode(SpecId.MonadTen, c1, [], 100_000).gas_used == 10_103
+    assert run_bytecode(SpecId.Cancun, c1, [], 100_000).gas_used == 2_603
+    // A second BALANCE of the same (now warm) account costs 100: 3 + 10,100 + 2 + 3 + 100 = 10,208.
+    let c2: Vec<u8> = hex_decode("611234315061123431")?
+    assert run_bytecode(SpecId.MonadTen, c2, [], 100_000).gas_used == 10_208
+}
+
+test "monad_clz_opcode_eip7939" {
+    // CLZ(1) = 255: PUSH1 3 + CLZ 5 + PUSH1 3 + MSTORE 3 + 0 mem + PUSH1 3 + PUSH1 3 + RETURN 0 = 20.
+    let c1: Vec<u8> = hex_decode("60011e60005260206000f3")?
+    let r1: ExecutionResult = run_bytecode(SpecId.MonadTen, c1, [], 100_000)
+    assert r1.gas_used == 20
+    assert monad_out_hex(r1) == "0x00000000000000000000000000000000000000000000000000000000000000ff"
+    // CLZ(0) = 256.
+    let c2: Vec<u8> = hex_decode("60001e60005260206000f3")?
+    let r2: ExecutionResult = run_bytecode(SpecId.MonadTen, c2, [], 100_000)
+    assert r2.gas_used == 20
+    assert monad_out_hex(r2) == "0x0000000000000000000000000000000000000000000000000000000000000100"
+    // 0x1E is an invalid opcode on Cancun.
+    let c3: Vec<u8> = hex_decode("60011e")?
+    let r3: ExecutionResult = run_bytecode(SpecId.Cancun, c3, [], 100_000)
+    assert monad_is_halt(r3, HaltReason.InvalidOpcode)
+}
+
+// =============================================================================
+// 4. Precompile repricing (Monad vs Ethereum)
+// =============================================================================
+
+test "monad_precompile_repricing" {
+    // ecRecover 0x01: 6,000 on Monad (3,000 on Ethereum). 128 zero bytes → invalid signature, empty output, still charged.
+    let zero128: Vec<u8> = Vec.filled<u8>(128, 0u8)
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(1), zero128, 10_000) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 6_000
+            assert output.is_empty()
+        }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(1), zero128, 5_999) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    // ecAdd 0x06: 300 on Monad (150 on Ethereum) — (0,0) + (0,0) = (0,0).
+    let zero128b: Vec<u8> = Vec.filled<u8>(128, 0u8)
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(6), zero128b, 1_000) {
+        .Ok { gas_used, .. } => { assert gas_used == 300 }
+        _ => { assert false }
+    }
+    // ecMul 0x07: 30,000 on Monad (6,000 on Ethereum) — (0,0) * 0 = (0,0).
+    let zero96: Vec<u8> = Vec.filled<u8>(96, 0u8)
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(7), zero96, 100_000) {
+        .Ok { gas_used, .. } => { assert gas_used == 30_000 }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(7), zero96, 29_999) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    // ecPairing 0x08: 225,000 base + 170,000 per pair (empty input = 225,000, one pair = 395,000).
+    let empty: Vec<u8> = Vec.new<u8>()
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(8), empty, 300_000) {
+        .Ok { gas_used, .. } => { assert gas_used == 225_000 }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(8), empty, 224_999) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    let zero192: Vec<u8> = Vec.filled<u8>(192, 0u8)
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(8), zero192, 400_000) {
+        .Ok { gas_used, .. } => { assert gas_used == 395_000 }
+        _ => { assert false }
+    }
+    // BLAKE2f 0x09: gas = 2 × rounds on Monad (official EIP-152 vector, 12 rounds → 24; Cancun 12).
+    let rounds_h: Vec<u8> = hex_decode("0000000c48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b")?
+    let binput: Vec<u8> = Vec.filled<u8>(213, 0u8)
+    for i in 0..68 {
+        binput[i] = rounds_h[i]
+    }
+    binput[68] = 'a'
+    binput[69] = 'b'
+    binput[70] = 'c'
+    binput[196] = 3u8
+    binput[212] = 1u8
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(9), binput, 100) {
+        .Ok { gas_used, .. } => { assert gas_used == 24 }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(9), binput, 23) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address.from_u64(9), binput, 100) {
+        .Ok { gas_used, .. } => { assert gas_used == 12 }
+        _ => { assert false }
+    }
+    // KZG point evaluation 0x0a: 200,000 on Monad (50,000 on Ethereum). 192 zero bytes fail validation → Error,
+    // but the gas threshold must be exactly 200,000 (199,999 → OutOfGas).
+    let zero192b: Vec<u8> = Vec.filled<u8>(192, 0u8)
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(10), zero192b, 199_999) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(10), zero192b, 200_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    // Active precompile set on Monad: 0x01..=0x11 + 0x0100 + 0x1000 + 0x1001.
+    assert is_precompile(SpecId.MonadTen, Address.from_u64(17))
+    assert is_precompile(SpecId.MonadTen, Address.from_u64(256))
+    assert is_precompile(SpecId.MonadTen, Address.from_u64(4096))
+    assert is_precompile(SpecId.MonadTen, Address.from_u64(4097))
+    assert !is_precompile(SpecId.MonadTen, Address.from_u64(18))
+    assert !is_precompile(SpecId.Cancun, Address.from_u64(256))
+    // Not-yet-implemented Monad precompiles fail closed (Error), never silent EOA success.
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(11), empty, 1_000_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(4096), empty, 1_000_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+}
+
+// =============================================================================
+// 5. Transaction rules: no blob txs, 128 KB code / 256 KB initcode limits
+// =============================================================================
+
+test "monad_tx_rules_blob_and_code_limits" {
+    // Type-3 blob transactions are not supported on Monad: rejected as invalid.
+    let evm_b: Evm = Evm.new(SpecId.MonadTen)
+    let sender_b: Address = Address.from_u64(1)
+    evm_b.state.set_account(sender_b, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx_b: TxEnv = TxEnv {
+        origin: sender_b,
+        caller: sender_b,
+        to: .Some(Address.from_u64(0x42)),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 100_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .Some(blood_u256.ONE),
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let rb: ExecutionResult = evm_b.transact(move tx_b)
+    assert rb.tx_invalid
+
+    // 25,000-byte contract (initcode returns 25,000 zero bytes):
+    //  - Monad: allowed (128 KB limit): 21,000 + 84 calldata + 32,000 create + 2 initcode word
+    //           + 6 initcode ops + 391 linear memory + 5,000,000 deposit = 5,053,483 gas, code deployed.
+    //  - Cancun: above the 24 KB limit → Halt CreateContractSizeLimit, all gas consumed.
+    let init_25k: Vec<u8> = hex_decode("6161a86000f3")?
+    let sender_m: Address = Address.from_u64(0x1234)
+    let evm_m: Evm = Evm.new(SpecId.MonadTen)
+    evm_m.state.set_account(sender_m, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let d_m: Vec<u8> = Vec.with_capacity<u8>(init_25k.len())
+    d_m.push_bytes(init_25k)
+    let tx_m: TxEnv = TxEnv {
+        origin: sender_m,
+        caller: sender_m,
+        to: .None,
+        value: blood_u256.ZERO,
+        data: move d_m,
+        gas_limit: 6_000_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let rm: ExecutionResult = evm_m.transact(move tx_m)
+    match rm.outcome {
+        .Success { .. } => {}
+        _ => { assert false }
+    }
+    assert rm.gas_used == 5_053_483
+    let created_m: Address = compute_create_address(sender_m, 0)
+    assert evm_m.state.code_len(created_m) == 25_000
+
+    let evm_c: Evm = Evm.new(SpecId.Cancun)
+    evm_c.state.set_account(sender_m, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let d_c: Vec<u8> = Vec.with_capacity<u8>(init_25k.len())
+    d_c.push_bytes(init_25k)
+    let tx_c: TxEnv = TxEnv {
+        origin: sender_m,
+        caller: sender_m,
+        to: .None,
+        value: blood_u256.ZERO,
+        data: move d_c,
+        gas_limit: 6_000_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let rc: ExecutionResult = evm_c.transact(move tx_c)
+    assert monad_is_halt(rc, HaltReason.CreateContractSizeLimit)
+    assert rc.gas_used == 6_000_000
+
+    // 50,000-byte initcode: rejected on Cancun (48 KB limit), accepted on Monad (256 KB limit; STOP → empty code).
+    let sender_big: Address = Address.from_u64(0x5678)
+    let evm_big_c: Evm = Evm.new(SpecId.Cancun)
+    evm_big_c.state.set_account(sender_big, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let big_c: Vec<u8> = Vec.filled<u8>(50_000, 0u8)
+    let tx_big_c: TxEnv = TxEnv {
+        origin: sender_big,
+        caller: sender_big,
+        to: .None,
+        value: blood_u256.ZERO,
+        data: move big_c,
+        gas_limit: 1_000_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let rbig_c: ExecutionResult = evm_big_c.transact(move tx_big_c)
+    assert rbig_c.tx_invalid
+    assert monad_is_halt(rbig_c, HaltReason.CreateInitCodeSizeLimit)
+
+    let evm_big_m: Evm = Evm.new(SpecId.MonadTen)
+    evm_big_m.state.set_account(sender_big, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let big_m: Vec<u8> = Vec.filled<u8>(50_000, 0u8)
+    let tx_big_m: TxEnv = TxEnv {
+        origin: sender_big,
+        caller: sender_big,
+        to: .None,
+        value: blood_u256.ZERO,
+        data: move big_m,
+        gas_limit: 1_000_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let rbig_m: ExecutionResult = evm_big_m.transact(move tx_big_m)
+    match rbig_m.outcome {
+        .Success { .. } => {}
+        _ => { assert false }
+    }
+    assert rbig_m.gas_used == 256_126
+    let created_big: Address = compute_create_address(sender_big, 0)
+    assert evm_big_m.state.code_len(created_big) == 0
+}
+
+// =============================================================================
+// 5b. MODEXP EIP-7883 pricing + EIP-7823 bounds (anvil --network monad probes)
+// =============================================================================
+
+test "monad_modexp_eip7883_and_eip7823" {
+    // EIP-7883 gas: 1/1/1 lengths, 2^5 mod 13 → max(500, 16) = 500 (anvil: ModExp gas 500).
+    assert modexp_gas(SpecId.MonadTen, blood_u256.ONE, blood_u256.ONE, blood_u256.ONE, blood_u256.U256.from_u64(2)) == .Some(500)
+    // 32/32/32 with exponent head 2^255 → 32-byte max_len uses mult 16 → 16 × 255 = 4,080 (anvil: 4,080).
+    let exp_head_2_255: blood_u256.U256 = blood_u256.U256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0x8000_0000_0000_0000u64 }
+    let len32: blood_u256.U256 = blood_u256.U256.from_u64(32)
+    assert modexp_gas(SpecId.MonadTen, len32, len32, len32, exp_head_2_255) == .Some(4_080)
+    // Cancun EIP-2565 on the same inputs: max(200, floor(16×255/3)) = 1,360.
+    assert modexp_gas(SpecId.Cancun, len32, len32, len32, exp_head_2_255) == .Some(1_360)
+
+    // Full precompile call: 1/1/1, base 2, exp 5, mod 13 → output 0x06, gas_used 500.
+    let inp: Vec<u8> = Vec.filled<u8>(99, 0u8)
+    inp[31] = 1u8
+    inp[63] = 1u8
+    inp[95] = 1u8
+    inp[96] = 2u8
+    inp[97] = 5u8
+    inp[98] = 13u8
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(5), inp, 1_000) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 500
+            assert output.len() == 1
+            assert output[0] == 6u8
+        }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(5), inp, 499) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    // EIP-7823: any length above 1024 → failure (halt), even with zero work.
+    let big: Vec<u8> = Vec.filled<u8>(96, 0u8)
+    big[30] = 0x04u8
+    big[31] = 0x01u8
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(5), big, 1_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    // Cancun has neither rule: 1/1/1 costs 200 and 1025-length input is computed (mod_len 0 → empty success).
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), inp, 1_000) {
+        .Ok { gas_used, .. } => { assert gas_used == 200 }
+        _ => { assert false }
+    }
+}
+
+// =============================================================================
+// 6. World-state page warmth (MIP-8)
+// =============================================================================
+
+// =============================================================================
+// 7. Transaction gas cap (EIP-7825 style, Monad cap 30,000,000) & charge-on-limit settlement
+// =============================================================================
+
+test "monad_tx_gas_cap_30m_and_charge_on_limit" {
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+
+    // MONAD_TEN caps a transaction at 30,000,000 gas even when the block allows 150,000,000.
+    let evm1: Evm = Evm.new(SpecId.MonadTen)
+    evm1.block.gas_limit = blood_u256.U256.from_u64(150_000_000)
+    evm1.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm1.state.set_account(target, blood_u256.ZERO, 0, [])
+    let tx1: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 30_000_001,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let r1: ExecutionResult = evm1.transact(move tx1)
+    assert r1.tx_invalid
+
+    // Exactly 30,000,000 is allowed (empty call consumes 21,000 of it).
+    let evm2: Evm = Evm.new(SpecId.MonadTen)
+    evm2.block.gas_limit = blood_u256.U256.from_u64(150_000_000)
+    evm2.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm2.state.set_account(target, blood_u256.ZERO, 0, [])
+    let tx2: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 30_000_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let r2: ExecutionResult = evm2.transact(move tx2)
+    assert !r2.tx_invalid
+    assert r2.gas_used == 21_000
+
+    // Charge-on-limit settlement: gas_price 7, gas_limit 100,000, basefee 0, empty call.
+    // Monad: sender pays gas_limit × price = 700,000 (no unused-gas refund); beneficiary gets all 700,000.
+    let coinbase: Address = Address.from_u64(0xC0)
+    let evm3: Evm = Evm.new(SpecId.MonadTen)
+    evm3.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000), 0, [])
+    evm3.state.set_account(target, blood_u256.ZERO, 0, [])
+    evm3.block.coinbase = coinbase
+    let tx3: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 100_000,
+        gas_price: blood_u256.U256.from_u64(7),
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let r3: ExecutionResult = evm3.transact(move tx3)
+    assert !r3.tx_invalid
+    assert r3.gas_used == 21_000
+    assert evm3.state.balance_of(sender) == blood_u256.U256.from_u64(1_000_000_000 - 700_000)
+    assert evm3.state.balance_of(coinbase) == blood_u256.U256.from_u64(700_000)
+
+    // Cancun control: unused gas refunded; sender pays 21,000 × 7 = 147,000, coinbase gets 147,000.
+    let evm4: Evm = Evm.new(SpecId.Cancun)
+    evm4.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000), 0, [])
+    evm4.state.set_account(target, blood_u256.ZERO, 0, [])
+    evm4.block.coinbase = coinbase
+    let tx4: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 100_000,
+        gas_price: blood_u256.U256.from_u64(7),
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let r4: ExecutionResult = evm4.transact(move tx4)
+    assert !r4.tx_invalid
+    assert r4.gas_used == 21_000
+    assert evm4.state.balance_of(sender) == blood_u256.U256.from_u64(1_000_000_000 - 147_000)
+    assert evm4.state.balance_of(coinbase) == blood_u256.U256.from_u64(147_000)
+}
+
+test "monad_eip7623_calldata_floor_validity" {
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+
+    // 1 nonzero calldata byte: intrinsic 21,016; EIP-7623 floor = 21,000 + 10×4 = 21,040.
+    // gas_limit 21,039 → invalid; 21,040 → valid (execution consumes the 21,016 intrinsic).
+    assert calldata_floor_gas([0xFFu8]) == .Some(21_040)
+    let evm1: Evm = Evm.new(SpecId.MonadTen)
+    evm1.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm1.state.set_account(target, blood_u256.ZERO, 0, [])
+    let d1: Vec<u8> = hex_decode("ff")?
+    let tx1: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: move d1,
+        gas_limit: 21_039,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let r1: ExecutionResult = evm1.transact(move tx1)
+    assert r1.tx_invalid
+
+    let evm2: Evm = Evm.new(SpecId.MonadTen)
+    evm2.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm2.state.set_account(target, blood_u256.ZERO, 0, [])
+    let d2: Vec<u8> = hex_decode("ff")?
+    let tx2: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: move d2,
+        gas_limit: 21_040,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let r2: ExecutionResult = evm2.transact(move tx2)
+    assert !r2.tx_invalid
+    assert r2.gas_used == 21_016
+
+    // 100 zero calldata bytes: intrinsic 21,400; floor = 21,000 + 10×100 = 22,000.
+    let z100: Vec<u8> = Vec.filled<u8>(100, 0u8)
+    assert calldata_floor_gas(z100) == .Some(22_000)
+    let evm3: Evm = Evm.new(SpecId.MonadTen)
+    evm3.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm3.state.set_account(target, blood_u256.ZERO, 0, [])
+    let d3: Vec<u8> = Vec.filled<u8>(100, 0u8)
+    let tx3: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: move d3,
+        gas_limit: 21_999,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let r3: ExecutionResult = evm3.transact(move tx3)
+    assert r3.tx_invalid
+
+    let evm4: Evm = Evm.new(SpecId.MonadTen)
+    evm4.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm4.state.set_account(target, blood_u256.ZERO, 0, [])
+    let d4: Vec<u8> = Vec.filled<u8>(100, 0u8)
+    let tx4: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: move d4,
+        gas_limit: 22_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+    let r4: ExecutionResult = evm4.transact(move tx4)
+    assert !r4.tx_invalid
+    assert r4.gas_used == 21_400
+}
+
+test "monad_worldstate_page_warmth" {
+    let ws: WorldState = WorldState.new()
+    let a: Address = Address.from_u64(0x1234)
+    // Page 0 warm from slot 0 → slots 1 and 127 are warm; slot 128 (page 1) is cold.
+    assert !ws.warm_storage_slot(SpecId.MonadTen, a, blood_u256.U256.from_u64(0))
+    assert ws.warm_storage_slot(SpecId.MonadTen, a, blood_u256.U256.from_u64(1))
+    assert ws.warm_storage_slot(SpecId.MonadTen, a, blood_u256.U256.from_u64(127))
+    assert !ws.warm_storage_slot(SpecId.MonadTen, a, blood_u256.U256.from_u64(128))
+    assert ws.warm_storage_slot(SpecId.MonadTen, a, blood_u256.U256.from_u64(255))
+    // Cancun keeps per-slot warmth.
+    assert !ws.warm_storage_slot(SpecId.Cancun, a, blood_u256.U256.from_u64(256))
+    assert !ws.warm_storage_slot(SpecId.Cancun, a, blood_u256.U256.from_u64(257))
+    assert ws.warm_storage_slot(SpecId.Cancun, a, blood_u256.U256.from_u64(256))
+}

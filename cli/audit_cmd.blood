@@ -1,0 +1,739 @@
+namespace cyte
+
+// =============================================================================
+// `cyte audit [<block> | <start>..<end> | --latest N] [--rpc URL] [--json]
+//             [--report FILE] [--verbose]`
+//
+// Replay-corpus gap hunter: fetches each block's full transactions, receipts and
+// per-tx prestateTracer snapshots (cli/rpc.blood: fetch_block_replay_checked),
+// replays every non-system tx on Monocyte's EVM under the Monad mainnet revision
+// resolved from the block header timestamp (MonadEight / MonadNine / MonadTen),
+// compares replay status + logs against the on-chain receipt, and reports every mismatch.
+// =============================================================================
+
+pub struct AuditMismatch {
+    pub index: u64
+    pub hash: str
+    pub reason: str
+}
+
+pub struct AuditBlockResult {
+    pub req_id: str
+    pub number: u64
+    pub hash: str
+    /// Monad mainnet revision resolved from the block header timestamp (`monad-eight` etc.).
+    pub spec: str
+    pub tx_count: u64
+    pub checked: u64
+    pub matched: u64
+    pub system_skipped: u64
+    pub mismatches: Vec<AuditMismatch>
+    pub fetch_error: str
+    pub fetch_ms: u64
+    pub replay_ms: u64
+    pub total_ms: u64
+    pub ok: bool
+}
+
+@derive(Copy, Eq)
+pub struct AuditRange {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy)
+pub struct AuditTotals {
+    pub blocks: u64
+    pub clean: u64
+    pub mismatch_blocks: u64
+    pub fetch_errors: u64
+    pub txs_checked: u64
+    pub txs_matched: u64
+    pub mismatches: u64
+}
+
+// =============================================================================
+// Pure parsers / formatters (network-free; covered by cli/audit_tests.blood)
+// =============================================================================
+
+/// Parses a decimal or 0x-hex u64 strictly (no saturation / no trailing junk).
+pub fn audit_parse_u64(s: str) -> Option<u64> {
+    let t: str = s.trim()
+    let bytes: [u8] = t
+    let n: u64 = bytes.len()
+    if n == 0 {
+        return .None
+    }
+    let radix: u64 = 10u64
+    let start: u64 = 0u64
+    if n >= 2 && bytes[0] == '0' && (bytes[1] == 'x' || bytes[1] == 'X') {
+        radix = 16u64
+        start = 2u64
+    }
+    if start >= n {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..n {
+        let c: u8 = bytes[i]
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if radix == 16u64 && c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if radix == 16u64 && c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if d >= radix {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / radix {
+            return .None
+        }
+        acc = acc * radix + d
+    }
+    .Some(acc)
+}
+
+/// Parses an inclusive `<start>..<end>` block range (decimal or 0x-hex).
+pub fn audit_parse_range(s: str) -> Option<AuditRange> {
+    let t: str = s.trim()
+    let bytes: [u8] = t
+    let n: u64 = bytes.len()
+    if n < 3 {
+        return .None
+    }
+    let sep: u64 = 0u64
+    let found: bool = for i in 0..(n - 1) {
+        if bytes[i] == '.' && bytes[i + 1] == '.' {
+            sep = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        return .None
+    }
+    let left: str = t[0..sep]
+    let right: str = t[sep + 2..n]
+    let start_opt: Option<u64> = audit_parse_u64(left)
+    let end_opt: Option<u64> = audit_parse_u64(right)
+    match start_opt {
+        .Some(start) => {
+            match end_opt {
+                .Some(end) => {
+                    if start > end {
+                        return .None
+                    }
+                    return .Some(AuditRange { start, end })
+                }
+                .None => return .None
+            }
+        }
+        .None => return .None
+    }
+}
+
+/// Range for the `count` most recent blocks ending at `latest` (oldest first);
+/// clamps at genesis if there are fewer than `count` blocks.
+pub fn audit_latest_range(latest: u64, count: u64) -> AuditRange {
+    let start: u64 = if count <= 1u64 {
+        latest
+    } else if latest >= count - 1u64 {
+        latest - (count - 1u64)
+    } else {
+        0u64
+    }
+    AuditRange { start, end: latest }
+}
+
+/// Formats milliseconds as a one-decimal seconds string (e.g. "1.3s").
+pub fn audit_format_secs(ms: u64) -> str {
+    let secs: u64 = ms / 1000u64
+    let tenths: u64 = (ms % 1000u64) / 100u64
+    "${secs}.${tenths}s"
+}
+
+/// Human-readable spec label recorded per audited block (additive JSON/Markdown/console field).
+pub fn audit_spec_name(spec: monocyte.SpecId) -> str {
+    match spec {
+        .MonadEight => "monad-eight"
+        .MonadNine => "monad-nine"
+        .MonadTen => "monad-ten"
+        .Cancun => "cancun"
+        .Constantinople => "constantinople"
+        .Frontier => "frontier"
+    }
+}
+
+/// Resolves the Monad mainnet revision for a block header timestamp (unix seconds) via the
+/// mainnet hardfork schedule in `monocyte.monad_spec_for_timestamp`.
+pub fn audit_spec_for_timestamp(ts: u64) -> monocyte.SpecId {
+    monocyte.monad_spec_for_timestamp(ts)
+}
+
+pub fn audit_totals(results: [AuditBlockResult]) -> AuditTotals {
+    let blocks: u64 = results.len()
+    let clean: u64 = 0u64
+    let mismatch_blocks: u64 = 0u64
+    let fetch_errors: u64 = 0u64
+    let txs_checked: u64 = 0u64
+    let txs_matched: u64 = 0u64
+    let mismatches: u64 = 0u64
+    for i in 0..blocks {
+        txs_checked += results[i].checked
+        txs_matched += results[i].matched
+        mismatches += results[i].mismatches.len()
+        if results[i].fetch_error != "" {
+            fetch_errors += 1
+        } else if results[i].mismatches.len() > 0 {
+            mismatch_blocks += 1
+        } else {
+            clean += 1
+        }
+    }
+    AuditTotals {
+        blocks,
+        clean,
+        mismatch_blocks,
+        fetch_errors,
+        txs_checked,
+        txs_matched,
+        mismatches,
+    }
+}
+
+pub fn audit_format_mismatch_json(m: AuditMismatch) -> str {
+    "{\"index\":${m.index},\"hash\":\"${rpc_json_escape(m.hash)}\",\"reason\":\"${rpc_json_escape(m.reason)}\"}"
+}
+
+pub fn audit_format_block_json(b: AuditBlockResult) -> str {
+    let j: str = "{"
+    j.push("\"block\":\"${rpc_json_escape(b.req_id)}\"")
+    j.push(",\"number\":${b.number}")
+    j.push(",\"hash\":\"${rpc_json_escape(b.hash)}\"")
+    j.push(",\"spec\":\"${rpc_json_escape(b.spec)}\"")
+    j.push(",\"tx_count\":${b.tx_count}")
+    j.push(",\"checked\":${b.checked}")
+    j.push(",\"matched\":${b.matched}")
+    j.push(",\"system_skipped\":${b.system_skipped}")
+    j.push(",\"mismatches\":[")
+    for i in 0..b.mismatches.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push(audit_format_mismatch_json(b.mismatches[i]))
+    }
+    j.push("]")
+    j.push(",\"fetch_error\":\"${rpc_json_escape(b.fetch_error)}\"")
+    j.push(",\"fetch_ms\":${b.fetch_ms}")
+    j.push(",\"replay_ms\":${b.replay_ms}")
+    j.push(",\"total_ms\":${b.total_ms}")
+    j.push(",\"ok\":${block_json_bool(b.ok)}")
+    j.push("}")
+    j
+}
+
+pub fn audit_format_json(results: [AuditBlockResult], total_ms: u64) -> str {
+    let t: AuditTotals = audit_totals(results)
+    let all_ok: bool = t.mismatches == 0u64 && t.fetch_errors == 0u64
+    let j: str = "{"
+    j.push("\"ok\":${block_json_bool(all_ok)}")
+    j.push(",\"command\":\"audit\"")
+    j.push(",\"blocks\":${t.blocks}")
+    j.push(",\"clean\":${t.clean}")
+    j.push(",\"mismatch_blocks\":${t.mismatch_blocks}")
+    j.push(",\"fetch_errors\":${t.fetch_errors}")
+    j.push(",\"txs_checked\":${t.txs_checked}")
+    j.push(",\"txs_matched\":${t.txs_matched}")
+    j.push(",\"mismatches\":${t.mismatches}")
+    j.push(",\"total_ms\":${total_ms}")
+    j.push(",\"results\":[")
+    for i in 0..results.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push(audit_format_block_json(results[i]))
+    }
+    j.push("]}")
+    j
+}
+
+priv fn audit_md_line(mut out: str, line: str) {
+    out.push(line)
+    out.push("\n")
+}
+
+pub fn audit_format_report(results: [AuditBlockResult], total_ms: u64) -> str {
+    let t: AuditTotals = audit_totals(results)
+    let all_ok: bool = t.mismatches == 0u64 && t.fetch_errors == 0u64
+    let md: str = ""
+    audit_md_line(mut md, "# Monocyte replay audit report")
+    audit_md_line(mut md, "")
+    audit_md_line(mut md, "## Summary")
+    audit_md_line(mut md, "")
+    audit_md_line(mut md, "| Metric | Value |")
+    audit_md_line(mut md, "|:---|---:|")
+    audit_md_line(mut md, "| Blocks | ${t.blocks} |")
+    audit_md_line(mut md, "| Clean blocks | ${t.clean} |")
+    audit_md_line(mut md, "| Mismatch blocks | ${t.mismatch_blocks} |")
+    audit_md_line(mut md, "| Fetch errors | ${t.fetch_errors} |")
+    audit_md_line(mut md, "| Txs checked | ${t.txs_checked} |")
+    audit_md_line(mut md, "| Txs matched | ${t.txs_matched} |")
+    audit_md_line(mut md, "| Mismatches | ${t.mismatches} |")
+    audit_md_line(mut md, "| Total time | ${audit_format_secs(total_ms)} (${total_ms} ms) |")
+    audit_md_line(mut md, "| Result | ${if all_ok { "PASS" } else { "FAIL" }} |")
+    audit_md_line(mut md, "")
+
+    audit_md_line(mut md, "## Mismatches")
+    audit_md_line(mut md, "")
+    if t.mismatches == 0u64 {
+        audit_md_line(mut md, "None.")
+    } else {
+        for i in 0..results.len() {
+            for mi in 0..results[i].mismatches.len() {
+                audit_md_line(mut md, "- block ${results[i].number} tx[${results[i].mismatches[mi].index}] ${results[i].mismatches[mi].hash}: ${results[i].mismatches[mi].reason}")
+            }
+        }
+    }
+    audit_md_line(mut md, "")
+
+    audit_md_line(mut md, "## Fetch errors")
+    audit_md_line(mut md, "")
+    if t.fetch_errors == 0u64 {
+        audit_md_line(mut md, "None.")
+    } else {
+        for i in 0..results.len() {
+            if results[i].fetch_error != "" {
+                audit_md_line(mut md, "- block ${results[i].req_id}: ${results[i].fetch_error}")
+            }
+        }
+    }
+    audit_md_line(mut md, "")
+
+    audit_md_line(mut md, "## Blocks")
+    audit_md_line(mut md, "")
+    audit_md_line(mut md, "| Block | Spec | Hash | Txs | Checked | Matched | Mismatches | Fetch ms | Replay ms | Total ms | Status |")
+    audit_md_line(mut md, "|---:|:---|:---|---:|---:|---:|---:|---:|---:|---:|:---|")
+    for i in 0..results.len() {
+        let status: str = if results[i].fetch_error != "" {
+            "fetch_error"
+        } else if results[i].mismatches.len() == 0 {
+            "ok"
+        } else {
+            "mismatch"
+        }
+        let hash_s: str = if results[i].hash == "" { "-" } else { results[i].hash.clone() }
+        let spec_s: str = if results[i].spec == "" { "-" } else { results[i].spec.clone() }
+        audit_md_line(mut md, "| ${results[i].number} | ${spec_s} | ${hash_s} | ${results[i].tx_count} | ${results[i].checked} | ${results[i].matched} | ${results[i].mismatches.len()} | ${results[i].fetch_ms} | ${results[i].replay_ms} | ${results[i].total_ms} | ${status} |")
+    }
+    md
+}
+
+// =============================================================================
+// Replay helpers
+// =============================================================================
+
+priv fn audit_json_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s.clone()
+        }
+    }
+    ""
+}
+
+pub fn audit_logs_equal(a: [monocyte.Log], b: [monocyte.Log]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].address != b[i].address {
+            return false
+        }
+        if a[i].topics.len() != b[i].topics.len() {
+            return false
+        }
+        for ti in 0..a[i].topics.len() {
+            if a[i].topics[ti] != b[i].topics[ti] {
+                return false
+            }
+        }
+        if a[i].data != b[i].data {
+            return false
+        }
+    }
+    true
+}
+
+priv fn audit_mismatch_reason(
+    status_match: bool,
+    logs_match: bool,
+    tx_invalid: bool,
+    outcome_detail: str,
+    receipt_status_ok: bool,
+    logs_expected: u64,
+    logs_replayed: u64,
+) -> str {
+    if status_match && logs_match {
+        return ""
+    }
+    let s: str = ""
+    if tx_invalid {
+        s.push("tx_invalid")
+    }
+    if !status_match {
+        if s.len() > 0 {
+            s.push("; ")
+        }
+        let r: str = if receipt_status_ok { "ok" } else { "failed" }
+        s.push("status: replayed=${outcome_detail} receipt=${r}")
+    }
+    if !logs_match {
+        if s.len() > 0 {
+            s.push("; ")
+        }
+        s.push("logs: expected=${logs_expected} replayed=${logs_replayed}")
+    }
+    s
+}
+
+priv fn audit_fetch_block_hash(block_id: str, rpc_url: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ctx: RpcContext = RpcContext.new(rpc_url)
+    let id: str = rpc_normalize_block_id(block_id)
+    let use_hash: bool = id.len() == 66 && id.starts_with("0x")
+    let att: RpcAttempt = if use_hash {
+        rpc_call(ctx, "eth_getBlockByHash", rpc_params_1_bool(id, false))
+    } else {
+        rpc_call(ctx, "eth_getBlockByNumber", rpc_params_1_bool(id, false))
+    }
+    if !att.ok || !att.result.is_object() {
+        return ""
+    }
+    audit_json_str(att.result, "hash")
+}
+
+pub fn audit_process_block(
+    req_id: str,
+    rpc_url: str,
+) -> AuditBlockResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t0: u64 = std.perf.now_ns()
+    let data: BlockReplayData = fetch_block_replay_checked(req_id, rpc_url) catch {
+        RpcError { message } => {
+            let t1: u64 = std.perf.now_ns()
+            let ms: u64 = (t1 - t0) / 1_000_000u64
+            return AuditBlockResult {
+                req_id: req_id.clone(),
+                number: audit_parse_u64(req_id) ?? 0u64,
+                hash: "",
+                spec: "",
+                tx_count: 0u64,
+                checked: 0u64,
+                matched: 0u64,
+                system_skipped: 0u64,
+                mismatches: Vec.new<AuditMismatch>(),
+                fetch_error: message,
+                fetch_ms: ms,
+                replay_ms: 0u64,
+                total_ms: ms,
+                ok: false,
+            }
+        }
+    }
+    let number: u64 = monocyte.u256_to_u64_opt(data.block.number) ?? 0u64
+    let ts: u64 = monocyte.u256_to_u64_opt(data.block.timestamp) ?? std.u64.MAX
+    let spec: monocyte.SpecId = audit_spec_for_timestamp(ts)
+    let spec_name: str = audit_spec_name(spec)
+    let hash: str = audit_fetch_block_hash(req_id, rpc_url)
+    let t_fetch1: u64 = std.perf.now_ns()
+
+    let t_replay0: u64 = std.perf.now_ns()
+    let tx_count: u64 = data.txs.len()
+    let checked: u64 = 0u64
+    let matched: u64 = 0u64
+    let system_skipped: u64 = 0u64
+    let mismatches: Vec<AuditMismatch> = Vec.new<AuditMismatch>()
+    for ti in 0..tx_count {
+        if is_system_tx(data.txs[ti].tx) {
+            system_skipped += 1
+            continue
+        }
+        checked += 1
+        let blk_copy: monocyte.BlockEnv = block_copy_block(data.block)
+        let st_copy: monocyte.WorldState = data.txs[ti].state.deep_copy()
+        let evm: monocyte.Evm = monocyte.Evm.with_env(spec, move blk_copy, move st_copy)
+        let tx_copy: monocyte.TxEnv = block_copy_tx(data.txs[ti].tx)
+        let res: monocyte.ExecutionResult = evm.transact(move tx_copy)
+
+        let tx_invalid: bool = res.tx_invalid
+        let logs_match: bool = audit_logs_equal(res.logs, data.txs[ti].receipt_logs)
+        let logs_replayed: u64 = res.logs.len()
+        let logs_expected: u64 = data.txs[ti].receipt_logs.len()
+        let receipt_ok: bool = data.txs[ti].receipt_status_ok
+        let replayed_ok: bool = false
+        let outcome_detail: str = ""
+        match res.outcome {
+            .Success { reason, output: _out } => {
+                replayed_ok = true
+                outcome_detail = "SUCCESS (${std.text.show(reason)})"
+            }
+            .Revert { output: _out } => {
+                outcome_detail = "REVERT"
+            }
+            .Halt { reason } => {
+                outcome_detail = "HALT (${std.text.show(reason)})"
+            }
+        }
+        let status_match: bool = replayed_ok == receipt_ok && !tx_invalid
+        if status_match && logs_match {
+            matched += 1
+        } else {
+            let reason_s: str = audit_mismatch_reason(
+                status_match,
+                logs_match,
+                tx_invalid,
+                outcome_detail,
+                receipt_ok,
+                logs_expected,
+                logs_replayed,
+            )
+            mismatches.push(AuditMismatch {
+                index: ti,
+                hash: data.txs[ti].hash.clone(),
+                reason: reason_s,
+            })
+        }
+    }
+    let t_replay1: u64 = std.perf.now_ns()
+    let t_total: u64 = std.perf.now_ns()
+    AuditBlockResult {
+        req_id: req_id.clone(),
+        number,
+        hash,
+        spec: spec_name,
+        tx_count,
+        checked,
+        matched,
+        system_skipped,
+        mismatches,
+        fetch_error: "",
+        fetch_ms: (t_fetch1 - t0) / 1_000_000u64,
+        replay_ms: (t_replay1 - t_replay0) / 1_000_000u64,
+        total_ms: (t_total - t0) / 1_000_000u64,
+        ok: mismatches.len() == 0u64,
+    }
+}
+
+// =============================================================================
+// CLI
+// =============================================================================
+
+fn audit_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: cyte audit [<block> | <start>..<end> | --latest N] [--rpc URL] [--json] [--report FILE] [--verbose]")
+    std.sys.Stdio.eprintln("  <block>          decimal number, 0x-hex number, block hash, or tag (latest/finalized/safe/earliest)")
+    std.sys.Stdio.eprintln("  <start>..<end>   inclusive block range (decimal or 0x-hex)")
+    std.sys.Stdio.eprintln("  --latest N       audit the N most recent blocks, oldest to newest (alias: --blocks N; default: 5)")
+    std.sys.Stdio.eprintln("  --rpc URL        pin one RPC endpoint (old blocks need https://rpc2.monad.xyz)")
+    std.sys.Stdio.eprintln("  --json           print one JSON object (no progress lines)")
+    std.sys.Stdio.eprintln("  --report FILE    write a Markdown report")
+    std.sys.Stdio.eprintln("  --verbose        print a line for each mismatching tx")
+}
+
+pub fn cmd_audit(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t_start: u64 = std.perf.now_ns()
+
+    let selector_arg: str = ""
+    let has_selector: bool = false
+    let latest_count: u64 = 0u64
+    let has_latest: bool = false
+    let rpc_url: str = ""
+    let json_out: bool = false
+    let verbose: bool = false
+    let report_path: str = ""
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rpc" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --rpc")
+                return 2u8
+            }
+            rpc_url = args[i + 1].clone()
+            i += 2
+        } else if arg == "--json" {
+            json_out = true
+            i += 1
+        } else if arg == "--verbose" {
+            verbose = true
+            i += 1
+        } else if arg == "--report" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --report")
+                return 2u8
+            }
+            report_path = args[i + 1].clone()
+            i += 2
+        } else if arg == "--latest" || arg == "--blocks" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for ${arg}")
+                return 2u8
+            }
+            let parsed: u64 = std.num.parse_u64(args[i + 1]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid ${arg} value '${args[i + 1]}'")
+                    return 2u8
+                }
+            }
+            if parsed == 0u64 {
+                std.sys.Stdio.eprintln("cyte: ${arg} must be >= 1")
+                return 2u8
+            }
+            latest_count = parsed
+            has_latest = true
+            i += 2
+        } else if arg == "--help" || arg == "-h" {
+            audit_usage()
+            return 0u8
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("cyte: unknown flag '${arg}'")
+            audit_usage()
+            return 2u8
+        } else if !has_selector {
+            selector_arg = arg.clone()
+            has_selector = true
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("cyte: unexpected argument '${arg}'")
+            audit_usage()
+            return 2u8
+        }
+    }
+
+    if has_selector && has_latest {
+        std.sys.Stdio.eprintln("cyte: cannot combine a block/range selector with --latest")
+        audit_usage()
+        return 2u8
+    }
+    if !has_selector && !has_latest {
+        has_latest = true
+        latest_count = 5u64
+    }
+
+    // Resolve block list (oldest -> newest).
+    let block_ids: Vec<str> = Vec.new<str>()
+    if has_latest {
+        let ctx: RpcContext = RpcContext.new(rpc_url)
+        let att: RpcAttempt = rpc_call(ctx, "eth_blockNumber", "[]")
+        if !att.ok {
+            let msg: str = rpc_fail_message("eth_blockNumber", att)
+            std.sys.Stdio.eprintln("cyte: ${msg}")
+            if json_out {
+                block_write_line("{\"ok\":false,\"command\":\"audit\",\"error\":\"${rpc_json_escape(msg)}\"}")
+            }
+            return 1u8
+        }
+        let latest: u64 = rpc_hex_to_u64(att.result.as_str() ?? "0x0")
+        let rng: AuditRange = audit_latest_range(latest, latest_count)
+        let count: u64 = rng.end - rng.start + 1u64
+        for off in 0..count {
+            block_ids.push("${rng.start + off}")
+        }
+    } else if rpc_contains(selector_arg, "..") {
+        let rng_opt: Option<AuditRange> = audit_parse_range(selector_arg)
+        match rng_opt {
+            .Some(rng) => {
+                let count: u64 = rng.end - rng.start + 1u64
+                for off in 0..count {
+                    block_ids.push("${rng.start + off}")
+                }
+            }
+            .None => {
+                std.sys.Stdio.eprintln("cyte: invalid block range '${selector_arg}' (expected <start>..<end>)")
+                audit_usage()
+                return 2u8
+            }
+        }
+    } else {
+        block_ids.push(selector_arg.clone())
+    }
+
+    let n_blocks: u64 = block_ids.len()
+    let results: Vec<AuditBlockResult> = Vec.with_capacity<AuditBlockResult>(n_blocks)
+    for bi in 0..n_blocks {
+        let req_id: str = block_ids[bi].clone()
+        let r: AuditBlockResult = audit_process_block(req_id, rpc_url)
+        if !json_out {
+            let status: str = if r.fetch_error != "" {
+                "fetch_error"
+            } else if r.mismatches.len() == 0u64 {
+                "ok"
+            } else {
+                "mismatch"
+            }
+            let spec_show: str = if r.spec == "" { "-" } else { r.spec.clone() }
+            block_write_line("[${bi + 1u64}/${n_blocks}] ${r.number} spec=${spec_show} ${r.matched}/${r.checked} ${status}  ${audit_format_secs(r.total_ms)}")
+            if r.fetch_error != "" {
+                block_write_line("    fetch_error: ${r.fetch_error}")
+            }
+            if verbose {
+                for mi in 0..r.mismatches.len() {
+                    block_write_line("    mismatch tx[${r.mismatches[mi].index}] ${r.mismatches[mi].hash}: ${r.mismatches[mi].reason}")
+                }
+            }
+        }
+        results.push(move r)
+    }
+
+    let total_ms: u64 = (std.perf.now_ns() - t_start) / 1_000_000u64
+    let totals: AuditTotals = audit_totals(results)
+
+    if json_out {
+        block_write_line(audit_format_json(results, total_ms))
+    } else {
+        block_write_line("audit: ${totals.blocks} blocks (${totals.clean} clean, ${totals.mismatch_blocks} mismatch, ${totals.fetch_errors} fetch_error)")
+        block_write_line("txs: ${totals.txs_checked} checked, ${totals.txs_matched} matched, ${totals.mismatches} mismatches")
+        block_write_line("time: ${audit_format_secs(total_ms)} (${total_ms} ms)")
+        if totals.fetch_errors > 0u64 {
+            block_write_line("fetch errors:")
+            for i in 0..results.len() {
+                if results[i].fetch_error != "" {
+                    block_write_line("  block ${results[i].req_id}: ${results[i].fetch_error}")
+                }
+            }
+        }
+        if totals.mismatches > 0u64 {
+            block_write_line("mismatches:")
+            for i in 0..results.len() {
+                for mi in 0..results[i].mismatches.len() {
+                    block_write_line("  block ${results[i].number} tx[${results[i].mismatches[mi].index}] ${results[i].mismatches[mi].hash}: ${results[i].mismatches[mi].reason}")
+                }
+            }
+        }
+    }
+
+    let write_failed: bool = false
+    if report_path != "" {
+        let md: str = audit_format_report(results, total_ms)
+        std.sys.write_text(report_path, md) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cyte: failed to write report '${report_path}'")
+                write_failed = true
+            }
+        }
+        if !write_failed && !json_out {
+            block_write_line("report: ${report_path}")
+        }
+    }
+
+    if write_failed {
+        return 1u8
+    }
+    if totals.mismatches == 0u64 && totals.fetch_errors == 0u64 {
+        0u8
+    } else {
+        1u8
+    }
+}

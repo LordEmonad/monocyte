@@ -1,0 +1,839 @@
+namespace monocyte
+
+// Pure-Blood, zero-capability EIP-2537 BLS12-381 precompiles (`0x0b..=0x11`):
+// - `0x0b` BLS12_G1ADD (375 gas): 256 B -> 128 B
+// - `0x0c` BLS12_G1MSM (12000*k*d1[k]/1000 floor): 160*k B -> 128 B
+// - `0x0d` BLS12_G2ADD (600 gas): 512 B -> 256 B
+// - `0x0e` BLS12_G2MSM (22500*k*d2[k]/1000 floor): 288*k B -> 256 B
+// - `0x0f` BLS12_PAIRING_CHECK (37700 + 32600*k): 384*k B -> 32 B (0/1)
+// - `0x10` BLS12_MAP_FP_TO_G1 (5500 gas): 64 B -> 128 B
+// - `0x11` BLS12_MAP_FP2_TO_G2 (23800 gas): 128 B -> 256 B
+//
+// Points are uncompressed affine coordinates encoded as 64-byte padded big-endian Fp elements
+// (16 zero padding bytes + 48-byte canonical value < q); the all-zero point is infinity.
+// G2 coordinates are `x.c0 || x.c1 || y.c0 || y.c1` (each 64 bytes, EIP-2537 `Real_first`).
+// Validation matches revm / Monad `MONAD_TEN`: add precompiles check on-curve only; MSM and
+// pairing check on-curve and prime-order subgroup membership; scalars are arbitrary 32-byte BE
+// integers (reduced implicitly by group arithmetic); map precompiles use RFC 9380 SSWU +
+// isogeny + cofactor clearing (`z = 11` for G1, `z = -(2 + i)` for G2).
+
+// =============================================================================
+// Gas constants, discount tables, and gas formulas
+// =============================================================================
+
+pub const BLS_G1ADD_GAS: u64 = 375
+pub const BLS_G1MSM_BASE_GAS: u64 = 12_000
+pub const BLS_G2ADD_GAS: u64 = 600
+pub const BLS_G2MSM_BASE_GAS: u64 = 22_500
+pub const BLS_MSM_MULTIPLIER: u64 = 1_000
+pub const BLS_PAIRING_BASE_GAS: u64 = 37_700
+pub const BLS_PAIRING_PER_PAIR_GAS: u64 = 32_600
+pub const BLS_MAP_FP_TO_G1_GAS: u64 = 5_500
+pub const BLS_MAP_FP2_TO_G2_GAS: u64 = 23_800
+
+const BLS_G1_DISCOUNT: [u64; 128] = [
+    1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677,
+    673, 669, 665, 661, 658, 654, 651, 648, 645, 642, 640, 637, 635, 632, 630, 627,
+    625, 623, 621, 619, 617, 615, 613, 611, 609, 608, 606, 604, 603, 601, 599, 598,
+    596, 595, 593, 592, 591, 589, 588, 586, 585, 584, 582, 581, 580, 579, 577, 576,
+    575, 574, 573, 572, 570, 569, 568, 567, 566, 565, 564, 563, 562, 561, 560, 559,
+    558, 557, 556, 555, 554, 553, 552, 551, 550, 549, 548, 547, 547, 546, 545, 544,
+    543, 542, 541, 540, 540, 539, 538, 537, 536, 536, 535, 534, 533, 532, 532, 531,
+    530, 529, 528, 528, 527, 526, 525, 525, 524, 523, 522, 522, 521, 520, 520, 519,
+]
+
+const BLS_G2_DISCOUNT: [u64; 128] = [
+    1000, 1000, 923, 884, 855, 832, 812, 796, 782, 770, 759, 749, 740, 732, 724, 717,
+    711, 704, 699, 693, 688, 683, 679, 674, 670, 666, 663, 659, 655, 652, 649, 646,
+    643, 640, 637, 634, 632, 629, 627, 624, 622, 620, 618, 615, 613, 611, 609, 607,
+    606, 604, 602, 600, 598, 597, 595, 593, 592, 590, 589, 587, 586, 584, 583, 582,
+    580, 579, 578, 576, 575, 574, 573, 571, 570, 569, 568, 567, 566, 565, 563, 562,
+    561, 560, 559, 558, 557, 556, 555, 554, 553, 552, 552, 551, 550, 549, 548, 547,
+    546, 545, 545, 544, 543, 542, 541, 541, 540, 539, 538, 537, 537, 536, 535, 535,
+    534, 533, 532, 532, 531, 530, 530, 529, 528, 528, 527, 526, 526, 525, 524, 524,
+]
+
+/// `(k * base * discount[min(k, 128)]) / 1000` (floor), `None` on u64 overflow.
+priv fn bls_msm_gas(k: u64, base: u64, table: [u64]) -> Option<u64> {
+    if k == 0 {
+        return .None
+    }
+    let idx: u64 = if k > 128 { 127 } else { k - 1 }
+    let discount: u64 = table[idx]
+    let scale: u64 = base * discount
+    if k > std.u64.MAX / scale {
+        return .None
+    }
+    .Some((k * scale) / BLS_MSM_MULTIPLIER)
+}
+
+/// G1 MSM gas for `k` point-scalar pairs (`None` if `k == 0` or overflow).
+pub fn bls_g1_msm_gas(k: u64) -> Option<u64> {
+    bls_msm_gas(k, BLS_G1MSM_BASE_GAS, BLS_G1_DISCOUNT)
+}
+
+/// G2 MSM gas for `k` point-scalar pairs (`None` if `k == 0` or overflow).
+pub fn bls_g2_msm_gas(k: u64) -> Option<u64> {
+    bls_msm_gas(k, BLS_G2MSM_BASE_GAS, BLS_G2_DISCOUNT)
+}
+
+/// Pairing check gas for `k` pairs (`None` if `k == 0` or overflow).
+pub fn bls_pairing_gas(k: u64) -> Option<u64> {
+    if k == 0 {
+        return .None
+    }
+    if k > (std.u64.MAX - BLS_PAIRING_BASE_GAS) / BLS_PAIRING_PER_PAIR_GAS {
+        return .None
+    }
+    .Some(BLS_PAIRING_BASE_GAS + BLS_PAIRING_PER_PAIR_GAS * k)
+}
+
+// =============================================================================
+// Field / point decoding and encoding (EIP-2537 padded big-endian format)
+// =============================================================================
+
+const BLSQ_0: u64 = 0xb9fe_ffff_ffff_aaabu64
+const BLSQ_1: u64 = 0x1eab_fffe_b153_ffffu64
+const BLSQ_2: u64 = 0x6730_d2a0_f6b0_f624u64
+const BLSQ_3: u64 = 0x6477_4b84_f385_12bfu64
+const BLSQ_4: u64 = 0x4b1b_a7b6_434b_acd7u64
+const BLSQ_5: u64 = 0x1a01_11ea_397f_e69au64
+
+const BLS_R_LIMBS: [u64; 4] = [
+    0xffff_ffff_0000_0001u64,
+    0x53bd_a402_fffe_5bfeu64,
+    0x3339_d808_09a1_d805u64,
+    0x73ed_a753_299d_7d48u64,
+]
+
+@inline
+priv fn bls_load_be64_at(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 56)
+        | (b[off + 1].to_u64() << 48)
+        | (b[off + 2].to_u64() << 40)
+        | (b[off + 3].to_u64() << 32)
+        | (b[off + 4].to_u64() << 24)
+        | (b[off + 5].to_u64() << 16)
+        | (b[off + 6].to_u64() << 8)
+        | b[off + 7].to_u64()
+}
+
+priv fn bls_fp_raw_lt_q(a: BlsFp) -> bool {
+    if a.l5 != BLSQ_5 { return a.l5 < BLSQ_5 }
+    if a.l4 != BLSQ_4 { return a.l4 < BLSQ_4 }
+    if a.l3 != BLSQ_3 { return a.l3 < BLSQ_3 }
+    if a.l2 != BLSQ_2 { return a.l2 < BLSQ_2 }
+    if a.l1 != BLSQ_1 { return a.l1 < BLSQ_1 }
+    a.l0 < BLSQ_0
+}
+
+/// Reads one 64-byte padded `Fp` element at `input[off .. off + 64)`:
+/// requires zero padding and canonical value `< q`; returns Montgomery form.
+priv fn bls_read_fp_padded(input: [u8], off: u64) -> Option<BlsFp> {
+    for i in 0..16 {
+        if input[off + i] != 0u8 {
+            return .None
+        }
+    }
+    let base: u64 = off + 16
+    let raw: BlsFp = BlsFp {
+        l0: bls_load_be64_at(input, base + 40),
+        l1: bls_load_be64_at(input, base + 32),
+        l2: bls_load_be64_at(input, base + 24),
+        l3: bls_load_be64_at(input, base + 16),
+        l4: bls_load_be64_at(input, base + 8),
+        l5: bls_load_be64_at(input, base),
+    }
+    if !bls_fp_raw_lt_q(raw) {
+        return .None
+    }
+    .Some(bls_fp_to_mont(raw))
+}
+
+/// Reads a G1 point at `input[off .. off + 128)` (on-curve; optional prime-order subgroup check).
+priv fn bls_read_g1(input: [u8], off: u64, check_subgroup: bool) -> Option<BlsG1Affine> {
+    let x: BlsFp = bls_read_fp_padded(input, off) ?? return .None
+    let y: BlsFp = bls_read_fp_padded(input, off + 64) ?? return .None
+    if bls_fp_is_zero(x) && bls_fp_is_zero(y) {
+        return .Some(BLS_G1_INF)
+    }
+    let rhs: BlsFp = bls_fp_add(bls_fp_mul(bls_fp_sqr(x), x), BLS_FP_FOUR)
+    if !(bls_fp_sqr(y) == rhs) {
+        return .None
+    }
+    let p: BlsG1Affine = BlsG1Affine { x: x, y: y, inf: false }
+    if check_subgroup && !bls_g1_in_subgroup(p) {
+        return .None
+    }
+    .Some(move p)
+}
+
+/// Reads a G2 point at `input[off .. off + 256)` (on-curve; optional prime-order subgroup check).
+priv fn bls_read_g2(input: [u8], off: u64, check_subgroup: bool) -> Option<BlsG2Affine> {
+    let xc0: BlsFp = bls_read_fp_padded(input, off) ?? return .None
+    let xc1: BlsFp = bls_read_fp_padded(input, off + 64) ?? return .None
+    let yc0: BlsFp = bls_read_fp_padded(input, off + 128) ?? return .None
+    let yc1: BlsFp = bls_read_fp_padded(input, off + 192) ?? return .None
+    if bls_fp_is_zero(xc0) && bls_fp_is_zero(xc1) && bls_fp_is_zero(yc0) && bls_fp_is_zero(yc1) {
+        return .Some(BLS_G2_INF)
+    }
+    let x: BlsFp2 = BlsFp2 { c0: xc0, c1: xc1 }
+    let y: BlsFp2 = BlsFp2 { c0: yc0, c1: yc1 }
+    let b: BlsFp2 = BlsFp2 { c0: BLS_FP_FOUR, c1: BLS_FP_FOUR }
+    let rhs: BlsFp2 = bls_fp2_add(bls_fp2_mul(bls_fp2_sqr(x), x), b)
+    if !(bls_fp2_sqr(y) == rhs) {
+        return .None
+    }
+    let p: BlsG2Affine = BlsG2Affine { x: x, y: y, inf: false }
+    if check_subgroup && !bls_g2_in_subgroup(p) {
+        return .None
+    }
+    .Some(move p)
+}
+
+priv fn bls_read_scalar(input: [u8], off: u64) -> blood_u256.U256 {
+    let buf: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        buf[i] = input[off + i]
+    }
+    blood_u256.U256.from_be_bytes(buf) ?? blood_u256.ZERO
+}
+
+priv fn bls_fp_padded_bytes(a: BlsFp) -> [u8; 64] {
+    let be: [u8; 48] = bls_fp_to_be_bytes(a)
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..48 {
+        out[16 + i] = be[i]
+    }
+    out
+}
+
+priv fn bls_encode_g1(p: BlsG1Affine) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(128)
+    if p.inf {
+        let z: [u8; 128] = [0u8; 128]
+        out.push_bytes(z)
+        return out
+    }
+    out.push_bytes(bls_fp_padded_bytes(p.x))
+    out.push_bytes(bls_fp_padded_bytes(p.y))
+    out
+}
+
+priv fn bls_encode_g2(p: BlsG2Affine) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(256)
+    if p.inf {
+        let z: [u8; 256] = [0u8; 256]
+        out.push_bytes(z)
+        return out
+    }
+    out.push_bytes(bls_fp_padded_bytes(p.x.c0))
+    out.push_bytes(bls_fp_padded_bytes(p.x.c1))
+    out.push_bytes(bls_fp_padded_bytes(p.y.c0))
+    out.push_bytes(bls_fp_padded_bytes(p.y.c1))
+    out
+}
+
+// =============================================================================
+// Local G2 Jacobian arithmetic + multi-limb scalar multiplication + subgroup check
+// =============================================================================
+
+@derive(Eq)
+priv struct BlsLocalG2Jac {
+    x: BlsFp2
+    y: BlsFp2
+    z: BlsFp2
+    inf: bool
+}
+
+@inline
+priv fn bls_fp2_copy(a: BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: a.c0, c1: a.c1 }
+}
+
+@inline
+priv fn bls_local_g2_copy(p: BlsLocalG2Jac) -> BlsLocalG2Jac {
+    BlsLocalG2Jac {
+        x: bls_fp2_copy(p.x),
+        y: bls_fp2_copy(p.y),
+        z: bls_fp2_copy(p.z),
+        inf: p.inf,
+    }
+}
+
+const BLS_LOCAL_G2_JAC_INF: BlsLocalG2Jac = BlsLocalG2Jac {
+    x: BLS_FP2_ZERO,
+    y: BLS_FP2_ONE,
+    z: BLS_FP2_ZERO,
+    inf: true,
+}
+
+@inline
+priv fn bls_local_g2_to_jac(p: BlsG2Affine) -> BlsLocalG2Jac {
+    if p.inf {
+        BLS_LOCAL_G2_JAC_INF
+    } else {
+        BlsLocalG2Jac {
+            x: bls_fp2_copy(p.x),
+            y: bls_fp2_copy(p.y),
+            z: BLS_FP2_ONE,
+            inf: false,
+        }
+    }
+}
+
+priv fn bls_local_g2_to_affine(p: BlsLocalG2Jac) -> BlsG2Affine {
+    if p.inf || bls_fp2_is_zero(p.z) {
+        return BLS_G2_INF
+    }
+    let z_inv: BlsFp2 = bls_fp2_inv(p.z) ?? return BLS_G2_INF
+    let z2: BlsFp2 = bls_fp2_sqr(z_inv)
+    let z3: BlsFp2 = bls_fp2_mul(z2, z_inv)
+    BlsG2Affine { x: bls_fp2_mul(p.x, z2), y: bls_fp2_mul(p.y, z3), inf: false }
+}
+
+priv fn bls_local_g2_double(p: BlsLocalG2Jac) -> BlsLocalG2Jac {
+    if p.inf || bls_fp2_is_zero(p.y) || bls_fp2_is_zero(p.z) {
+        return BLS_LOCAL_G2_JAC_INF
+    }
+    let a: BlsFp2 = bls_fp2_sqr(p.x)
+    let b: BlsFp2 = bls_fp2_sqr(p.y)
+    let c: BlsFp2 = bls_fp2_sqr(b)
+    let d_half: BlsFp2 = bls_fp2_sub(bls_fp2_sub(bls_fp2_sqr(bls_fp2_add(p.x, b)), a), c)
+    let d: BlsFp2 = bls_fp2_add(d_half, d_half)
+    let e: BlsFp2 = bls_fp2_add(a, bls_fp2_add(a, a))
+    let f: BlsFp2 = bls_fp2_sqr(e)
+    let x3: BlsFp2 = bls_fp2_sub(f, bls_fp2_add(d, d))
+    let c2: BlsFp2 = bls_fp2_add(c, c)
+    let c4: BlsFp2 = bls_fp2_add(c2, c2)
+    let c8: BlsFp2 = bls_fp2_add(c4, c4)
+    let y3: BlsFp2 = bls_fp2_sub(bls_fp2_mul(e, bls_fp2_sub(d, x3)), c8)
+    let yz: BlsFp2 = bls_fp2_mul(p.y, p.z)
+    let z3: BlsFp2 = bls_fp2_add(yz, yz)
+    BlsLocalG2Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bls_local_g2_add_mixed(p: BlsLocalG2Jac, q: BlsG2Affine) -> BlsLocalG2Jac {
+    if q.inf {
+        return bls_local_g2_copy(p)
+    }
+    if p.inf || bls_fp2_is_zero(p.z) {
+        return bls_local_g2_to_jac(q)
+    }
+    let z1z1: BlsFp2 = bls_fp2_sqr(p.z)
+    let u2: BlsFp2 = bls_fp2_mul(q.x, z1z1)
+    let s2: BlsFp2 = bls_fp2_mul(q.y, bls_fp2_mul(p.z, z1z1))
+    let h: BlsFp2 = bls_fp2_sub(u2, p.x)
+    let r: BlsFp2 = bls_fp2_sub(s2, p.y)
+    if bls_fp2_is_zero(h) {
+        if bls_fp2_is_zero(r) {
+            return bls_local_g2_double(p)
+        }
+        return BLS_LOCAL_G2_JAC_INF
+    }
+    let hh: BlsFp2 = bls_fp2_sqr(h)
+    let i2: BlsFp2 = bls_fp2_add(hh, hh)
+    let i4: BlsFp2 = bls_fp2_add(i2, i2)
+    let j: BlsFp2 = bls_fp2_mul(h, i4)
+    let r2: BlsFp2 = bls_fp2_add(r, r)
+    let v: BlsFp2 = bls_fp2_mul(p.x, i4)
+    let x3: BlsFp2 = bls_fp2_sub(bls_fp2_sub(bls_fp2_sqr(r2), j), bls_fp2_add(v, v))
+    let y1j: BlsFp2 = bls_fp2_mul(p.y, j)
+    let y3: BlsFp2 = bls_fp2_sub(bls_fp2_mul(r2, bls_fp2_sub(v, x3)), bls_fp2_add(y1j, y1j))
+    let z3: BlsFp2 = bls_fp2_sub(bls_fp2_sub(bls_fp2_sqr(bls_fp2_add(p.z, h)), z1z1), hh)
+    BlsLocalG2Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bls_local_g2_add(p: BlsLocalG2Jac, q: BlsLocalG2Jac) -> BlsLocalG2Jac {
+    if p.inf || bls_fp2_is_zero(p.z) {
+        return bls_local_g2_copy(q)
+    }
+    if q.inf || bls_fp2_is_zero(q.z) {
+        return bls_local_g2_copy(p)
+    }
+    let z1z1: BlsFp2 = bls_fp2_sqr(p.z)
+    let z2z2: BlsFp2 = bls_fp2_sqr(q.z)
+    let u1: BlsFp2 = bls_fp2_mul(p.x, z2z2)
+    let u2: BlsFp2 = bls_fp2_mul(q.x, z1z1)
+    let s1: BlsFp2 = bls_fp2_mul(p.y, bls_fp2_mul(q.z, z2z2))
+    let s2: BlsFp2 = bls_fp2_mul(q.y, bls_fp2_mul(p.z, z1z1))
+    let h: BlsFp2 = bls_fp2_sub(u2, u1)
+    let r: BlsFp2 = bls_fp2_sub(s2, s1)
+    if bls_fp2_is_zero(h) {
+        if bls_fp2_is_zero(r) {
+            return bls_local_g2_double(p)
+        }
+        return BLS_LOCAL_G2_JAC_INF
+    }
+    let hh: BlsFp2 = bls_fp2_sqr(h)
+    let i2: BlsFp2 = bls_fp2_add(hh, hh)
+    let i4: BlsFp2 = bls_fp2_add(i2, i2)
+    let j: BlsFp2 = bls_fp2_mul(h, i4)
+    let r2: BlsFp2 = bls_fp2_add(r, r)
+    let v: BlsFp2 = bls_fp2_mul(u1, i4)
+    let x3: BlsFp2 = bls_fp2_sub(bls_fp2_sub(bls_fp2_sqr(r2), j), bls_fp2_add(v, v))
+    let s1j: BlsFp2 = bls_fp2_mul(s1, j)
+    let y3: BlsFp2 = bls_fp2_sub(bls_fp2_mul(r2, bls_fp2_sub(v, x3)), bls_fp2_add(s1j, s1j))
+    let z3: BlsFp2 = bls_fp2_mul(
+        bls_fp2_sub(bls_fp2_sub(bls_fp2_sqr(bls_fp2_add(p.z, q.z)), z1z1), z2z2),
+        h,
+    )
+    BlsLocalG2Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+/// 4-bit windowed Jacobian scalar multiplication over little-endian 64-bit `limbs`.
+priv fn bls_local_g2_scalar_mul_jac(p: BlsG2Affine, limbs: [u64]) -> BlsLocalG2Jac {
+    if p.inf {
+        return BLS_LOCAL_G2_JAC_INF
+    }
+    let table: Vec<BlsLocalG2Jac> = Vec.with_capacity<BlsLocalG2Jac>(16)
+    table.push(bls_local_g2_copy(BLS_LOCAL_G2_JAC_INF))
+    table.push(bls_local_g2_to_jac(p))
+    for i in 2..16 {
+        let next: BlsLocalG2Jac = bls_local_g2_add_mixed(table[i - 1], p)
+        table.push(move next)
+    }
+    let acc: BlsLocalG2Jac = BLS_LOCAL_G2_JAC_INF
+    let started: bool = false
+    let li: u64 = limbs.len()
+    while li > 0 {
+        li -= 1
+        let word: u64 = limbs[li]
+        let ni: u64 = 16
+        while ni > 0 {
+            ni -= 1
+            let nib: u64 = (word >> (ni * 4)) & 0xFu64
+            if started {
+                acc = bls_local_g2_double(acc)
+                acc = bls_local_g2_double(acc)
+                acc = bls_local_g2_double(acc)
+                acc = bls_local_g2_double(acc)
+                if nib != 0 {
+                    acc = bls_local_g2_add(acc, table[nib])
+                }
+            } else if nib != 0 {
+                acc = bls_local_g2_copy(table[nib])
+                started = true
+            }
+        }
+    }
+    acc
+}
+
+/// Prime-order subgroup check: `[r]P == O`.
+priv fn bls_g2_in_subgroup(p: BlsG2Affine) -> bool {
+    if p.inf {
+        return true
+    }
+    let rp: BlsLocalG2Jac = bls_local_g2_scalar_mul_jac(p, BLS_R_LIMBS)
+    rp.inf || bls_fp2_is_zero(rp.z)
+}
+
+// =============================================================================
+// 0x0b / 0x0d: G1ADD / G2ADD
+// =============================================================================
+
+priv fn bls_g1_add_precompile(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    if gas_limit < BLS_G1ADD_GAS {
+        return PrecompileOutcome.OutOfGas
+    }
+    if input.len() != 256 {
+        return PrecompileOutcome.Error
+    }
+    let a: BlsG1Affine = bls_read_g1(input, 0, false) ?? return PrecompileOutcome.Error
+    let b: BlsG1Affine = bls_read_g1(input, 128, false) ?? return PrecompileOutcome.Error
+    let res: BlsG1Affine = bls_g1_add(a, b)
+    PrecompileOutcome.Ok { gas_used: BLS_G1ADD_GAS, output: bls_encode_g1(res) }
+}
+
+priv fn bls_g2_add_precompile(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    if gas_limit < BLS_G2ADD_GAS {
+        return PrecompileOutcome.OutOfGas
+    }
+    if input.len() != 512 {
+        return PrecompileOutcome.Error
+    }
+    let a: BlsG2Affine = bls_read_g2(input, 0, false) ?? return PrecompileOutcome.Error
+    let b: BlsG2Affine = bls_read_g2(input, 256, false) ?? return PrecompileOutcome.Error
+    let res: BlsG2Affine = bls_g2_add(a, b)
+    PrecompileOutcome.Ok { gas_used: BLS_G2ADD_GAS, output: bls_encode_g2(res) }
+}
+
+// =============================================================================
+// 0x0c / 0x0e: G1MSM / G2MSM
+// =============================================================================
+
+priv fn bls_g1_msm_precompile(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let n: u64 = input.len()
+    if n == 0 || (n % 160) != 0 {
+        return PrecompileOutcome.Error
+    }
+    let k: u64 = n / 160
+    let cost: u64 = bls_g1_msm_gas(k) ?? return PrecompileOutcome.OutOfGas
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    let acc: BlsG1Affine = BLS_G1_INF
+    for i in 0..k {
+        let base: u64 = i * 160
+        let p: BlsG1Affine = bls_read_g1(input, base, true) ?? return PrecompileOutcome.Error
+        let scalar: blood_u256.U256 = bls_read_scalar(input, base + 128)
+        if !p.inf && !scalar.is_zero() {
+            let term: BlsG1Affine = bls_g1_scalar_mul(p, scalar)
+            acc = bls_g1_add(acc, term)
+        }
+    }
+    PrecompileOutcome.Ok { gas_used: cost, output: bls_encode_g1(acc) }
+}
+
+priv fn bls_g2_msm_precompile(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let n: u64 = input.len()
+    if n == 0 || (n % 288) != 0 {
+        return PrecompileOutcome.Error
+    }
+    let k: u64 = n / 288
+    let cost: u64 = bls_g2_msm_gas(k) ?? return PrecompileOutcome.OutOfGas
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    let acc: BlsLocalG2Jac = BLS_LOCAL_G2_JAC_INF
+    for i in 0..k {
+        let base: u64 = i * 288
+        let p: BlsG2Affine = bls_read_g2(input, base, true) ?? return PrecompileOutcome.Error
+        let scalar: blood_u256.U256 = bls_read_scalar(input, base + 256)
+        if !p.inf && !scalar.is_zero() {
+            let limbs: [u64; 4] = [scalar.w0, scalar.w1, scalar.w2, scalar.w3]
+            let term: BlsLocalG2Jac = bls_local_g2_scalar_mul_jac(p, limbs)
+            acc = bls_local_g2_add(acc, term)
+        }
+    }
+    let res: BlsG2Affine = bls_local_g2_to_affine(acc)
+    PrecompileOutcome.Ok { gas_used: cost, output: bls_encode_g2(res) }
+}
+
+// =============================================================================
+// 0x0f: PAIRING_CHECK
+// =============================================================================
+
+priv fn bls_pairing_precompile(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let n: u64 = input.len()
+    if n == 0 || (n % 384) != 0 {
+        return PrecompileOutcome.Error
+    }
+    let k: u64 = n / 384
+    let cost: u64 = bls_pairing_gas(k) ?? return PrecompileOutcome.OutOfGas
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    let pairs: Vec<BlsPairingPair> = Vec.with_capacity<BlsPairingPair>(k)
+    for i in 0..k {
+        let base: u64 = i * 384
+        let g1: BlsG1Affine = bls_read_g1(input, base, true) ?? return PrecompileOutcome.Error
+        let g2: BlsG2Affine = bls_read_g2(input, base + 128, true) ?? return PrecompileOutcome.Error
+        pairs.push(BlsPairingPair { g1: move g1, g2: move g2 })
+    }
+    let ok: bool = bls12_381_pairing_check(pairs)
+    let out: Vec<u8> = Vec.filled<u8>(32, 0u8)
+    if ok {
+        out[31] = 1u8
+    }
+    PrecompileOutcome.Ok { gas_used: cost, output: move out }
+}
+
+// =============================================================================
+// 0x10 / 0x11: MAP_FP_TO_G1 / MAP_FP2_TO_G2 (RFC 9380 SSWU + isogeny + cofactor)
+// =============================================================================
+
+@inline
+priv fn bls_fp_small(n: u64) -> BlsFp {
+    bls_fp_to_mont(BlsFp { l0: n, l1: 0, l2: 0, l3: 0, l4: 0, l5: 0 })
+}
+
+/// RFC 9380 `sgn0_m_eq_1`: LSB of the canonical integer representative.
+priv fn bls_fp_sgn0(a: BlsFp) -> bool {
+    let raw: BlsFp = bls_fp_from_mont(a)
+    (raw.l0 & 1u64) != 0u64
+}
+
+/// RFC 9380 `sgn0_m_eq_2`: `sign0(re) || (re == 0 && sign0(im))`.
+priv fn bls_fp2_sgn0(a: BlsFp2) -> bool {
+    let r0: BlsFp = bls_fp_from_mont(a.c0)
+    let r1: BlsFp = bls_fp_from_mont(a.c1)
+    let sign0: bool = (r0.l0 & 1u64) != 0u64
+    let zero0: bool = bls_fp_is_zero(a.c0)
+    let sign1: bool = (r1.l0 & 1u64) != 0u64
+    sign0 || (zero0 && sign1)
+}
+
+priv fn bls_fp_poly_eval(coeffs: [BlsFp], x: BlsFp) -> BlsFp {
+    let acc: BlsFp = BLS_FP_ZERO
+    let i: u64 = coeffs.len()
+    while i > 0 {
+        i -= 1
+        acc = bls_fp_add(bls_fp_mul(acc, x), coeffs[i])
+    }
+    acc
+}
+
+priv fn bls_fp2_poly_eval(coeffs: [BlsFp2], x: BlsFp2) -> BlsFp2 {
+    let acc: BlsFp2 = BLS_FP2_ZERO
+    let i: u64 = coeffs.len()
+    while i > 0 {
+        i -= 1
+        acc = bls_fp2_add(bls_fp2_mul(acc, x), coeffs[i])
+    }
+    acc
+}
+
+priv fn bls_map_fp_to_g1(u: BlsFp) -> BlsG1Affine {
+    let a: BlsFp = BLS_G1_SWU_A
+    let b: BlsFp = BLS_G1_SWU_B
+    let z: BlsFp = bls_fp_small(11)
+    let tv1: BlsFp = bls_fp_mul(z, bls_fp_sqr(u))
+    let tv2: BlsFp = bls_fp_add(bls_fp_sqr(tv1), tv1)
+    let tv3: BlsFp = bls_fp_mul(b, bls_fp_add(tv2, BLS_FP_ONE))
+    let tv4_in: BlsFp = if bls_fp_is_zero(tv2) { z } else { bls_fp_neg(tv2) }
+    let tv4: BlsFp = bls_fp_mul(a, tv4_in)
+    let tv2b: BlsFp = bls_fp_sqr(tv3)
+    let tv6: BlsFp = bls_fp_sqr(tv4)
+    let tv5: BlsFp = bls_fp_mul(a, tv6)
+    let tv2c: BlsFp = bls_fp_mul(bls_fp_add(tv2b, tv5), tv3)
+    let tv6b: BlsFp = bls_fp_mul(tv6, tv4)
+    let tv5b: BlsFp = bls_fp_mul(b, tv6b)
+    let tv2d: BlsFp = bls_fp_add(tv2c, tv5b)
+    let x0: BlsFp = bls_fp_mul(tv1, tv3)
+
+    let q: BlsFp = bls_fp_mul(tv2d, bls_fp_inv(tv6b) ?? BLS_FP_ZERO)
+    let is_sq_root: (bool, BlsFp) = match bls_fp_sqrt(q) {
+        .Some(root) => (true, root),
+        .None => (false, bls_fp_sqrt(bls_fp_mul(z, q)) ?? BLS_FP_ZERO),
+    }
+    let (is_sq, y1) = is_sq_root
+    let y0: BlsFp = bls_fp_mul(bls_fp_mul(tv1, u), y1)
+    let x1: BlsFp = if is_sq { tv3 } else { x0 }
+    let y1s: BlsFp = if is_sq { y1 } else { y0 }
+    let e1: bool = bls_fp_sgn0(u) == bls_fp_sgn0(y1s)
+    let y2: BlsFp = if e1 { y1s } else { bls_fp_neg(y1s) }
+    let x: BlsFp = bls_fp_mul(x1, bls_fp_inv(tv4) ?? BLS_FP_ZERO)
+
+    // 11-isogeny from E' back to E: y^2 = x^3 + 4.
+    let xd: BlsFp = bls_fp_poly_eval(BLS_G1_X_DEN, x)
+    if bls_fp_is_zero(xd) {
+        return BLS_G1_INF
+    }
+    let xn: BlsFp = bls_fp_poly_eval(BLS_G1_X_NUM, x)
+    let yn: BlsFp = bls_fp_poly_eval(BLS_G1_Y_NUM, x)
+    let yd: BlsFp = bls_fp_poly_eval(BLS_G1_Y_DEN, x)
+    let xg: BlsFp = bls_fp_mul(xn, bls_fp_inv(xd) ?? BLS_FP_ZERO)
+    let yg: BlsFp = bls_fp_mul(bls_fp_mul(yn, bls_fp_inv(yd) ?? BLS_FP_ONE), y2)
+    let pt: BlsG1Affine = BlsG1Affine { x: xg, y: yg, inf: false }
+    bls_g1_scalar_mul(pt, blood_u256.U256.from_u64(0xd201_0000_0001_0001u64))
+}
+
+priv fn bls_map_fp2_to_g2(u: BlsFp2) -> BlsG2Affine {
+    let a: BlsFp2 = BlsFp2 { c0: BLS_FP_ZERO, c1: bls_fp_small(240) }
+    let b: BlsFp2 = BlsFp2 { c0: bls_fp_small(1012), c1: bls_fp_small(1012) }
+    let z: BlsFp2 = bls_fp2_neg(BlsFp2 { c0: bls_fp_small(2), c1: bls_fp_small(1) })
+    let tv1: BlsFp2 = bls_fp2_mul(z, bls_fp2_sqr(u))
+    let tv2: BlsFp2 = bls_fp2_add(bls_fp2_sqr(tv1), tv1)
+    let tv3: BlsFp2 = bls_fp2_mul(b, bls_fp2_add(tv2, BLS_FP2_ONE))
+    let tv4_in: BlsFp2 = if bls_fp2_is_zero(tv2) { z } else { bls_fp2_neg(tv2) }
+    let tv4: BlsFp2 = bls_fp2_mul(a, tv4_in)
+    let tv2b: BlsFp2 = bls_fp2_sqr(tv3)
+    let tv6: BlsFp2 = bls_fp2_sqr(tv4)
+    let tv5: BlsFp2 = bls_fp2_mul(a, tv6)
+    let tv2c: BlsFp2 = bls_fp2_mul(bls_fp2_add(tv2b, tv5), tv3)
+    let tv6b: BlsFp2 = bls_fp2_mul(tv6, tv4)
+    let tv5b: BlsFp2 = bls_fp2_mul(b, tv6b)
+    let tv2d: BlsFp2 = bls_fp2_add(tv2c, tv5b)
+    let x0: BlsFp2 = bls_fp2_mul(tv1, tv3)
+
+    let q: BlsFp2 = bls_fp2_mul(tv2d, bls_fp2_inv(tv6b) ?? BLS_FP2_ZERO)
+    let is_sq_root: (bool, BlsFp2) = match bls_fp2_sqrt(q) {
+        .Some(root) => (true, root),
+        .None => {
+            let zq: BlsFp2 = bls_fp2_mul(z, q)
+            (false, bls_fp2_sqrt(zq) ?? BLS_FP2_ZERO)
+        }
+    }
+    let (is_sq, y1) = is_sq_root
+    let y0: BlsFp2 = bls_fp2_mul(bls_fp2_mul(tv1, u), y1)
+    let x1: BlsFp2 = if is_sq { tv3 } else { x0 }
+    let y1s: BlsFp2 = if is_sq { y1 } else { y0 }
+    let e1: bool = bls_fp2_sgn0(u) == bls_fp2_sgn0(y1s)
+    let y2: BlsFp2 = if e1 { y1s } else { bls_fp2_neg(y1s) }
+    let x: BlsFp2 = bls_fp2_mul(x1, bls_fp2_inv(tv4) ?? BLS_FP2_ZERO)
+
+    // 3-isogeny from E' back to E': y^2 = x^3 + 4(1 + i).
+    let xd: BlsFp2 = bls_fp2_poly_eval(BLS_G2_X_DEN, x)
+    if bls_fp2_is_zero(xd) {
+        return BLS_G2_INF
+    }
+    let xn: BlsFp2 = bls_fp2_poly_eval(BLS_G2_X_NUM, x)
+    let yn: BlsFp2 = bls_fp2_poly_eval(BLS_G2_Y_NUM, x)
+    let yd: BlsFp2 = bls_fp2_poly_eval(BLS_G2_Y_DEN, x)
+    let xg: BlsFp2 = bls_fp2_mul(xn, bls_fp2_inv(xd) ?? BLS_FP2_ZERO)
+    let yg: BlsFp2 = bls_fp2_mul(bls_fp2_mul(yn, bls_fp2_inv(yd) ?? BLS_FP2_ONE), y2)
+    let pt: BlsG2Affine = BlsG2Affine { x: xg, y: yg, inf: false }
+    let res: BlsLocalG2Jac = bls_local_g2_scalar_mul_jac(pt, BLS_G2_H_EFF_LIMBS)
+    bls_local_g2_to_affine(res)
+}
+
+priv fn bls_map_fp_to_g1_precompile(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    if gas_limit < BLS_MAP_FP_TO_G1_GAS {
+        return PrecompileOutcome.OutOfGas
+    }
+    if input.len() != 64 {
+        return PrecompileOutcome.Error
+    }
+    let u: BlsFp = bls_read_fp_padded(input, 0) ?? return PrecompileOutcome.Error
+    let p: BlsG1Affine = bls_map_fp_to_g1(u)
+    PrecompileOutcome.Ok { gas_used: BLS_MAP_FP_TO_G1_GAS, output: bls_encode_g1(p) }
+}
+
+priv fn bls_map_fp2_to_g2_precompile(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    if gas_limit < BLS_MAP_FP2_TO_G2_GAS {
+        return PrecompileOutcome.OutOfGas
+    }
+    if input.len() != 128 {
+        return PrecompileOutcome.Error
+    }
+    let c0: BlsFp = bls_read_fp_padded(input, 0) ?? return PrecompileOutcome.Error
+    let c1: BlsFp = bls_read_fp_padded(input, 64) ?? return PrecompileOutcome.Error
+    let u: BlsFp2 = BlsFp2 { c0: c0, c1: c1 }
+    let p: BlsG2Affine = bls_map_fp2_to_g2(u)
+    PrecompileOutcome.Ok { gas_used: BLS_MAP_FP2_TO_G2_GAS, output: bls_encode_g2(p) }
+}
+
+// =============================================================================
+// Dispatcher (called from `precompiles.blood` for `0x0b..=0x11`)
+// =============================================================================
+
+pub fn execute_bls_precompile(addr_lo: u64, input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    if addr_lo == 11 {
+        return bls_g1_add_precompile(input, gas_limit)
+    }
+    if addr_lo == 12 {
+        return bls_g1_msm_precompile(input, gas_limit)
+    }
+    if addr_lo == 13 {
+        return bls_g2_add_precompile(input, gas_limit)
+    }
+    if addr_lo == 14 {
+        return bls_g2_msm_precompile(input, gas_limit)
+    }
+    if addr_lo == 15 {
+        return bls_pairing_precompile(input, gas_limit)
+    }
+    if addr_lo == 16 {
+        return bls_map_fp_to_g1_precompile(input, gas_limit)
+    }
+    if addr_lo == 17 {
+        return bls_map_fp2_to_g2_precompile(input, gas_limit)
+    }
+    PrecompileOutcome.Error
+}
+
+// =============================================================================
+// RFC 9380 map-to-curve constants
+// =============================================================================
+
+// Auto-generated from RFC 9380 / Monad execution-specs `lib/ec/bls12_381.ml` constants (Montgomery form).
+const BLS_G1_SWU_A: BlsFp = BlsFp { l0: 0x2f65aa0e9af5aa51u64, l1: 0x86464c2d1e8416c3u64, l2: 0xb85ce591b7bd31e2u64, l3: 0x27e11c91b5f24e7cu64, l4: 0x28376eda6bfc1835u64, l5: 0x155455c3e5071d85u64 };
+const BLS_G1_SWU_B: BlsFp = BlsFp { l0: 0xfb996971fe22a1e0u64, l1: 0x9aa93eb35b742d6fu64, l2: 0x8c476013de99c5c4u64, l3: 0x873e27c3a221e571u64, l4: 0xca72b5e45a52d888u64, l5: 0x06824061418a386bu64 };
+
+const BLS_G1_X_NUM: [BlsFp; 12] = [
+    BlsFp { l0: 0x4d18b6f3af00131cu64, l1: 0x19fa219793fee28cu64, l2: 0x3f2885f1467f19aeu64, l3: 0x23dcea34f2ffb304u64, l4: 0xd15b58d2ffc00054u64, l5: 0x0913be200a20bef4u64 },
+    BlsFp { l0: 0x898985385cdbbd8bu64, l1: 0x3c79e43cc7d966aau64, l2: 0x1597e193f4cd233au64, l3: 0x8637ef1e4d6623adu64, l4: 0x11b22deed20d827bu64, l5: 0x07097bc5998784adu64 },
+    BlsFp { l0: 0xa542583a480b664bu64, l1: 0xfc7169c026e568c6u64, l2: 0x5ba2ef314ed8b5a6u64, l3: 0x5b5491c05102f0e7u64, l4: 0xdf6e99707d2a0079u64, l5: 0x0784151ed7605524u64 },
+    BlsFp { l0: 0x494e212870f72741u64, l1: 0xab9be52fbda43021u64, l2: 0x26f5577994e34c3du64, l3: 0x049dfee82aefbd60u64, l4: 0x65dadd7828505289u64, l5: 0x0e93d431ea011aebu64 },
+    BlsFp { l0: 0x90ee774bd6a74d45u64, l1: 0x7ada1c8a41bfb185u64, l2: 0x0f1a8953b325f464u64, l3: 0x104c24211be4805cu64, l4: 0x169139d319ea7a8fu64, l5: 0x09f20ead8e532bf6u64 },
+    BlsFp { l0: 0x6ddd93e2f43626b7u64, l1: 0xa5482c9aa1ccd7bdu64, l2: 0x143245631883f4bdu64, l3: 0x2e0a94ccf77ec0dbu64, l4: 0xb0282d480e56489fu64, l5: 0x18f4bfcbb4368929u64 },
+    BlsFp { l0: 0x23c5f0c953402dfdu64, l1: 0x7a43ff6958ce4fe9u64, l2: 0x2c390d3d2da5df63u64, l3: 0xd0df5c98e1f9d70fu64, l4: 0xffd89869a572b297u64, l5: 0x1277ffc72f25e8feu64 },
+    BlsFp { l0: 0x79f4f0490f06a8a6u64, l1: 0x85f894a88030fd81u64, l2: 0x12da3054b18b6410u64, l3: 0xe2a57f6505880d65u64, l4: 0xbba074f260e400f1u64, l5: 0x08b76279f621d028u64 },
+    BlsFp { l0: 0xe67245ba78d5b00bu64, l1: 0x8456ba9a1f186475u64, l2: 0x7888bff6e6b33bb4u64, l3: 0xe21585b9a30f86cbu64, l4: 0x05a69cdcef55feeeu64, l5: 0x09e699dd9adfa5acu64 },
+    BlsFp { l0: 0x0de5c357bff57107u64, l1: 0x0a0db4ae6b1a10b2u64, l2: 0xe256bb67b3b3cd8du64, l3: 0x8ad456574e9db24fu64, l4: 0x0443915f50fd4179u64, l5: 0x098c4bf7de8b6375u64 },
+    BlsFp { l0: 0xe6b0617e7dd929c7u64, l1: 0xfe6e37d442537375u64, l2: 0x1dafdeda137a489eu64, l3: 0xe4efd1ad3f767cebu64, l4: 0x4a51d8667f0fe1cfu64, l5: 0x054fdf4bbf1d821cu64 },
+    BlsFp { l0: 0x72db2a50658d767bu64, l1: 0x8abf91faa257b3d5u64, l2: 0xe969d6833764ab47u64, l3: 0x464170142a1009ebu64, l4: 0xb14f01aadb30be2fu64, l5: 0x18ae6a856f40715du64 },
+];
+
+const BLS_G1_X_DEN: [BlsFp; 11] = [
+    BlsFp { l0: 0xb962a077fdb0f945u64, l1: 0xa6a9740fefda13a0u64, l2: 0xc14d568c3ed6c544u64, l3: 0xb43fc37b908b133eu64, l4: 0x9c0b3ac929599016u64, l5: 0x0165aa6c93ad115fu64 },
+    BlsFp { l0: 0x23279a3ba506c1d9u64, l1: 0x92cfca0a9465176au64, l2: 0x3b294ab13755f0ffu64, l3: 0x116dda1c5070ae93u64, l4: 0xed4530924cec2045u64, l5: 0x083383d6ed81f1ceu64 },
+    BlsFp { l0: 0x9885c2a6449fecfcu64, l1: 0x4a2b54ccd37733f0u64, l2: 0x17da9ffd8738c142u64, l3: 0xa0fba72732b3fafdu64, l4: 0xff364f36e54b6812u64, l5: 0x0f29c13c660523e2u64 },
+    BlsFp { l0: 0xe349cc118278f041u64, l1: 0xd487228f2f3204fbu64, l2: 0xc9d325849ade5150u64, l3: 0x43a92bd69c15c2dfu64, l4: 0x1c2c7844bc417be4u64, l5: 0x12025184f407440cu64 },
+    BlsFp { l0: 0x587f65ae6acb057bu64, l1: 0x1444ef325140201fu64, l2: 0xfbf995e71270da49u64, l3: 0xccda066072436a42u64, l4: 0x7408904f0f186bb2u64, l5: 0x13b93c63edf6c015u64 },
+    BlsFp { l0: 0xfb918622cd141920u64, l1: 0x4a4c64423ecaddb4u64, l2: 0x0beb232927f7fb26u64, l3: 0x30f94df6f83a3dc2u64, l4: 0xaeedd424d780f388u64, l5: 0x06cc402dd594bbebu64 },
+    BlsFp { l0: 0xd41f761151b23f8fu64, l1: 0x32a92465435719b3u64, l2: 0x64f436e888c62cb9u64, l3: 0xdf70a9a1f757c6e4u64, l4: 0x6933a38d5b594c81u64, l5: 0x0c6f7f7237b46606u64 },
+    BlsFp { l0: 0x693c08747876c8f7u64, l1: 0x22c9850bf9cf80f0u64, l2: 0x8e9071dab950c124u64, l3: 0x89bc62d61c7baf23u64, l4: 0xbc6be2d8dad57c23u64, l5: 0x17916987aa14a122u64 },
+    BlsFp { l0: 0x1be3ff439c1316fdu64, l1: 0x9965243a7571dfa7u64, l2: 0xc7f7f62962f5cd81u64, l3: 0x32c6aa9af394361cu64, l4: 0xbbc2ee18e1c227f4u64, l5: 0x0c102cbac531bb34u64 },
+    BlsFp { l0: 0x997614c97bacbf07u64, l1: 0x61f86372b99192c0u64, l2: 0x5b8c95fc14353fc3u64, l3: 0xca2b066c2a87492fu64, l4: 0x16178f5bbf698711u64, l5: 0x12a6dcd7f0f4e0e8u64 },
+    BlsFp { l0: 0x760900000002fffdu64, l1: 0xebf4000bc40c0002u64, l2: 0x5f48985753c758bau64, l3: 0x77ce585370525745u64, l4: 0x5c071a97a256ec6du64, l5: 0x15f65ec3fa80e493u64 },
+];
+
+const BLS_G1_Y_NUM: [BlsFp; 16] = [
+    BlsFp { l0: 0x2b567ff3e2837267u64, l1: 0x1d4d9e57b958a767u64, l2: 0xce028fea04bd7373u64, l3: 0xcc31a30a0b6cd3dfu64, l4: 0x7d7b18a682692693u64, l5: 0x0d300744d42a0310u64 },
+    BlsFp { l0: 0x99c2555fa542493fu64, l1: 0xfe7f53cc4874f878u64, l2: 0x5df0608b8f97608au64, l3: 0x14e03832052b49c8u64, l4: 0x706326a6957dd5a4u64, l5: 0x0a8dadd9c2414555u64 },
+    BlsFp { l0: 0x13d942922a5cf63au64, l1: 0x357e33e36e261e7du64, l2: 0xcf05a27c8456088du64, l3: 0x0000bd1de7ba50f0u64, l4: 0x83d0c7532f8c1fdeu64, l5: 0x13f70bf38bbf2905u64 },
+    BlsFp { l0: 0x5c57fd95bfafbdbbu64, l1: 0x28a359a65e541707u64, l2: 0x3983ceb4f6360b6du64, l3: 0xafe19ff6f97e6d53u64, l4: 0xb3468f4550192bf7u64, l5: 0x0bb6cde49d8ba257u64 },
+    BlsFp { l0: 0x590b62c7ff8a513fu64, l1: 0x314b4ce372cacefdu64, l2: 0x6bef32ce94b8a800u64, l3: 0x6ddf84a095713d5fu64, l4: 0x64eace4cb0982191u64, l5: 0x0386213c651b888du64 },
+    BlsFp { l0: 0xa5310a31111bbcddu64, l1: 0xa14ac0f5da148982u64, l2: 0xf9ad9cc95423d2e9u64, l3: 0xaa6ec095283ee4a7u64, l4: 0xcf5b1f022e1c9107u64, l5: 0x01fddf5aed881793u64 },
+    BlsFp { l0: 0x65a572b0d7a7d950u64, l1: 0xe25c2d8183473a19u64, l2: 0xc2fcebe7cb877dbdu64, l3: 0x05b2d36c769a89b0u64, l4: 0xba12961be86e9efbu64, l5: 0x07eb1b29c1dfde1fu64 },
+    BlsFp { l0: 0x93e09572f7c4cd24u64, l1: 0x364e929076795091u64, l2: 0x8569467e68af51b5u64, l3: 0xa47da89439f5340fu64, l4: 0xf4fa918082e44d64u64, l5: 0x0ad52ba3e6695a79u64 },
+    BlsFp { l0: 0x911429844e0d5f54u64, l1: 0xd03f51a3516bb233u64, l2: 0x3d587e5640536e66u64, l3: 0xfa86d2a3a9a73482u64, l4: 0xa90ed5adf1ed5537u64, l5: 0x149c9c326a5e7393u64 },
+    BlsFp { l0: 0x462bbeb03c12921au64, l1: 0xdc9af5fa0a274a17u64, l2: 0x9a558ebde836ebedu64, l3: 0x649ef8f11a4fae46u64, l4: 0x8100e1652b3cdc62u64, l5: 0x1862bd62c291dacbu64 },
+    BlsFp { l0: 0x05c9b8ca89f12c26u64, l1: 0x0194160fa9b9ac4fu64, l2: 0x6a643d5a6879fa2cu64, l3: 0x14665bdd8846e19du64, l4: 0xbb1d0d53af3ff6bfu64, l5: 0x12c7e1c3b28962e5u64 },
+    BlsFp { l0: 0xb55ebf900b8a3e17u64, l1: 0xfedc77ec1a9201c4u64, l2: 0x1f07db10ea1a4df4u64, l3: 0x0dfbd15dc41a594du64, l4: 0x389547f2334a5391u64, l5: 0x02419f98165871a4u64 },
+    BlsFp { l0: 0xb416af000745fc20u64, l1: 0x8e563e9d1ea6d0f5u64, l2: 0x7c763e17763a0652u64, l3: 0x01458ef0159ebbefu64, l4: 0x8346fe421f96bb13u64, l5: 0x0d2d7b829ce324d2u64 },
+    BlsFp { l0: 0x93096bb538d64615u64, l1: 0x6f2a2619951d823au64, l2: 0x8f66b3ea59514fa4u64, l3: 0xf563e63704f7092fu64, l4: 0x724b136c4cf2d9fau64, l5: 0x046959cfcfd0bf49u64 },
+    BlsFp { l0: 0xea748d4b6e405346u64, l1: 0x91e9079c2c02d58fu64, l2: 0x41064965946d9b59u64, l3: 0xa06731f1d2bbe1eeu64, l4: 0x07f897e267a33f1bu64, l5: 0x1017290919210e5fu64 },
+    BlsFp { l0: 0x872aa6c17d985097u64, l1: 0xeecc53161264562au64, l2: 0x07afe37afff55002u64, l3: 0x54759078e5be6838u64, l4: 0xc4b92d15db8acca8u64, l5: 0x106d87d1b51d13b9u64 },
+];
+
+const BLS_G1_Y_DEN: [BlsFp; 16] = [
+    BlsFp { l0: 0xeb6c359d47e52b1cu64, l1: 0x18ef5f8a10634d60u64, l2: 0xddfa71a0889d5b7eu64, l3: 0x723e71dcc5fc1323u64, l4: 0x52f45700b70d5c69u64, l5: 0x0a8b981ee47691f1u64 },
+    BlsFp { l0: 0x616a3c4f5535b9fbu64, l1: 0x6f5f037395dbd911u64, l2: 0xf25f4cc5e35c65dau64, l3: 0x3e50dffea3c62658u64, l4: 0x6a33dca523560776u64, l5: 0x0fadeff77b6bfe3eu64 },
+    BlsFp { l0: 0x2be9b66df470059cu64, l1: 0x24a2c159a3d36742u64, l2: 0x115dbe7ad10c2a37u64, l3: 0xb6634a652ee5884du64, l4: 0x04fe8bb2b8d81af4u64, l5: 0x01c2a7a256fe9c41u64 },
+    BlsFp { l0: 0xf27bf8ef3b75a386u64, l1: 0x898b367476c9073fu64, l2: 0x24482e6b8c2f4e5fu64, l3: 0xc8e0bbd6fe110806u64, l4: 0x59b0c17f7631448au64, l5: 0x11037cd58b3dbfbdu64 },
+    BlsFp { l0: 0x31c7912ea267eec6u64, l1: 0x1dbf6f1c5fcdb700u64, l2: 0xd30d4fe3ba86fdb1u64, l3: 0x3cae528fbee9a2a4u64, l4: 0xb1cce69b6aa9ad9au64, l5: 0x044393bb632d94fbu64 },
+    BlsFp { l0: 0xc66ef6efeeb5c7e8u64, l1: 0x9824c289dd72bb55u64, l2: 0x71b1a4d2f119981du64, l3: 0x104fc1aafb0919ccu64, l4: 0x0e49df01d942a628u64, l5: 0x096c3a09773272d4u64 },
+    BlsFp { l0: 0x9abc11eb5fadeff4u64, l1: 0x32dca50a885728f0u64, l2: 0xfb1fa3721569734cu64, l3: 0xc4b76271ea6506b3u64, l4: 0xd466a75599ce728eu64, l5: 0x0c81d4645f4cb6edu64 },
+    BlsFp { l0: 0x4199f10e5b8be45bu64, l1: 0xda64e495b1e87930u64, l2: 0xcb353efe9b33e4ffu64, l3: 0x9e9efb24aa6424c6u64, l4: 0xf08d33680a237465u64, l5: 0x0d3378023e4c7406u64 },
+    BlsFp { l0: 0x7eb4ae92ec74d3a5u64, l1: 0xc341b4aa9fac3497u64, l2: 0x5be603899e907687u64, l3: 0x03bfd9cca75cbdebu64, l4: 0x564c2935a96bfa93u64, l5: 0x0ef3c33371e2fdb5u64 },
+    BlsFp { l0: 0x7ee91fd449f6ac2eu64, l1: 0xe5d5bd5cb9357a30u64, l2: 0x773a8ca5196b1380u64, l3: 0xd0fda172174ed023u64, l4: 0x6cb95e0fa776aeadu64, l5: 0x0d22d5a40cec7cffu64 },
+    BlsFp { l0: 0xf727e09285fd8519u64, l1: 0xdc9d55a83017897bu64, l2: 0x7549d8bd057894aeu64, l3: 0x178419613d90d8f8u64, l4: 0xfce95ebdeb5b490au64, l5: 0x0467ffaef23fc49eu64 },
+    BlsFp { l0: 0xc1769e6a7c385f1bu64, l1: 0x79bc930deac01c03u64, l2: 0x5461c75a23ede3b5u64, l3: 0x6e20829e5c230c45u64, l4: 0x828e0f1e772a53cdu64, l5: 0x116aefa749127bffu64 },
+    BlsFp { l0: 0x101c10bf2744c10au64, l1: 0xbbf18d053a6a3154u64, l2: 0xa0ecf39ef026f602u64, l3: 0xfc009d4996dc5153u64, l4: 0xb9000209d5bd08d3u64, l5: 0x189e5fe4470cd73cu64 },
+    BlsFp { l0: 0x7ebd546ca1575ed2u64, l1: 0xe47d5a981d081b55u64, l2: 0x57b2b625b6d4ca21u64, l3: 0xb0a1ba04228520ccu64, l4: 0x98738983c2107ff3u64, l5: 0x13dddbc4799d81d6u64 },
+    BlsFp { l0: 0x09319f2e39834935u64, l1: 0x039e952cbdb05c21u64, l2: 0x55ba77a9a2f76493u64, l3: 0xfd04e3dfc6086467u64, l4: 0xfb95832e7d78742eu64, l5: 0x0ef9c24eccaf5e0eu64 },
+    BlsFp { l0: 0x760900000002fffdu64, l1: 0xebf4000bc40c0002u64, l2: 0x5f48985753c758bau64, l3: 0x77ce585370525745u64, l4: 0x5c071a97a256ec6du64, l5: 0x15f65ec3fa80e493u64 },
+];
+
+const BLS_G2_X_NUM: [BlsFp2; 4] = [
+    BlsFp2 { c0: BlsFp { l0: 0x47f671c71ce05e62u64, l1: 0x06dd57071206393eu64, l2: 0x7c80cd2af3fd71a2u64, l3: 0x048103ea9e6cd062u64, l4: 0xc54516acc8d037f6u64, l5: 0x13808f550920ea41u64 }, c1: BlsFp { l0: 0x47f671c71ce05e62u64, l1: 0x06dd57071206393eu64, l2: 0x7c80cd2af3fd71a2u64, l3: 0x048103ea9e6cd062u64, l4: 0xc54516acc8d037f6u64, l5: 0x13808f550920ea41u64 } },
+    BlsFp2 { c0: BlsFp { l0: 0x0000000000000000u64, l1: 0x0000000000000000u64, l2: 0x0000000000000000u64, l3: 0x0000000000000000u64, l4: 0x0000000000000000u64, l5: 0x0000000000000000u64 }, c1: BlsFp { l0: 0x5fe55555554c71d0u64, l1: 0x873fffdd236aaaa3u64, l2: 0x6a6b4619b26ef918u64, l3: 0x21c2888408874945u64, l4: 0x2836cda7028cabc5u64, l5: 0x0ac73310a7fd5abdu64 } },
+    BlsFp2 { c0: BlsFp { l0: 0x0a0c5555555971c3u64, l1: 0xdb0c00101f9eaaaeu64, l2: 0xb1fb2f941d797997u64, l3: 0xd3960742ef416e1cu64, l4: 0xb70040e2c20556f4u64, l5: 0x149d7861e581393bu64 }, c1: BlsFp { l0: 0xaff2aaaaaaa638e8u64, l1: 0x439fffee91b55551u64, l2: 0xb535a30cd9377c8cu64, l3: 0x90e144420443a4a2u64, l4: 0x941b66d3814655e2u64, l5: 0x0563998853fead5eu64 } },
+    BlsFp2 { c0: BlsFp { l0: 0x40aac71c71c725edu64, l1: 0x190955557a84e38eu64, l2: 0xd817050a8f41abc3u64, l3: 0xd86485d4c87f6fb1u64, l4: 0x696eb479f885d059u64, l5: 0x198e1a74328002d2u64 }, c1: BlsFp { l0: 0x0000000000000000u64, l1: 0x0000000000000000u64, l2: 0x0000000000000000u64, l3: 0x0000000000000000u64, l4: 0x0000000000000000u64, l5: 0x0000000000000000u64 } },
+];
+
+const BLS_G2_X_DEN: [BlsFp2; 3] = [
+    BlsFp2 { c0: BlsFp { l0: 0x0000000000000000u64, l1: 0x0000000000000000u64, l2: 0x0000000000000000u64, l3: 0x0000000000000000u64, l4: 0x0000000000000000u64, l5: 0x0000000000000000u64 }, c1: BlsFp { l0: 0x1f3affffff13ab97u64, l1: 0xf25bfc611da3ff3eu64, l2: 0xca3757cb3819b208u64, l3: 0x3e6427366f8cec18u64, l4: 0x03977bc86095b089u64, l5: 0x04f69db13f39a952u64 } },
+    BlsFp2 { c0: BlsFp { l0: 0x447600000027552eu64, l1: 0xdcb8009a43480020u64, l2: 0x6f7ee9ce4a6e8b59u64, l3: 0xb10330b7c0a95bc6u64, l4: 0x6140b1fcfb1e54b7u64, l5: 0x0381be097f0bb4e1u64 }, c1: BlsFp { l0: 0x7588ffffffd8557du64, l1: 0x41f3ff646e0bffdfu64, l2: 0xf7b1e8d2ac426acau64, l3: 0xb3741acd32dbb6f8u64, l4: 0xe9daf5b9482d581fu64, l5: 0x167f53e0ba7431b8u64 } },
+    BlsFp2 { c0: BlsFp { l0: 0x760900000002fffdu64, l1: 0xebf4000bc40c0002u64, l2: 0x5f48985753c758bau64, l3: 0x77ce585370525745u64, l4: 0x5c071a97a256ec6du64, l5: 0x15f65ec3fa80e493u64 }, c1: BlsFp { l0: 0x0000000000000000u64, l1: 0x0000000000000000u64, l2: 0x0000000000000000u64, l3: 0x0000000000000000u64, l4: 0x0000000000000000u64, l5: 0x0000000000000000u64 } },
+];
+
+const BLS_G2_Y_NUM: [BlsFp2; 4] = [
+    BlsFp2 { c0: BlsFp { l0: 0x96d8f684bdfc77beu64, l1: 0xb530e4f43b66d0e2u64, l2: 0x184a88ff379652fdu64, l3: 0x57cb23ecfae804e1u64, l4: 0x0fd2e39eada3eba9u64, l5: 0x08c8055e31c5d5c3u64 }, c1: BlsFp { l0: 0x96d8f684bdfc77beu64, l1: 0xb530e4f43b66d0e2u64, l2: 0x184a88ff379652fdu64, l3: 0x57cb23ecfae804e1u64, l4: 0x0fd2e39eada3eba9u64, l5: 0x08c8055e31c5d5c3u64 } },
+    BlsFp2 { c0: BlsFp { l0: 0x0000000000000000u64, l1: 0x0000000000000000u64, l2: 0x0000000000000000u64, l3: 0x0000000000000000u64, l4: 0x0000000000000000u64, l5: 0x0000000000000000u64 }, c1: BlsFp { l0: 0xbf0a71c71c91b406u64, l1: 0x4d6d55d28b7638fdu64, l2: 0x9d82f98e5f205aeeu64, l3: 0xa27aa27b1d1a18d5u64, l4: 0x02c3b2b2d2938e86u64, l5: 0x0c7d13420b09807fu64 } },
+    BlsFp2 { c0: BlsFp { l0: 0xd7f9555555531c74u64, l1: 0x21cffff748daaaa8u64, l2: 0x5a9ad1866c9bbe46u64, l3: 0x4870a2210221d251u64, l4: 0x4a0db369c0a32af1u64, l5: 0x02b1ccc429ff56afu64 }, c1: BlsFp { l0: 0xe205aaaaaaac8e37u64, l1: 0xfcdc000768795556u64, l2: 0x0c96011a8a1537ddu64, l3: 0x1c06a963f163406eu64, l4: 0x010df44c82a881e6u64, l5: 0x174f45260f808febu64 } },
+    BlsFp2 { c0: BlsFp { l0: 0xa470bda12f67f35cu64, l1: 0xc0fe38e23327b425u64, l2: 0xc9d3d0f2c6f0678du64, l3: 0x1c55c9935b5a982eu64, l4: 0x27f6c0e2f0746764u64, l5: 0x117c5e6e28aa9054u64 }, c1: BlsFp { l0: 0x0000000000000000u64, l1: 0x0000000000000000u64, l2: 0x0000000000000000u64, l3: 0x0000000000000000u64, l4: 0x0000000000000000u64, l5: 0x0000000000000000u64 } },
+];
+
+const BLS_G2_Y_DEN: [BlsFp2; 4] = [
+    BlsFp2 { c0: BlsFp { l0: 0x0162fffffa765adfu64, l1: 0x8f7bea480083fb75u64, l2: 0x561b3c2259e93611u64, l3: 0x11e19fc1a9c875d5u64, l4: 0xca713efc00367660u64, l5: 0x03c6a03d41da1151u64 }, c1: BlsFp { l0: 0x0162fffffa765adfu64, l1: 0x8f7bea480083fb75u64, l2: 0x561b3c2259e93611u64, l3: 0x11e19fc1a9c875d5u64, l4: 0xca713efc00367660u64, l5: 0x03c6a03d41da1151u64 } },
+    BlsFp2 { c0: BlsFp { l0: 0x0000000000000000u64, l1: 0x0000000000000000u64, l2: 0x0000000000000000u64, l3: 0x0000000000000000u64, l4: 0x0000000000000000u64, l5: 0x0000000000000000u64 }, c1: BlsFp { l0: 0x5db0fffffd3b02c5u64, l1: 0xd713f52358ebfdbau64, l2: 0x5ea60761a84d161au64, l3: 0xbb2c75a34ea6c44au64, l4: 0x0ac6735921c1119bu64, l5: 0x0ee3d913bdacfbf6u64 } },
+    BlsFp2 { c0: BlsFp { l0: 0x66b10000003affc5u64, l1: 0xcb1400e764ec0030u64, l2: 0xa73e5eb56fa5d106u64, l3: 0x8984c913a0fe09a9u64, l4: 0x11e10afb78ad7f13u64, l5: 0x05429d0e3e918f52u64 }, c1: BlsFp { l0: 0x534dffffffc4aae6u64, l1: 0x5397ff174c67ffcfu64, l2: 0xbff273eb870b251du64, l3: 0xdaf2827152870915u64, l4: 0x393a9cbaca9e2dc3u64, l5: 0x14be74dbfaee5748u64 } },
+    BlsFp2 { c0: BlsFp { l0: 0x760900000002fffdu64, l1: 0xebf4000bc40c0002u64, l2: 0x5f48985753c758bau64, l3: 0x77ce585370525745u64, l4: 0x5c071a97a256ec6du64, l5: 0x15f65ec3fa80e493u64 }, c1: BlsFp { l0: 0x0000000000000000u64, l1: 0x0000000000000000u64, l2: 0x0000000000000000u64, l3: 0x0000000000000000u64, l4: 0x0000000000000000u64, l5: 0x0000000000000000u64 } },
+];
+
+const BLS_G2_H_EFF_LIMBS: [u64; 10] = [0xe8020005aaa95551u64, 0x59894c0adebbf6b4u64, 0xe954cbc06689f6a3u64, 0x2ec0ec69d7477c1au64, 0x6d82bf015d1212b0u64, 0x329c2f178731db95u64, 0x9986ff031508ffe1u64, 0x88e2a8e9145ad768u64, 0x584c6a0ea91b3528u64, 0x0bc69f08f2ee75b3u64];

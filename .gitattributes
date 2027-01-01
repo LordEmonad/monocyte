@@ -1,0 +1,18 @@
+* text=auto
+*.blood text eol=lf
+*.md text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.exe binary
+*.png binary
+*.woff2 binary
+dashboard/wasm_embed.js linguist-generated=true
+demo/monocyte.wasm.js linguist-generated=true
+dashboard/data/*.json linguist-generated=true
+cli/fixtures/*.json linguist-generated=true
+vectors/** linguist-vendored=true
+dashboard/vendor/** linguist-vendored=true
+dashboard/fonts/** linguist-vendored=true

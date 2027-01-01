@@ -1,0 +1,1724 @@
+namespace cyte
+
+// =============================================================================
+// `cyte serve [--port N] [--no-open] [--dir PATH]`
+//
+// Local dashboard server for Monocyte, entirely in Blood (pure-Blood `http`
+// package; replaces the Node `dashboard/serve.mjs` on the default path).
+//
+//   - binds 127.0.0.1 only (http.serve -> ServeOptions.addr = LOOPBACK)
+//   - serves dashboard/ static files with exact MIME types + traversal safety
+//   - /api/health, /api/fixtures, /api/fixtures/<name>
+//   - live endpoints /api/trace, /api/block, /api/pages run in-process: the
+//     real `cyte trace|block|pages` commands are called with stdout captured
+//     (std.sys.Stdio.Capture), so the JSON is exactly the CLI `--json` output
+//     plus a `_meta` object (same contract as the Node server's proxy).
+// =============================================================================
+
+const SERVE_DEFAULT_PORT: u64 = 8756
+const SERVE_MIN_PORT: u64 = 1024
+const SERVE_MAX_PORT: u64 = 65535
+const SERVE_VERSION_LINE: str = "cyte 0.3.0 (MONAD_TEN/Cancun/Constantinople/Frontier specs, core caps: [])"
+
+const SERVE_RID_ROOT: u32 = 0u32
+const SERVE_RID_HEALTH: u32 = 1u32
+const SERVE_RID_FIXTURES: u32 = 2u32
+const SERVE_RID_FIXTURES_SLASH: u32 = 3u32
+const SERVE_RID_FIXTURE: u32 = 4u32
+const SERVE_RID_TRACE: u32 = 5u32
+const SERVE_RID_BLOCK: u32 = 6u32
+const SERVE_RID_PAGES: u32 = 7u32
+const SERVE_RID_LIVE: u32 = 8u32
+const SERVE_RID_LIVE_BLOCKS: u32 = 9u32
+const SERVE_RID_LIVE_STATUS: u32 = 10u32
+const SERVE_RID_BLOODWORK: u32 = 11u32
+
+const SERVE_KIND_TRACE: u8 = 1u8
+const SERVE_KIND_BLOCK: u8 = 2u8
+const SERVE_KIND_PAGES: u8 = 3u8
+
+pub struct ServeConfig {
+    pub dir: str
+    pub live_dir: str
+    pub port: u16
+    pub exe_path: str
+    pub exe_source: str
+}
+
+pub struct ServeWasm {
+    pub bytes: u64
+    pub has_sha: bool
+    pub sha256: str
+}
+
+pub struct ServeInt {
+    pub present: bool
+    pub value: u64
+    pub error: str
+}
+
+pub enum ServePath {
+    Ok { rel: str },
+    BadEncoding,
+    NotFound,
+    Forbidden,
+}
+
+// -----------------------------------------------------------------------------
+// Small string helpers (pure; unit-tested in cli/serve_tests.blood)
+// -----------------------------------------------------------------------------
+
+pub fn serve_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c - 'A' + 'a'
+    } else {
+        c
+    }
+}
+
+pub fn serve_hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10u8)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10u8)
+    }
+    .None
+}
+
+pub fn serve_starts_with_ci(haystack: str, prefix: str) -> bool {
+    let hb: [u8] = haystack
+    let pb: [u8] = prefix
+    if hb.len() < pb.len() {
+        return false
+    }
+    for i in 0..pb.len() {
+        if serve_lower_byte(hb[i]) != serve_lower_byte(pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn serve_contains_ci(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0 {
+        return true
+    }
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen
+    for i in 0..(limit + 1u64) {
+        let matched: bool = for j in 0..nlen {
+            if serve_lower_byte(hb[i + j]) != serve_lower_byte(nb[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+pub fn serve_find(haystack: str, needle: str) -> Option<u64> {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0 {
+        return .Some(0u64)
+    }
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return .None
+    }
+    let limit: u64 = hlen - nlen
+    for i in 0..(limit + 1u64) {
+        let matched: bool = for j in 0..nlen {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Percent-decodes `s`. `plus_as_space` mirrors URLSearchParams (`+` -> space).
+/// When `strict` is true malformed `%` escapes and invalid UTF-8 return `.None`;
+/// when false (query values) malformed escapes are kept literally.
+priv fn serve_pct_decode(s: str, plus_as_space: bool, strict: bool) -> Option<str> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == '%' {
+            if i + 2u64 >= n {
+                if strict {
+                    return .None
+                }
+                out.push_byte('%')
+                i += 1u64
+                continue
+            }
+            let hi: Option<u8> = serve_hex_nibble(b[i + 1u64])
+            let lo: Option<u8> = serve_hex_nibble(b[i + 2u64])
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte(h * 16u8 + l)
+                i += 3u64
+            } else if strict {
+                return .None
+            } else {
+                out.push_byte('%')
+                i += 1u64
+            }
+        } else if plus_as_space && c == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    if strict {
+        let decoded: str = out.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        return .Some(decoded)
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+pub fn serve_pct_decode_strict(s: str) -> Option<str> {
+    serve_pct_decode(s, false, true)
+}
+
+/// First value of query parameter `name` in a raw `?a=b&c=d` query string.
+pub fn serve_query_get(query: str, name: str) -> Option<str> {
+    let qb: [u8] = query
+    let n: u64 = qb.len()
+    let at: u64 = 0u64
+    while at <= n {
+        let end: u64 = at
+        while end < n && qb[end] != '&' {
+            end += 1u64
+        }
+        let eq: u64 = at
+        while eq < end && qb[eq] != '=' {
+            eq += 1u64
+        }
+        let raw_key: str = serve_bytes_slice(query, at, eq)
+        let key_dec: Option<str> = serve_pct_decode(raw_key, true, false)
+        let key: str = key_dec ?? ""
+        if key == name {
+            let val_start: u64 = if eq < end { eq + 1u64 } else { end }
+            let raw_val: str = serve_bytes_slice(query, val_start, end)
+            let val_dec: Option<str> = serve_pct_decode(raw_val, true, false)
+            return .Some(val_dec ?? "")
+        }
+        if end >= n {
+            break
+        }
+        at = end + 1u64
+    }
+    .None
+}
+
+/// Owned copy of `s[start..end]` (byte offsets) without depending on str view lifetimes.
+pub fn serve_bytes_slice(s: str, start: u64, end: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let b: [u8] = s
+    out.push_bytes(b[start..end])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn serve_slice_from(s: str, start: u64) -> str {
+    serve_bytes_slice(s, start, s.len())
+}
+
+// -----------------------------------------------------------------------------
+// Validation helpers
+// -----------------------------------------------------------------------------
+
+/// `^(latest|earliest|pending|safe|finalized|0x[0-9a-fA-F]{1,64}|[0-9]{1,20})$`
+pub fn serve_is_block_id(s: str) -> bool {
+    if s == "latest" || s == "earliest" || s == "pending" || s == "safe" || s == "finalized" {
+        return true
+    }
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n >= 3u64 && n <= 66u64 && b[0] == '0' && b[1] == 'x' {
+        for i in 2u64..n {
+            let c: u8 = b[i]
+            let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            if !ok {
+                return false
+            }
+        }
+        return true
+    }
+    if n >= 1u64 && n <= 20u64 {
+        for i in 0..n {
+            if b[i] < '0' || b[i] > '9' {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// `^https?://[^\s"'<>]{1,500}$` (scheme ASCII case-insensitive)
+pub fn serve_is_rpc_url(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let start: u64 = if serve_starts_with_ci(s, "https://") {
+        8u64
+    } else if serve_starts_with_ci(s, "http://") {
+        7u64
+    } else {
+        return false
+    }
+    if n <= start {
+        return false
+    }
+    let rest: u64 = n - start
+    if rest < 1u64 || rest > 500u64 {
+        return false
+    }
+    for i in start..n {
+        let c: u8 = b[i]
+        let is_space: bool = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0bu8 || c == 0x0cu8 || c < 0x20u8 || c == 0x7fu8
+        if is_space || c == '"' || c == '\'' || c == '<' || c == '>' {
+            return false
+        }
+    }
+    true
+}
+
+/// `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$` and no `..`
+pub fn serve_fixture_name_ok(name: str) -> bool {
+    let b: [u8] = name
+    let n: u64 = b.len()
+    if n == 0 || n > 81u64 {
+        return false
+    }
+    let first: u8 = b[0]
+    let first_ok: bool = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !first_ok {
+        return false
+    }
+    for i in 1..n {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    if serve_find(name, "..") is .Some(_) {
+        return false
+    }
+    true
+}
+
+pub fn serve_strip_json_suffix(s: str) -> str {
+    let n: u64 = s.len()
+    if n >= 5u64 && serve_starts_with_ci(serve_slice_from(s, n - 5u64), ".json") {
+        return serve_bytes_slice(s, 0u64, n - 5u64)
+    }
+    s.clone()
+}
+
+/// Node dashboard/serve.mjs `intParam(raw, name, min, max, fallback)`.
+pub fn serve_int_param(raw: str, name: str, min: u64, max: u64, fallback: u64) -> ServeInt {
+    if raw == "" {
+        return ServeInt { present: false, value: fallback, error: "" }
+    }
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let is_int: bool = if n == 0 || n > 12u64 {
+        false
+    } else {
+        for i in 0..n {
+            if b[i] < '0' || b[i] > '9' {
+                break false
+            }
+        } else {
+            true
+        }
+    }
+    if !is_int {
+        return ServeInt { present: false, value: 0u64, error: "'${name}' must be an integer" }
+    }
+    let v: u64 = 0u64
+    for i in 0..n {
+        v = v * 10u64 + (b[i] - '0').to_u64()
+    }
+    if v < min || v > max {
+        return ServeInt { present: false, value: 0u64, error: "'${name}' must be in ${min}..${max}" }
+    }
+    ServeInt { present: true, value: v, error: "" }
+}
+
+// -----------------------------------------------------------------------------
+// Static files: path safety + MIME
+// -----------------------------------------------------------------------------
+
+pub fn serve_kind_is_file(k: std.sys.FileKind) -> bool {
+    match k {
+        std.sys.FileKind.File => true,
+        _ => false,
+    }
+}
+
+pub fn serve_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        buf.push_byte(serve_lower_byte(b[i]))
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+/// Decodes + validates a raw URL path; returns the dashboard-relative path.
+pub fn serve_resolve_static(raw_path: str) -> ServePath {
+    let decoded: str = match serve_pct_decode_strict(raw_path) {
+        .Some(s) => s,
+        .None => return ServePath.BadEncoding,
+    }
+    if decoded == "/" || decoded == "" {
+        return ServePath.Ok { rel: "index.html" }
+    }
+    if !decoded.starts_with("/") {
+        return ServePath.NotFound
+    }
+    // Never serve /vendor (case-insensitive on Windows) or dotfiles / dot segments.
+    let lower: str = serve_lower_str(decoded)
+    if lower == "/vendor" || lower.starts_with("/vendor/") {
+        return ServePath.NotFound
+    }
+    if serve_find(decoded, "/.") is .Some(_) {
+        return ServePath.NotFound
+    }
+    let b: [u8] = decoded
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '\\' || c == 0u8 || c == ':' || c < 0x20u8 {
+            return ServePath.Forbidden
+        }
+    }
+    let rel: str = serve_slice_from(decoded, 1u64)
+    if rel == "" {
+        return ServePath.Ok { rel: "index.html" }
+    }
+    // Belt-and-braces: reject any explicit "." or ".." segment.
+    let rb: [u8] = rel
+    let n: u64 = rb.len()
+    let start: u64 = 0u64
+    let at: u64 = 0u64
+    while at <= n {
+        let end: u64 = at
+        while end < n && rb[end] != '/' {
+            end += 1u64
+        }
+        let seg_len: u64 = end - start
+        if (seg_len == 1u64 && rb[start] == '.')
+            || (seg_len == 2u64 && rb[start] == '.' && rb[start + 1u64] == '.') {
+            return ServePath.Forbidden
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1u64
+        at = end + 1u64
+    }
+    ServePath.Ok { rel: rel }
+}
+
+pub fn serve_mime_for(path: str) -> str {
+    let b: [u8] = path
+    let n: u64 = b.len()
+    let dot: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let c: u8 = b[i]
+        if c == '.' {
+            dot = i
+            break
+        }
+        if c == '/' || c == '\\' {
+            break
+        }
+    }
+    if dot >= n {
+        return "application/octet-stream"
+    }
+    let ext: str = serve_lower_str(serve_bytes_slice(path, dot, n))
+    if ext == ".html" || ext == ".htm" {
+        return "text/html; charset=utf-8"
+    }
+    if ext == ".css" {
+        return "text/css; charset=utf-8"
+    }
+    if ext == ".js" || ext == ".mjs" {
+        return "text/javascript; charset=utf-8"
+    }
+    if ext == ".json" || ext == ".map" {
+        return "application/json; charset=utf-8"
+    }
+    if ext == ".svg" {
+        return "image/svg+xml"
+    }
+    if ext == ".png" {
+        return "image/png"
+    }
+    if ext == ".jpg" || ext == ".jpeg" {
+        return "image/jpeg"
+    }
+    if ext == ".gif" {
+        return "image/gif"
+    }
+    if ext == ".webp" {
+        return "image/webp"
+    }
+    if ext == ".ico" {
+        return "image/x-icon"
+    }
+    if ext == ".wasm" {
+        return "application/wasm"
+    }
+    if ext == ".txt" || ext == ".md" {
+        return "text/plain; charset=utf-8"
+    }
+    if ext == ".woff2" {
+        return "font/woff2"
+    }
+    if ext == ".woff" {
+        return "font/woff"
+    }
+    "application/octet-stream"
+}
+
+// -----------------------------------------------------------------------------
+// JSON response builders
+// -----------------------------------------------------------------------------
+
+priv fn serve_json_text(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn serve_json_error(status: u16, error: str) -> http.Response {
+    serve_json_text(status, "{\"ok\":false,\"error\":\"${rpc_json_escape(error)}\"}")
+}
+
+priv fn serve_json_error_extra(status: u16, error: str, extra: str) -> http.Response {
+    serve_json_text(status, "{\"ok\":false,\"error\":\"${rpc_json_escape(error)}\"${extra}}")
+}
+
+priv fn serve_json_error_allow(status: u16, error: str, allow: str) -> http.Response {
+    serve_json_error(status, error).with_header("Allow", allow)
+}
+
+// -----------------------------------------------------------------------------
+// /api/health
+// -----------------------------------------------------------------------------
+
+/// Parses `bytes: N` and `sha256: "<64 hex>"` out of dashboard/wasm_embed.js.
+pub fn serve_wasm_from_embed(text: str) -> Option<ServeWasm> {
+    let bidx: u64 = match serve_find(text, "bytes:") {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let i: u64 = bidx + 6u64
+    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+        i += 1u64
+    }
+    let start: u64 = i
+    let bytes_val: u64 = 0u64
+    while i < n && b[i] >= '0' && b[i] <= '9' {
+        bytes_val = bytes_val * 10u64 + (b[i] - '0').to_u64()
+        i += 1u64
+    }
+    if i == start {
+        return .None
+    }
+    let has_sha: bool = false
+    let sha: str = ""
+    if serve_find(text, "sha256:") is .Some(si) {
+        let j: u64 = si + 7u64
+        while j < n && (b[j] == ' ' || b[j] == '\t' || b[j] == '\r' || b[j] == '\n') {
+            j += 1u64
+        }
+        if j < n && b[j] == '"' {
+            j += 1u64
+            let hs: u64 = j
+            while j < n && b[j] != '"' {
+                j += 1u64
+            }
+            if j < n && j - hs == 64u64 {
+                let ok: bool = for k in 0..64u64 {
+                    let c: u8 = b[hs + k]
+                    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                    buf.push_bytes(b[hs..hs + 64u64])
+                    sha = std.bytes.Bytes.into_str_lossy(move buf)
+                    has_sha = true
+                }
+            }
+        }
+    }
+    .Some(ServeWasm { bytes: bytes_val, has_sha, sha256: move sha })
+}
+
+priv fn serve_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+pub fn serve_health_json(dir: str, port: u16, exe_path: str, exe_source: str) -> str needs { std.sys.Fs } {
+    let wasm_json: str = "null"
+    let embed_path: str = std.path.join(dir, "wasm_embed.js")
+    if serve_read_text_opt(embed_path) is .Some(embed) {
+        if serve_wasm_from_embed(embed) is .Some(w) {
+            let sha_part: str = if w.has_sha {
+                "\"${w.sha256}\""
+            } else {
+                "null"
+            }
+            wasm_json = "{\"bytes\":${w.bytes},\"sha256\":${sha_part}}"
+        }
+    }
+    "{\"ok\":true,\"cyte\":\"${rpc_json_escape(exe_path)}\",\"cytePath\":\"${rpc_json_escape(exe_path)}\",\"source\":\"${rpc_json_escape(exe_source)}\",\"version\":\"${rpc_json_escape(SERVE_VERSION_LINE)}\",\"node\":\"blood\",\"port\":${port},\"wasm\":${wasm_json},\"local_only\":true}"
+}
+
+// -----------------------------------------------------------------------------
+// /api/fixtures and /api/fixtures/<name>
+// -----------------------------------------------------------------------------
+
+priv fn serve_fixture_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.new<str>()
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return files
+    }
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if serve_kind_is_file(entries[i].kind) && name.ends_with(".json") {
+            files.push(name)
+        }
+    }
+    files.sort()
+    files
+}
+
+pub fn serve_fixture_names_json(dir: str) -> str needs { std.sys.Fs } {
+    let files: Vec<str> = serve_fixture_files(dir)
+    let out: str = std.text.with_capacity(64u64 + files.len() * 24u64)
+    out.push("[")
+    for i in 0..files.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let base: str = serve_strip_json_suffix(files[i].clone())
+        out.push("\"${rpc_json_escape(base)}\"")
+    }
+    out.push("]")
+    out
+}
+
+pub fn serve_fixtures_index_json(dir: str) -> str needs { std.sys.Fs } {
+    let data_dir: str = std.path.join(dir, "data")
+    let files: Vec<str> = serve_fixture_files(data_dir)
+    let out: str = std.text.with_capacity(256u64 + files.len() * 128u64)
+    out.push("{\"ok\":true,\"fixtures\":[")
+    let first: bool = true
+    for i in 0..files.len() {
+        let file: str = files[i].clone()
+        let full: str = std.path.join(data_dir, file)
+        let st: std.sys.Stat = std.sys.Fs.stat(full) catch {
+            std.sys.IoError { .. } => continue
+        }
+        let base: str = serve_strip_json_suffix(file)
+        if !first {
+            out.push(",")
+        }
+        first = false
+        let mtime: str = std.time.format_rfc3339(st.modified)
+        out.push("{\"name\":\"${rpc_json_escape(base)}\",\"file\":\"${rpc_json_escape(file)}\",\"bytes\":${st.len},\"mtime\":\"${rpc_json_escape(mtime)}\"}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn serve_fixture_response(dir: str, raw_name: str) -> http.Response needs { std.sys.Fs } {
+    let decoded: str = match serve_pct_decode_strict(raw_name) {
+        .Some(s) => s,
+        .None => return serve_json_error(400u16, "invalid fixture name"),
+    }
+    let name: str = serve_strip_json_suffix(decoded)
+    if !serve_fixture_name_ok(name) {
+        return serve_json_error(400u16, "invalid fixture name")
+    }
+    let data_dir: str = std.path.join(dir, "data")
+    let full: str = std.path.join(data_dir, "${name}.json")
+    let st: std.sys.Stat = std.sys.Fs.stat(full) catch {
+        std.sys.IoError { .. } => {
+            let list: str = serve_fixture_names_json(data_dir)
+            let body: str = "{\"ok\":false,\"error\":\"fixture '${rpc_json_escape(name)}' not found\",\"fixtures\":${list}}"
+            return serve_json_text(404u16, move body)
+        }
+    }
+    if !serve_kind_is_file(st.kind) {
+        let list: str = serve_fixture_names_json(data_dir)
+        let body: str = "{\"ok\":false,\"error\":\"fixture '${rpc_json_escape(name)}' not found\",\"fixtures\":${list}}"
+        return serve_json_text(404u16, move body)
+    }
+    let body_bytes: Vec<u8> = std.sys.Fs.read(full) catch {
+        std.sys.IoError { .. } => return serve_json_error(500u16, "cannot read fixture")
+    }
+    http.Response.bytes(200u16, move body_bytes)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+// -----------------------------------------------------------------------------
+// Static file response
+// -----------------------------------------------------------------------------
+
+priv fn serve_static_from(dir: str, raw_path: str) -> http.Response needs { std.sys.Fs } {
+    match serve_resolve_static(raw_path) {
+        ServePath.Ok { rel } => {
+            let full: str = std.path.join(dir, rel)
+            let st: std.sys.Stat = std.sys.Fs.stat(full) catch {
+                std.sys.IoError { .. } => return serve_json_error(404u16, "not found")
+            }
+            if !serve_kind_is_file(st.kind) {
+                return serve_json_error(404u16, "not found")
+            }
+            let body: Vec<u8> = std.sys.Fs.read(full) catch {
+                std.sys.IoError { .. } => return serve_json_error(500u16, "read failed")
+            }
+            let mime: str = serve_mime_for(rel)
+            http.Response.bytes(200u16, move body)
+                .with_content_type(mime)
+                .with_header("Cache-Control", "no-cache")
+                .with_header("X-Content-Type-Options", "nosniff")
+        },
+        ServePath.BadEncoding => serve_json_error(400u16, "bad URL encoding"),
+        ServePath.NotFound => serve_json_error(404u16, "not found"),
+        ServePath.Forbidden => serve_json_error(403u16, "forbidden"),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// In-process live commands (stdout captured; JSON identical to CLI --json + _meta)
+// -----------------------------------------------------------------------------
+
+priv fn serve_capture_cmd(kind: u8, args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: str = ""
+    let rc: u8 = 2u8
+    provide { std.sys.Stdio.Capture } {
+        if kind == SERVE_KIND_TRACE {
+            rc = cmd_trace(args)
+        } else if kind == SERVE_KIND_BLOCK {
+            rc = cmd_block(args)
+        } else {
+            rc = cmd_pages(args)
+        }
+        out = std.sys.Stdio.Capture.stdout_text() ?? ""
+    }
+    (out, rc)
+}
+
+/// Extracts `.error` from a CLI `{"ok":false,...,"error":"..."}` JSON line.
+pub fn serve_extract_error(json_text: str, command: str) -> str {
+    let doc: std.json.Value = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => return "cyte ${command} failed"
+    }
+    if doc.get_view("error") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    "cyte ${command} failed"
+}
+
+priv fn serve_live_response(
+    t0: u64,
+    kind: u8,
+    out: str,
+    rc: u8,
+    id_value: str,
+    exe_path: str,
+    exe_source: str,
+) -> http.Response needs { std.sys.Clock } {
+    let command: str = if kind == SERVE_KIND_BLOCK {
+        "block"
+    } else if kind == SERVE_KIND_PAGES {
+        "pages"
+    } else {
+        "trace"
+    }
+    let id_name: str = if kind == SERVE_KIND_BLOCK { "block" } else { "tx" }
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    let j: str = out.trim()
+    if serve_find(j, "{\"ok\":true") == .Some(0u64) {
+        let n: u64 = j.len()
+        if n >= 2u64 {
+            let ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+            let end: u64 = n - 1u64
+            let body: str = std.text.with_capacity(n + 256u64)
+            body.push(serve_bytes_slice(j, 0u64, end))
+            body.push(",\"_meta\":{\"command\":\"${command}\",\"elapsed_ms\":${elapsed_ms},\"exit_code\":${rc},\"binary\":\"${rpc_json_escape(exe_path)}\",\"source\":\"${rpc_json_escape(exe_source)}\",\"fetched_at\":\"${rpc_json_escape(ts)}\"}}")
+            return serve_json_text(200u16, move body)
+        }
+    }
+    let msg: str = serve_extract_error(j, command)
+    let not_found: bool = serve_contains_ci(msg, "not found") || serve_contains_ci(msg, "null result")
+    let status: u16 = if not_found { 404u16 } else { 502u16 }
+    let body: str = std.text.with_capacity(256u64)
+    body.push("{\"ok\":false,\"command\":\"${command}\",\"${id_name}\":\"${rpc_json_escape(id_value)}\",\"error\":\"${rpc_json_escape(msg)}\",\"stderr\":\"\",\"exit_code\":${rc},\"elapsed_ms\":${elapsed_ms}}")
+    serve_json_text(status, move body)
+}
+
+priv fn serve_trace_response(query: str, exe_path: str, exe_source: str) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tx: str = serve_query_get(query, "tx") ?? ""
+    let rpc_raw: str = serve_query_get(query, "rpc") ?? ""
+    let rpc: str = rpc_raw.trim()
+    let lim_raw: str = serve_query_get(query, "limit") ?? ""
+    if !rpc_is_tx_hash(tx) {
+        let extra: str = ",\"command\":\"trace\",\"tx\":\"${rpc_json_escape(tx)}\""
+        return serve_json_error_extra(400u16, "tx must be 0x followed by 64 hex digits", extra)
+    }
+    if rpc != "" && !serve_is_rpc_url(rpc) {
+        return serve_json_error_extra(400u16, "rpc must be an http(s):// URL", ",\"command\":\"trace\"")
+    }
+    let lim: ServeInt = serve_int_param(lim_raw, "limit", 1u64, 200_000u64, 200_000u64)
+    if lim.error != "" {
+        return serve_json_error_extra(400u16, lim.error, ",\"command\":\"trace\"")
+    }
+    let args: Vec<str> = Vec.new<str>()
+    args.push("trace")
+    args.push(tx.clone())
+    args.push("--json")
+    args.push("--opcodes")
+    args.push("--limit")
+    args.push("${lim.value}")
+    if rpc != "" {
+        args.push("--rpc")
+        args.push(rpc.clone())
+    }
+    let t0: u64 = std.perf.now_ns()
+    let (out, rc): (str, u8) = serve_capture_cmd(SERVE_KIND_TRACE, args)
+    serve_live_response(t0, SERVE_KIND_TRACE, out, rc, tx, exe_path, exe_source)
+}
+
+priv fn serve_block_response(query: str, exe_path: str, exe_source: str) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let id_raw: str = serve_query_get(query, "id") ?? ""
+    let id: str = id_raw.trim()
+    let rpc_raw: str = serve_query_get(query, "rpc") ?? ""
+    let rpc: str = rpc_raw.trim()
+    let max_raw: str = serve_query_get(query, "max") ?? ""
+    if id == "" {
+        return serve_json_error_extra(400u16, "missing 'id' (block number, 0x… hash, or latest)", ",\"command\":\"block\"")
+    }
+    if !serve_is_block_id(id) {
+        let extra: str = ",\"command\":\"block\",\"block\":\"${rpc_json_escape(id)}\""
+        return serve_json_error_extra(400u16, "id must be a block number, 0x-prefixed block hash/number, or latest", extra)
+    }
+    if rpc != "" && !serve_is_rpc_url(rpc) {
+        return serve_json_error_extra(400u16, "rpc must be an http(s):// URL", ",\"command\":\"block\"")
+    }
+    let mx: ServeInt = serve_int_param(max_raw, "max", 1u64, 100_000u64, 0u64)
+    if mx.error != "" {
+        return serve_json_error_extra(400u16, mx.error, ",\"command\":\"block\"")
+    }
+    let args: Vec<str> = Vec.new<str>()
+    args.push("block")
+    args.push(id.clone())
+    args.push("--json")
+    if mx.present {
+        args.push("--max")
+        args.push("${mx.value}")
+    }
+    if rpc != "" {
+        args.push("--rpc")
+        args.push(rpc.clone())
+    }
+    let t0: u64 = std.perf.now_ns()
+    let (out, rc): (str, u8) = serve_capture_cmd(SERVE_KIND_BLOCK, args)
+    serve_live_response(t0, SERVE_KIND_BLOCK, out, rc, id, exe_path, exe_source)
+}
+
+priv fn serve_pages_response(query: str, exe_path: str, exe_source: str) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tx_raw: str = serve_query_get(query, "tx") ?? ""
+    let tx: str = tx_raw.trim()
+    let rpc_raw: str = serve_query_get(query, "rpc") ?? ""
+    let rpc: str = rpc_raw.trim()
+    if !rpc_is_tx_hash(tx) {
+        let extra: str = ",\"command\":\"pages\",\"tx\":\"${rpc_json_escape(tx)}\""
+        return serve_json_error_extra(400u16, "tx must be 0x followed by 64 hex digits", extra)
+    }
+    if rpc != "" && !serve_is_rpc_url(rpc) {
+        return serve_json_error_extra(400u16, "rpc must be an http(s):// URL", ",\"command\":\"pages\"")
+    }
+    let args: Vec<str> = Vec.new<str>()
+    args.push("pages")
+    args.push(tx.clone())
+    args.push("--json")
+    if rpc != "" {
+        args.push("--rpc")
+        args.push(rpc.clone())
+    }
+    let t0: u64 = std.perf.now_ns()
+    let (out, rc): (str, u8) = serve_capture_cmd(SERVE_KIND_PAGES, args)
+    serve_live_response(t0, SERVE_KIND_PAGES, out, rc, tx, exe_path, exe_source)
+}
+
+// -----------------------------------------------------------------------------
+// /api/bloodwork (static bytecode scan + live tx / address analysis)
+// -----------------------------------------------------------------------------
+
+pub enum ServeBloodworkPlan {
+    Static { spec: monocyte.SpecId, code: Vec<u8> },
+    Tx { spec: monocyte.SpecId, tx: str, rpc: str },
+    Address { spec: monocyte.SpecId, address: str, rpc: str },
+    Error { status: u16, body: str },
+}
+
+pub fn serve_bloodwork_error_body(error: str) -> str {
+    "{\"ok\":false,\"error\":\"${rpc_json_escape(error)}\"}"
+}
+
+pub fn serve_bloodwork_error_body_extra(error: str, extra: str) -> str {
+    "{\"ok\":false,\"error\":\"${rpc_json_escape(error)}\"${extra}}"
+}
+
+/// Validates + classifies `GET /api/bloodwork` query params without touching the network.
+/// Modes are mutually exclusive: `code` (static hex bytecode), `tx` (live replay), `address`
+/// (live `eth_getCode`). Optional `spec` (default `monad`), optional `rpc` for live modes.
+pub fn serve_bloodwork_parse(query: str) -> ServeBloodworkPlan {
+    let code_raw: str = ""
+    let tx_raw: str = ""
+    let addr_raw: str = ""
+    let has_code: bool = false
+    let has_tx: bool = false
+    let has_addr: bool = false
+    match serve_query_get(query, "code") {
+        .Some(v) => {
+            code_raw = v
+            has_code = true
+        },
+        .None => {},
+    }
+    match serve_query_get(query, "tx") {
+        .Some(v) => {
+            tx_raw = v
+            has_tx = true
+        },
+        .None => {},
+    }
+    match serve_query_get(query, "address") {
+        .Some(v) => {
+            addr_raw = v
+            has_addr = true
+        },
+        .None => {},
+    }
+    let modes: u64 = 0u64
+    if has_code {
+        modes += 1u64
+    }
+    if has_tx {
+        modes += 1u64
+    }
+    if has_addr {
+        modes += 1u64
+    }
+    if modes == 0u64 {
+        return ServeBloodworkPlan.Error {
+            status: 400u16,
+            body: serve_bloodwork_error_body("missing mode: pass one of code, tx or address"),
+        }
+    }
+    if modes > 1u64 {
+        return ServeBloodworkPlan.Error {
+            status: 400u16,
+            body: serve_bloodwork_error_body("specify only one of code, tx or address"),
+        }
+    }
+    let spec_raw: str = serve_query_get(query, "spec") ?? ""
+    let spec: monocyte.SpecId = if spec_raw.trim() == "" {
+        monocyte.SpecId.MonadTen
+    } else {
+        match bloodwork_parse_spec(spec_raw) {
+            .Some(s) => s,
+            .None => return ServeBloodworkPlan.Error {
+                status: 400u16,
+                body: serve_bloodwork_error_body("invalid spec '${spec_raw.trim()}' (expected monad|cancun|constantinople|frontier)"),
+            },
+        }
+    }
+    let rpc_raw: str = serve_query_get(query, "rpc") ?? ""
+    let rpc: str = rpc_raw.trim()
+    if has_code {
+        if code_raw.trim() == "" {
+            return ServeBloodworkPlan.Error {
+                status: 400u16,
+                body: serve_bloodwork_error_body("missing 'code' hex bytecode"),
+            }
+        }
+        match bloodwork_decode_hex_arg(code_raw) {
+            .Some(code) => return ServeBloodworkPlan.Static { spec, code },
+            .None => return ServeBloodworkPlan.Error {
+                status: 400u16,
+                body: serve_bloodwork_error_body("invalid 'code' hex bytecode (expected even-length hex, with or without 0x)"),
+            },
+        }
+    }
+    if has_tx {
+        let tx: str = tx_raw.trim()
+        if !rpc_is_tx_hash(tx) {
+            let extra: str = ",\"command\":\"bloodwork\",\"tx\":\"${rpc_json_escape(tx)}\""
+            return ServeBloodworkPlan.Error {
+                status: 400u16,
+                body: serve_bloodwork_error_body_extra("tx must be 0x followed by 64 hex digits", extra),
+            }
+        }
+        if rpc != "" && !serve_is_rpc_url(rpc) {
+            return ServeBloodworkPlan.Error {
+                status: 400u16,
+                body: serve_bloodwork_error_body_extra("rpc must be an http(s):// URL", ",\"command\":\"bloodwork\""),
+            }
+        }
+        return ServeBloodworkPlan.Tx { spec, tx, rpc }
+    }
+    if has_addr {
+        let address: str = addr_raw.trim()
+        if !bloodwork_is_address(address) {
+            let extra: str = ",\"command\":\"bloodwork\",\"address\":\"${rpc_json_escape(address)}\""
+            return ServeBloodworkPlan.Error {
+                status: 400u16,
+                body: serve_bloodwork_error_body_extra("address must be 0x followed by 40 hex digits", extra),
+            }
+        }
+        if rpc != "" && !serve_is_rpc_url(rpc) {
+            return ServeBloodworkPlan.Error {
+                status: 400u16,
+                body: serve_bloodwork_error_body_extra("rpc must be an http(s):// URL", ",\"command\":\"bloodwork\""),
+            }
+        }
+        return ServeBloodworkPlan.Address { spec, address, rpc }
+    }
+    ServeBloodworkPlan.Error {
+        status: 400u16,
+        body: serve_bloodwork_error_body("missing mode: pass one of code, tx or address"),
+    }
+}
+
+/// Static scan (`analyze_bytecode(spec, code)` → schema-1 Bloodwork JSON).
+pub fn serve_bloodwork_scan(spec: monocyte.SpecId, code: Vec<u8>) -> str {
+    let rep: monocyte.BloodworkReport = monocyte.analyze_bytecode(spec, code.view_of())
+    monocyte.bloodwork_json(rep)
+}
+
+/// Merges `,"_meta":<meta>` into a compact report JSON object.
+pub fn serve_bloodwork_with_meta(report_json: str, meta: str) -> str {
+    let j: str = report_json.trim()
+    let n: u64 = j.len()
+    if n < 2u64 {
+        return report_json.clone()
+    }
+    if serve_bytes_slice(j, n - 1u64, n) != "}" {
+        return report_json.clone()
+    }
+    let body: str = std.text.with_capacity(n + meta.len() + 16u64)
+    body.push(serve_bytes_slice(j, 0u64, n - 1u64))
+    body.push(",\"_meta\":")
+    body.push(meta)
+    body.push("}")
+    body
+}
+
+/// Pure status+body for the static (`?code=`) path and all query validation errors.
+pub fn serve_bloodwork_static_response(query: str) -> (u16, str) {
+    match serve_bloodwork_parse(query) {
+        ServeBloodworkPlan.Static { spec, code } => (200u16, serve_bloodwork_scan(spec, code)),
+        ServeBloodworkPlan.Error { status, body } => (status, body),
+        _ => (400u16, serve_bloodwork_error_body("live mode requires RPC")),
+    }
+}
+
+priv fn serve_bloodwork_rpc_error(
+    t0: u64,
+    field: str,
+    value: str,
+    message: str,
+    exit_code: u8,
+) -> http.Response {
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    let not_found: bool = serve_contains_ci(message, "not found") || serve_contains_ci(message, "null result")
+    let status: u16 = if not_found { 404u16 } else { 502u16 }
+    let body: str = "{\"ok\":false,\"command\":\"bloodwork\",\"${field}\":\"${rpc_json_escape(value)}\",\"error\":\"${rpc_json_escape(message)}\",\"stderr\":\"\",\"exit_code\":${exit_code},\"elapsed_ms\":${elapsed_ms}}"
+    serve_json_text(status, move body)
+}
+
+priv fn serve_bloodwork_tx_response(
+    tx: str,
+    rpc: str,
+    spec: monocyte.SpecId,
+    exe_path: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let t0: u64 = std.perf.now_ns()
+    let data: ReplayTxData = fetch_tx_replay_checked(tx, rpc) catch {
+        RpcError { message } => {
+            return serve_bloodwork_rpc_error(t0, "tx", tx, message, 1u8)
+        },
+    }
+    let tr: BloodworkTxReport = bloodwork_analyze_tx(spec, data)
+    let replay_ok: bool = tr.status_match && tr.logs_match
+    let gas_used: u64 = tr.gas_used
+    let receipt_gas_used: u64 = tr.receipt_gas_used
+    let exit_code: u8 = bloodwork_exit_code(tr.report, replay_ok)
+    let report_json: str = monocyte.bloodwork_json(tr.report)
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    let ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let meta: str = std.text.with_capacity(384u64)
+    meta.push("{\"command\":\"cyte bloodwork\",\"elapsed_ms\":${elapsed_ms},\"exit_code\":${exit_code},\"binary\":\"${rpc_json_escape(exe_path)}\",\"source\":\"live\",\"fetched_at\":\"${rpc_json_escape(ts)}\",\"mode\":\"tx\",\"replay_spec\":\"${audit_spec_name(tr.replay_spec)}\",\"replay_match\":${block_json_bool(replay_ok)},\"gas_used\":${gas_used},\"receipt_gas_used\":${receipt_gas_used}}")
+    let body: str = serve_bloodwork_with_meta(report_json, meta)
+    serve_json_text(200u16, move body)
+}
+
+priv fn serve_bloodwork_address_response(
+    address: str,
+    rpc: str,
+    spec: monocyte.SpecId,
+    exe_path: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let t0: u64 = std.perf.now_ns()
+    let code: Vec<u8> = bloodwork_fetch_code(address, rpc) catch {
+        RpcError { message } => {
+            return serve_bloodwork_rpc_error(t0, "address", address, message, 1u8)
+        },
+    }
+    let code_bytes: u64 = code.len()
+    if code_bytes == 0u64 {
+        let extra: str = ",\"command\":\"bloodwork\",\"reason\":\"no_code\",\"address\":\"${rpc_json_escape(address)}\",\"code_bytes\":0"
+        return serve_json_text(404u16, serve_bloodwork_error_body_extra("No deployed code at this address", extra))
+    }
+    let rep: monocyte.BloodworkReport = monocyte.analyze_bytecode(spec, code.view_of())
+    let exit_code: u8 = bloodwork_exit_code(rep, true)
+    let report_json: str = monocyte.bloodwork_json(rep)
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    let ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let meta: str = std.text.with_capacity(320u64)
+    meta.push("{\"command\":\"cyte bloodwork\",\"elapsed_ms\":${elapsed_ms},\"exit_code\":${exit_code},\"binary\":\"${rpc_json_escape(exe_path)}\",\"source\":\"live\",\"fetched_at\":\"${rpc_json_escape(ts)}\",\"mode\":\"address\",\"address\":\"${rpc_json_escape(address)}\",\"code_bytes\":${code_bytes}}")
+    let body: str = serve_bloodwork_with_meta(report_json, meta)
+    serve_json_text(200u16, move body)
+}
+
+priv fn serve_bloodwork_response(
+    query: str,
+    exe_path: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match serve_bloodwork_parse(query) {
+        ServeBloodworkPlan.Tx { spec, tx, rpc } => serve_bloodwork_tx_response(tx, rpc, spec, exe_path),
+        ServeBloodworkPlan.Address { spec, address, rpc } => serve_bloodwork_address_response(address, rpc, spec, exe_path),
+        _ => {
+            let (status, body): (u16, str) = serve_bloodwork_static_response(query)
+            serve_json_text(status, move body)
+        },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// /api/live, /api/live/blocks, /api/live/status (read <live_dir>/feed.json)
+// -----------------------------------------------------------------------------
+
+priv fn serve_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        return 0u64
+    }
+    (ns / 1_000_000i64).to_u64()
+}
+
+pub fn serve_live_meta_json(now_ms: u64, generated_at_ms: u64, exe_path: str) -> str {
+    let age_ms: u64 = if now_ms > generated_at_ms { now_ms - generated_at_ms } else { 0u64 }
+    let stale: bool = age_ms > LIVE_STALE_MS
+    "{\"command\":\"cyte live\",\"source\":\"live\",\"age_ms\":${age_ms},\"stale\":${block_json_bool(stale)},\"binary\":\"${rpc_json_escape(exe_path)}\"}"
+}
+
+priv fn serve_live_not_running() -> (u16, str) {
+    (404u16, "{\"ok\":false,\"error\":\"live feed not running\"}")
+}
+
+priv fn serve_live_bad_feed() -> (u16, str) {
+    (500u16, "{\"ok\":false,\"error\":\"live feed unreadable\"}")
+}
+
+pub fn serve_live_feed_response(live_dir: str, now_ms: u64, exe_path: str) -> (u16, str) needs { std.sys.Fs } {
+    let path: str = std.path.join(live_dir, "feed.json")
+    let text: str = match serve_read_text_opt(path) {
+        .Some(t) => t,
+        .None => return serve_live_not_running(),
+    }
+    let doc: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return serve_live_bad_feed(),
+    }
+    if !doc.is_object() {
+        return serve_live_bad_feed()
+    }
+    let gen_ms: u64 = match doc.get_view("generated_at_ms") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let trimmed: str = text.trim()
+    let n: u64 = trimmed.len()
+    if n < 2u64 {
+        return serve_live_bad_feed()
+    }
+    let tail: str = serve_bytes_slice(trimmed, n - 1u64, n)
+    if tail != "}" {
+        return serve_live_bad_feed()
+    }
+    let meta: str = serve_live_meta_json(now_ms, gen_ms, exe_path)
+    let body: str = std.text.with_capacity(n + meta.len() + 16u64)
+    body.push(serve_bytes_slice(trimmed, 0u64, n - 1u64))
+    body.push(",\"_meta\":")
+    body.push(meta)
+    body.push("}")
+    (200u16, move body)
+}
+
+pub fn serve_live_blocks_response(live_dir: str, limit_raw: str, now_ms: u64, exe_path: str) -> (u16, str) needs { std.sys.Fs } {
+    let limit: u64 = 20u64
+    if limit_raw != "" {
+        let b: [u8] = limit_raw
+        let n: u64 = b.len()
+        let ok_int: bool = if n == 0u64 || n > 12u64 {
+            false
+        } else {
+            for i in 0..n {
+                if b[i] < '0' || b[i] > '9' {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        if !ok_int {
+            return (400u16, "{\"ok\":false,\"error\":\"'limit' must be an integer\"}")
+        }
+        let v: u64 = std.num.parse_u64(limit_raw) ?? 0u64
+        if v == 0u64 {
+            return (400u16, "{\"ok\":false,\"error\":\"'limit' must be in 1..40\"}")
+        }
+        limit = if v > 40u64 { 40u64 } else { v }
+    }
+    let path: str = std.path.join(live_dir, "feed.json")
+    let text: str = match serve_read_text_opt(path) {
+        .Some(t) => t,
+        .None => return serve_live_not_running(),
+    }
+    let doc: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return serve_live_bad_feed(),
+    }
+    if !doc.is_object() {
+        return serve_live_bad_feed()
+    }
+    let gen_ms: u64 = match doc.get_view("generated_at_ms") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let head: u64 = match doc.get_view("head") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let blocks_v: std.json.Value = doc.get("blocks") ?? std.json.Value.Null
+    let meta: str = serve_live_meta_json(now_ms, gen_ms, exe_path)
+    let body: str = std.text.with_capacity(1024u64 + meta.len() + limit * 4096u64)
+    body.push("{\"blocks\":[")
+    if blocks_v.is_array() {
+        let bn: u64 = blocks_v.len()
+        let take: u64 = if bn < limit { bn } else { limit }
+        for i in 0..take {
+            if i > 0u64 {
+                body.push(",")
+            }
+            let item: std.json.Value = blocks_v.at(i) ?? std.json.Value.Null
+            body.push(item.encode())
+        }
+    }
+    body.push("],\"head\":${head},\"_meta\":")
+    body.push(meta)
+    body.push("}")
+    (200u16, move body)
+}
+
+pub fn serve_live_status_response(live_dir: str, now_ms: u64) -> (u16, str) needs { std.sys.Fs } {
+    let not_running: str = "{\"running\":false,\"age_ms\":0,\"stale\":true,\"head\":0,\"rpc\":\"\",\"blocks\":0,\"generated_at_ms\":0}"
+    let path: str = std.path.join(live_dir, "feed.json")
+    let text: str = match serve_read_text_opt(path) {
+        .Some(t) => t,
+        .None => return (200u16, not_running),
+    }
+    let doc: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return (200u16, not_running),
+    }
+    if !doc.is_object() {
+        return (200u16, not_running)
+    }
+    let gen_ms: u64 = match doc.get_view("generated_at_ms") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let head: u64 = match doc.get_view("head") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let rpc_s: str = match doc.get_view("rpc") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let blocks_v: std.json.Value = doc.get("blocks") ?? std.json.Value.Null
+    let blocks_n: u64 = 0u64
+    if blocks_v.is_array() {
+        blocks_n = blocks_v.len()
+    }
+    let age_ms: u64 = if now_ms > gen_ms { now_ms - gen_ms } else { 0u64 }
+    let stale: bool = age_ms > LIVE_STALE_MS
+    let body: str = "{\"running\":true,\"age_ms\":${age_ms},\"stale\":${block_json_bool(stale)},\"head\":${head},\"rpc\":\"${rpc_json_escape(rpc_s)}\",\"blocks\":${blocks_n},\"generated_at_ms\":${gen_ms}}"
+    (200u16, body)
+}
+
+// -----------------------------------------------------------------------------
+// Request dispatch
+// -----------------------------------------------------------------------------
+
+/// Backwards-compatible dispatch: live dir defaults to `<dir>/data/live`.
+pub fn serve_dispatch(
+    dir: str,
+    port: u16,
+    exe_path: str,
+    exe_source: str,
+    mut req: http.Request,
+) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let live_dir: str = std.path.join(std.path.join(dir, "data"), "live")
+    serve_dispatch_live(dir, live_dir, port, exe_path, exe_source, mut req)
+}
+
+pub fn serve_dispatch_live(
+    dir: str,
+    live_dir: str,
+    port: u16,
+    exe_path: str,
+    exe_source: str,
+    mut req: http.Request,
+) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let method: http.Method = req.method()
+    let allowed: bool = match method {
+        http.Method.Get => true,
+        http.Method.Head => true,
+        _ => false,
+    }
+    if !allowed {
+        return serve_json_error_allow(405u16, "method not allowed", "GET, HEAD")
+    }
+    if req.match_status == 405u16 {
+        let allow: str = req.allow.clone()
+        if allow == "" {
+            return serve_json_error_allow(405u16, "method not allowed", "GET, HEAD")
+        }
+        return serve_json_error_allow(405u16, "method not allowed", allow)
+    }
+    let rid: u32 = req.route_id()
+    if rid == SERVE_RID_ROOT {
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        return serve_static_from(dir, path)
+    }
+    if rid == SERVE_RID_HEALTH {
+        return serve_json_text(200u16, serve_health_json(dir, port, exe_path, exe_source))
+    }
+    if rid == SERVE_RID_FIXTURES || rid == SERVE_RID_FIXTURES_SLASH {
+        return serve_json_text(200u16, serve_fixtures_index_json(dir))
+    }
+    if rid == SERVE_RID_FIXTURE {
+        let raw_name: str = req.param(0u64) ?? ""
+        return serve_fixture_response(dir, raw_name)
+    }
+    if rid == SERVE_RID_TRACE {
+        let query: str = std.bytes.to_str(req.query()) ?? ""
+        return serve_trace_response(query, exe_path, exe_source)
+    }
+    if rid == SERVE_RID_BLOCK {
+        let query: str = std.bytes.to_str(req.query()) ?? ""
+        return serve_block_response(query, exe_path, exe_source)
+    }
+    if rid == SERVE_RID_PAGES {
+        let query: str = std.bytes.to_str(req.query()) ?? ""
+        return serve_pages_response(query, exe_path, exe_source)
+    }
+    if rid == SERVE_RID_BLOODWORK {
+        let query: str = std.bytes.to_str(req.query()) ?? ""
+        return serve_bloodwork_response(query, exe_path)
+    }
+    if rid == SERVE_RID_LIVE {
+        let (status, body): (u16, str) = serve_live_feed_response(live_dir, serve_wall_ms(), exe_path)
+        return serve_json_text(status, move body)
+    }
+    if rid == SERVE_RID_LIVE_BLOCKS {
+        let query: str = std.bytes.to_str(req.query()) ?? ""
+        let limit_raw: str = serve_query_get(query, "limit") ?? ""
+        let (status, body): (u16, str) = serve_live_blocks_response(live_dir, limit_raw, serve_wall_ms(), exe_path)
+        return serve_json_text(status, move body)
+    }
+    if rid == SERVE_RID_LIVE_STATUS {
+        let (status, body): (u16, str) = serve_live_status_response(live_dir, serve_wall_ms())
+        return serve_json_text(status, move body)
+    }
+    let path: str = std.bytes.to_str(req.path()) ?? ""
+    if path.starts_with("/api/") {
+        let p: str = rpc_json_escape(path)
+        return serve_json_text(404u16, "{\"ok\":false,\"error\":\"unknown API route ${p}\"}")
+    }
+    serve_static_from(dir, path)
+}
+
+// -----------------------------------------------------------------------------
+// http.App layer
+// -----------------------------------------------------------------------------
+
+layer ServeApp(move config: ServeConfig): http.App needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", SERVE_RID_ROOT)?
+        b.add(http.Method.Get, "/api/health", SERVE_RID_HEALTH)?
+        b.add(http.Method.Get, "/api/fixtures", SERVE_RID_FIXTURES)?
+        b.add(http.Method.Get, "/api/fixtures/", SERVE_RID_FIXTURES_SLASH)?
+        b.add(http.Method.Get, "/api/fixtures/{name}", SERVE_RID_FIXTURE)?
+        b.add(http.Method.Get, "/api/trace", SERVE_RID_TRACE)?
+        b.add(http.Method.Get, "/api/block", SERVE_RID_BLOCK)?
+        b.add(http.Method.Get, "/api/pages", SERVE_RID_PAGES)?
+        b.add(http.Method.Get, "/api/bloodwork", SERVE_RID_BLOODWORK)?
+        b.add(http.Method.Get, "/api/live", SERVE_RID_LIVE)?
+        b.add(http.Method.Get, "/api/live/blocks", SERVE_RID_LIVE_BLOCKS)?
+        b.add(http.Method.Get, "/api/live/status", SERVE_RID_LIVE_STATUS)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let dir: str = config.dir.clone()
+        let live_dir: str = config.live_dir.clone()
+        let port: u16 = config.port
+        let exe_path: str = config.exe_path.clone()
+        let exe_source: str = config.exe_source.clone()
+        serve_dispatch_live(dir, live_dir, port, exe_path, exe_source, mut req)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// CLI: args, directory discovery, banner, browser, serve
+// -----------------------------------------------------------------------------
+
+priv fn serve_write_line(s: str) needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(buf)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cyte: stdout write failed")
+        }
+    }
+}
+
+priv fn serve_usage() needs { std.sys.Stdio } {
+    serve_write_line("usage: cyte serve [--port N] [--no-open] [--dir PATH] [--live] [--live-dir PATH]")
+    serve_write_line("  local dashboard server for Monocyte (binds 127.0.0.1 only)")
+    serve_write_line("  --port N        port to listen on (default 8756, 1024-65535)")
+    serve_write_line("  --no-open       do not open the default browser")
+    serve_write_line("  --dir PATH      dashboard directory containing index.html")
+    serve_write_line("  --live-dir PATH live feed directory (default <dir>/data/live)")
+    serve_write_line("  --live          also start 'cyte live --out <live dir> --quiet' as a child process")
+}
+
+pub fn serve_parse_port(v: str) -> Option<u16> {
+    let b: [u8] = v
+    let n: u64 = b.len()
+    if n == 0 || n > 5u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0..n {
+        if b[i] < '0' || b[i] > '9' {
+            return .None
+        }
+        val = val * 10u64 + (b[i] - '0').to_u64()
+    }
+    if val < SERVE_MIN_PORT || val > SERVE_MAX_PORT {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+pub fn serve_parent_dir(p: str) -> Option<str> {
+    let b: [u8] = p
+    let n: u64 = b.len()
+    let end: u64 = n
+    while end > 0u64 && (b[end - 1u64] == '/' || b[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let i: u64 = end
+    while i > 0u64 {
+        i -= 1u64
+        let c: u8 = b[i]
+        if c == '/' || c == '\\' {
+            if i == 0u64 {
+                return .Some(serve_bytes_slice(p, 0u64, 1u64))
+            }
+            if i == 2u64 && b[1] == ':' {
+                return .Some(serve_bytes_slice(p, 0u64, 3u64))
+            }
+            return .Some(serve_bytes_slice(p, 0u64, i))
+        }
+    }
+    .None
+}
+
+pub fn serve_dir_has_index(dir: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat(std.path.join(dir, "index.html")) catch {
+        std.sys.IoError { .. } => return false
+    }
+    serve_kind_is_file(st.kind)
+}
+
+pub fn serve_resolve_dir(override_dir: str, exe_path: str) -> Option<str> needs { std.sys.Fs } {
+    if override_dir != "" {
+        if serve_dir_has_index(override_dir) {
+            return .Some(override_dir.clone())
+        }
+        return .None
+    }
+    let cands: Vec<str> = Vec.new<str>()
+    cands.push("dashboard")
+    if serve_parent_dir(exe_path) is .Some(exe_dir) {
+        if serve_parent_dir(exe_dir) is .Some(base_dir) {
+            let monocyte_dash: str = std.path.join(std.path.join(base_dir, "monocyte"), "dashboard")
+            cands.push(monocyte_dash)
+            let sibling_dash: str = std.path.join(base_dir, "dashboard")
+            cands.push(sibling_dash)
+        }
+    }
+    for i in 0..cands.len() {
+        if serve_dir_has_index(cands[i]) {
+            return .Some(cands[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn serve_open_browser(url: str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("rundll32.exe")
+    std.sys.arg(mut cmd, "url.dll,FileProtocolHandler")
+    std.sys.arg(mut cmd, url)
+    let _out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return,
+        std.sys.Nonzero { .. } => return,
+    }
+}
+
+pub fn cmd_serve(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let port: u64 = SERVE_DEFAULT_PORT
+    let want_open: bool = true
+    let want_live: bool = false
+    let dir_override: str = ""
+    let live_override: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--no-open" {
+            want_open = false
+            i += 1u64
+        } else if arg == "--open" {
+            want_open = true
+            i += 1u64
+        } else if arg == "--port" || arg == "-p" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte serve: --port needs a value (1024-65535)")
+                return 2u8
+            }
+            let v: str = args[i + 1u64]
+            match serve_parse_port(v) {
+                .Some(p) => { port = p.to_u64() },
+                .None => {
+                    std.sys.Stdio.eprintln("cyte serve: invalid port '${v}' (expected 1024-65535)")
+                    return 2u8
+                },
+            }
+            i += 2u64
+        } else if arg.starts_with("--port=") {
+            let v: str = serve_slice_from(arg, 7u64)
+            match serve_parse_port(v) {
+                .Some(p) => { port = p.to_u64() },
+                .None => {
+                    std.sys.Stdio.eprintln("cyte serve: invalid port '${v}' (expected 1024-65535)")
+                    return 2u8
+                },
+            }
+            i += 1u64
+        } else if arg == "--dir" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte serve: --dir needs a path")
+                return 2u8
+            }
+            dir_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg.starts_with("--dir=") {
+            dir_override = serve_slice_from(arg, 6u64)
+            i += 1u64
+        } else if arg == "--live" {
+            want_live = true
+            i += 1u64
+        } else if arg == "--live-dir" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte serve: --live-dir needs a path")
+                return 2u8
+            }
+            live_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg.starts_with("--live-dir=") {
+            live_override = serve_slice_from(arg, 11u64)
+            i += 1u64
+        } else if arg == "--help" || arg == "-h" {
+            serve_usage()
+            return 0u8
+        } else {
+            std.sys.Stdio.eprintln("cyte serve: unknown option '${arg}' (try --help)")
+            return 2u8
+        }
+    }
+
+    let exe_path: str = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => "cyte.exe"
+    }
+    let is_vendor: bool = serve_contains_ci(exe_path, "\\vendor\\") || serve_contains_ci(exe_path, "/vendor/")
+    let exe_source: str = if is_vendor { "vendored snapshot" } else { "live build" }
+
+    let chosen_dir: str = match serve_resolve_dir(dir_override, exe_path) {
+        .Some(d) => d,
+        .None => {
+            if dir_override != "" {
+                std.sys.Stdio.eprintln("cyte serve: '${dir_override}' has no index.html (--dir must point at the dashboard directory)")
+            } else {
+                std.sys.Stdio.eprintln("cyte serve: cannot find dashboard/index.html (looked in ./dashboard, ../monocyte/dashboard, ../dashboard; pass --dir PATH)")
+            }
+            return 2u8
+        },
+    }
+
+    let live_dir: str = if live_override != "" {
+        live_override.clone()
+    } else {
+        std.path.join(std.path.join(chosen_dir, "data"), "live")
+    }
+    let url: str = "http://127.0.0.1:${port}"
+    serve_write_line("")
+    serve_write_line("  MONOCYTE · MONAD IN ITS BLOOD")
+    serve_write_line("  dashboard  ${url}")
+    serve_write_line("  cyte       ${exe_path}  (${exe_source})")
+    serve_write_line("  dir        ${chosen_dir}")
+    serve_write_line("  live       ${live_dir}")
+    serve_write_line("  bind       127.0.0.1 only · local · pure Blood (cyte serve)")
+    serve_write_line("  stop       Ctrl+C")
+    serve_write_line("")
+
+    let child_opt: Option<std.sys.IoChild> = if want_live {
+        let cmd: std.sys.Command = std.sys.command(exe_path)
+        std.sys.arg(mut cmd, "live")
+        std.sys.arg(mut cmd, "--out")
+        std.sys.arg(mut cmd, live_dir)
+        std.sys.arg(mut cmd, "--quiet")
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Inherit,
+            stderr: std.sys.Stream.Inherit,
+            own_group: false,
+            reset_sigpipe: false,
+            detached: false,
+        }
+        try {
+            .Some(std.sys.spawn_io(cmd, opts)?)
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cyte serve: could not start live ingestor (${exe_path} live --out ${live_dir}); run it manually")
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+
+    if want_open {
+        serve_open_browser(url)
+    }
+
+    let config: ServeConfig = ServeConfig {
+        dir: chosen_dir.clone(),
+        live_dir: live_dir.clone(),
+        port: port.to_u16(),
+        exe_path: exe_path.clone(),
+        exe_source: exe_source.clone(),
+    }
+    let exit_code: u8 = 0u8
+    provide { ServeApp(move config) } {
+        try {
+            http.serve(port.to_u16())?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("cyte serve: cannot listen on 127.0.0.1:${port} (${std.text.show(kind)}; port in use? try --port ${port + 1u64})")
+                exit_code = 1u8
+            },
+            e => {
+                std.sys.Stdio.eprintln("cyte serve: internal route table conflict (${std.text.show(e)})")
+                exit_code = 1u8
+            },
+        }
+    }
+    match child_opt {
+        .Some(child) => { child.abort() },
+        .None => {},
+    }
+    exit_code
+}

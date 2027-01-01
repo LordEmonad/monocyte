@@ -1,0 +1,1562 @@
+namespace cyte
+
+// =============================================================================
+// `cyte live [--rpc URL] [--interval MS] [--out DIR] [--deep-every K]
+//             [--max-blocks N] [--once] [--json] [--quiet]`
+//
+// Pure-Blood live ingestor for Monad mainnet. Polls the head in ONE JSON-RPC
+// batch per tick (`eth_blockNumber` + `eth_getBlockByNumber("latest", true)` +
+// `eth_getBlockReceipts("latest")`), catches up skipped gaps with batched
+// block+receipts requests, decodes every block's activity in Blood (tx types,
+// selectors via calltree registry, log kinds via calltree log decoders,
+// ERC-20 transfers, contract activity), writes a rolling feed to
+// `<out>/feed.json` atomically and prints one tape line per block.
+//
+// Deep analysis: for blocks with `number % deep_every == 0` (newest eligible
+// first, at most one per loop iteration, only when caught up) it fetches the
+// block's prestate trace and runs the full Monocyte block pipeline (per-tx
+// replay with tracing, storage-page attribution, optimistic parallel analysis)
+// and patches `deep` into the feed entry. Failures set `deep: null` +
+// `deep_error` and never stop ingest.
+// =============================================================================
+
+pub const LIVE_DEFAULT_INTERVAL_MS: u64 = 400
+pub const LIVE_DEFAULT_MAX_BLOCKS: u64 = 40
+pub const LIVE_DEFAULT_DEEP_EVERY: u64 = 16
+pub const LIVE_DEEP_BLOCKS_MAX: u64 = 24
+pub const LIVE_TX_CAP: u64 = 64
+pub const LIVE_STALE_MS: u64 = 5000
+
+pub const LIVE_EVENTS_MAX: u64 = 8
+pub const LIVE_SELECTORS_MAX: u64 = 6
+pub const LIVE_CONTRACTS_MAX: u64 = 5
+pub const LIVE_TRANSFERS_MAX: u64 = 4
+pub const LIVE_STATS_TOP_MAX: u64 = 8
+pub const LIVE_WINDOW_BLOCKS: u64 = 20
+
+// -----------------------------------------------------------------------------
+// Data model
+// -----------------------------------------------------------------------------
+
+pub struct LiveTransfer {
+    pub token: str
+    pub from: str
+    pub to: str
+    pub value: str
+    pub log_index: u64
+}
+
+pub struct LiveTx {
+    pub hash: str
+    pub from: str
+    pub to: Option<str>
+    pub value: str
+    pub tx_type: str
+    pub selector: Option<str>
+    pub selector_name: Option<str>
+    pub has_receipt: bool
+    pub status_ok: bool
+    pub gas_used: u64
+    pub logs: u64
+}
+
+pub struct LiveEventCount {
+    pub kind: str
+    pub count: u64
+}
+
+pub struct LiveSelectorCount {
+    pub selector: str
+    pub name: str
+    pub count: u64
+}
+
+pub struct LiveContractCount {
+    pub address: str
+    pub tx_count: u64
+    pub logs: u64
+}
+
+pub struct LiveDeep {
+    pub matched: u64
+    pub total: u64
+    pub steps: u64
+    pub gas_used: u64
+    pub conflicts: u64
+    pub reexecutions: u64
+    pub critical_path: u64
+    pub waves: u64
+    pub parallelism_x100: u64
+    pub pages: u64
+    pub page_gas: u64
+    pub page_gas_pct_x10: u64
+    pub serial_equivalent: bool
+}
+
+pub struct LiveBlock {
+    pub number: u64
+    pub hash: str
+    pub timestamp: u64
+    pub ingested_at_ms: u64
+    pub tx_count: u64
+    pub gas_used: u64
+    pub gas_limit: u64
+    pub utilization_pct_x10: u64
+    pub base_fee_wei: str
+    pub burnt_fee_wei: str
+    pub legacy: u64
+    pub access: u64
+    pub dynamic: u64
+    pub blob: u64
+    pub setcode: u64
+    pub log_count: u64
+    pub decoded_log_count: u64
+    pub events: Vec<LiveEventCount>
+    pub selectors: Vec<LiveSelectorCount>
+    pub contracts: Vec<LiveContractCount>
+    pub transfers: Vec<LiveTransfer>
+    pub txs: Vec<LiveTx>
+    pub deep: Option<LiveDeep>
+    pub deep_error: str
+}
+
+pub struct LiveRawBlock {
+    pub block: std.json.Value
+    pub receipts: std.json.Value
+    pub endpoint: str
+}
+
+pub struct LiveLatest {
+    pub head: u64
+    pub latest: LiveRawBlock
+}
+
+pub struct LiveDeepAttempt {
+    pub deep: Option<LiveDeep>
+    pub error: str
+    pub elapsed_ms: u64
+}
+
+// -----------------------------------------------------------------------------
+// Small pure helpers
+// -----------------------------------------------------------------------------
+
+priv fn lj_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn lj_addr(obj: std.json.Value, key: str) -> str {
+    rpc_hex_to_address(lj_str(obj, key)).to_hex()
+}
+
+priv fn lj_opt_addr(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            if s != "" {
+                return .Some(rpc_hex_to_address(s).to_hex())
+            }
+        }
+    }
+    .None
+}
+
+pub fn live_tx_type_name(t: u64) -> str {
+    if t == 1u64 { return "access" }
+    if t == 2u64 { return "dynamic" }
+    if t == 3u64 { return "blob" }
+    if t == 4u64 { return "setcode" }
+    "legacy"
+}
+
+pub fn live_str_lt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let an: u64 = ab.len()
+    let bn: u64 = bb.len()
+    let n: u64 = if an < bn { an } else { bn }
+    for i in 0..n {
+        if ab[i] < bb[i] {
+            return true
+        }
+        if ab[i] > bb[i] {
+            return false
+        }
+    }
+    an < bn
+}
+
+pub fn live_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        return 0u64
+    }
+    (ns / 1_000_000i64).to_u64()
+}
+
+pub fn live_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms == 0u64 {
+        return
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000u64).to_i64() })
+}
+
+pub fn live_format_gas(gas_used: u64) -> str {
+    if gas_used >= 1_000_000u64 {
+        let tenths: u64 = gas_used / 100_000u64
+        return "${tenths / 10u64}.${tenths % 10u64}M"
+    }
+    if gas_used >= 1_000u64 {
+        let tenths: u64 = gas_used / 100u64
+        return "${tenths / 10u64}.${tenths % 10u64}K"
+    }
+    "${gas_used}"
+}
+
+pub fn live_speedup_str(x100: u64) -> str {
+    "${x100 / 100u64}.${(x100 % 100u64) / 10u64}×"
+}
+
+// -----------------------------------------------------------------------------
+// Block / receipts -> LiveBlock (pure)
+// -----------------------------------------------------------------------------
+
+priv fn live_sort_event_keys(mut keys: Vec<str>, counts: Map<str, u64>) {
+    let n: u64 = keys.len()
+    let i: u64 = 1u64
+    while i < n {
+        let x: str = keys[i].clone()
+        let cx: u64 = counts.lookup(x) ?? 0u64
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: str = keys[j - 1u64].clone()
+            let cp: u64 = counts.lookup(prev) ?? 0u64
+            let before: bool = if cx > cp {
+                true
+            } else if cx < cp {
+                false
+            } else {
+                live_str_lt(x, prev)
+            }
+            if !before {
+                break
+            }
+            keys[j] = prev.clone()
+            j -= 1u64
+        }
+        keys[j] = x
+        i += 1u64
+    }
+}
+
+priv fn live_sort_selector_keys(mut keys: Vec<str>, counts: Map<str, u64>) {
+    let n: u64 = keys.len()
+    let i: u64 = 1u64
+    while i < n {
+        let x: str = keys[i].clone()
+        let cx: u64 = counts.lookup(x) ?? 0u64
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: str = keys[j - 1u64].clone()
+            let cp: u64 = counts.lookup(prev) ?? 0u64
+            let before: bool = if cx > cp {
+                true
+            } else if cx < cp {
+                false
+            } else {
+                live_str_lt(x, prev)
+            }
+            if !before {
+                break
+            }
+            keys[j] = prev.clone()
+            j -= 1u64
+        }
+        keys[j] = x
+        i += 1u64
+    }
+}
+
+priv fn live_contract_before(
+    a: str,
+    b: str,
+    con_tx: Map<str, u64>,
+    con_logs: Map<str, u64>,
+) -> bool {
+    let at: u64 = con_tx.lookup(a) ?? 0u64
+    let bt: u64 = con_tx.lookup(b) ?? 0u64
+    if at != bt {
+        return at > bt
+    }
+    let al: u64 = con_logs.lookup(a) ?? 0u64
+    let bl: u64 = con_logs.lookup(b) ?? 0u64
+    if al != bl {
+        return al > bl
+    }
+    live_str_lt(a, b)
+}
+
+priv fn live_sort_contract_keys(
+    mut keys: Vec<str>,
+    con_tx: Map<str, u64>,
+    con_logs: Map<str, u64>,
+) {
+    let n: u64 = keys.len()
+    let i: u64 = 1u64
+    while i < n {
+        let x: str = keys[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: str = keys[j - 1u64].clone()
+            if !live_contract_before(x, prev, con_tx, con_logs) {
+                break
+            }
+            keys[j] = prev.clone()
+            j -= 1u64
+        }
+        keys[j] = x
+        i += 1u64
+    }
+}
+
+pub fn live_parse_block(
+    block_v: std.json.Value,
+    receipts_v: std.json.Value,
+    ingested_at_ms: u64,
+) -> LiveBlock {
+    let number: u64 = rpc_hex_to_u64(lj_str(block_v, "number"))
+    let hash: str = rpc_ascii_lower(lj_str(block_v, "hash"))
+    let timestamp: u64 = rpc_hex_to_u64(lj_str(block_v, "timestamp"))
+    let gas_used: u64 = rpc_hex_to_u64(lj_str(block_v, "gasUsed"))
+    let gas_limit: u64 = rpc_hex_to_u64(lj_str(block_v, "gasLimit"))
+    let base_fee_u: blood_u256.U256 = rpc_hex_to_u256(lj_str(block_v, "baseFeePerGas"))
+    let base_fee_wei: str = base_fee_u.to_dec()
+    let burnt_u: blood_u256.U256 = blood_u256.wrapping_mul(
+        base_fee_u,
+        blood_u256.U256.from_u64(gas_used),
+    )
+    let burnt_fee_wei: str = burnt_u.to_dec()
+    let utilization_pct_x10: u64 = if gas_limit > 0u64 {
+        (gas_used * 1000u64) / gas_limit
+    } else {
+        0u64
+    }
+
+    let txs_v: std.json.Value = block_v.get("transactions") ?? std.json.Value.Null
+    let n_txs: u64 = if txs_v.is_array() { txs_v.len() } else { 0u64 }
+    let receipts_arr: bool = receipts_v.is_array()
+    let n_rcpts: u64 = if receipts_arr { receipts_v.len() } else { 0u64 }
+
+    let events: Map<str, u64> = Map.new<str, u64>()
+    let sel_counts: Map<str, u64> = Map.new<str, u64>()
+    let sel_names: Map<str, str> = Map.new<str, str>()
+    let con_tx: Map<str, u64> = Map.new<str, u64>()
+    let con_logs: Map<str, u64> = Map.new<str, u64>()
+    let transfers: Vec<LiveTransfer> = Vec.new<LiveTransfer>()
+    let txs_out: Vec<LiveTx> = Vec.new<LiveTx>()
+
+    let legacy: u64 = 0u64
+    let access: u64 = 0u64
+    let dynamic: u64 = 0u64
+    let blob: u64 = 0u64
+    let setcode: u64 = 0u64
+    let log_count: u64 = 0u64
+    let decoded_log_count: u64 = 0u64
+
+    for ti in 0..n_txs {
+        let tx_v: std.json.Value = if txs_v.is_array() {
+            txs_v.at(ti) ?? std.json.Value.Null
+        } else {
+            std.json.Value.Null
+        }
+        let type_num: u64 = rpc_hex_to_u64(lj_str(tx_v, "type"))
+        let tname: str = live_tx_type_name(type_num)
+        if tname == "access" {
+            access += 1u64
+        } else if tname == "dynamic" {
+            dynamic += 1u64
+        } else if tname == "blob" {
+            blob += 1u64
+        } else if tname == "setcode" {
+            setcode += 1u64
+        } else {
+            legacy += 1u64
+        }
+
+        let tx_hash: str = rpc_ascii_lower(lj_str(tx_v, "hash"))
+        let from_addr: str = lj_addr(tx_v, "from")
+        let to_opt: Option<str> = lj_opt_addr(tx_v, "to")
+        let value_dec: str = rpc_hex_to_u256(lj_str(tx_v, "value")).to_dec()
+        let input: Vec<u8> = rpc_hex_to_bytes(lj_str(tx_v, "input"))
+
+        let sel_opt: Option<str> = if to_opt.is_some() && input.len() >= 4u64 {
+            .Some(selector_hex(input))
+        } else {
+            .None
+        }
+        let name_str: str = if to_opt.is_some() && input.len() >= 4u64 {
+            match lookup_selector(input) {
+                .Some(info) => info.name,
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let sel_name_opt: Option<str> = if name_str != "" {
+            .Some(name_str.clone())
+        } else {
+            .None
+        }
+
+        if sel_opt is .Some(sel) {
+            let prev: u64 = sel_counts.lookup(sel) ?? 0u64
+            sel_counts.insert(sel.clone(), prev + 1u64)
+            if name_str != "" {
+                if sel_names.lookup(sel) is .None {
+                    sel_names.insert(sel.clone(), name_str.clone())
+                }
+            }
+        }
+        if to_opt is .Some(to_a) {
+            let prev_t: u64 = con_tx.lookup(to_a) ?? 0u64
+            con_tx.insert(to_a.clone(), prev_t + 1u64)
+        }
+
+        let rcpt_v: std.json.Value = if receipts_arr && ti < n_rcpts {
+            receipts_v.at(ti) ?? std.json.Value.Null
+        } else {
+            std.json.Value.Null
+        }
+        let has_receipt: bool = rcpt_v.is_object()
+        let status_ok: bool = false
+        let gas_used_r: u64 = 0u64
+        let logs_r: u64 = 0u64
+        if has_receipt {
+            let pr: ParsedReceipt = rpc_parse_receipt(rcpt_v)
+            status_ok = pr.status_ok
+            gas_used_r = pr.gas_used
+            logs_r = pr.logs.len()
+            for li in 0..pr.logs.len() {
+                let log_idx: u64 = log_count
+                log_count += 1u64
+                let la: str = pr.logs[li].address.to_hex()
+                let prev_l: u64 = con_logs.lookup(la) ?? 0u64
+                con_logs.insert(la.clone(), prev_l + 1u64)
+                let kind: str = log_event_kind(pr.logs[li])
+                if kind != "" {
+                    decoded_log_count += 1u64
+                    let prev_e: u64 = events.lookup(kind) ?? 0u64
+                    events.insert(kind.clone(), prev_e + 1u64)
+                    if kind == "Transfer" && transfers.len() < LIVE_TRANSFERS_MAX {
+                        match log_erc20_transfer(pr.logs[li]) {
+                            .Some(tf) => {
+                                transfers.push(LiveTransfer {
+                                    token: tf.token,
+                                    from: tf.from,
+                                    to: tf.to,
+                                    value: tf.value,
+                                    log_index: log_idx,
+                                })
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if ti < LIVE_TX_CAP {
+            txs_out.push(LiveTx {
+                hash: tx_hash,
+                from: from_addr,
+                to: to_opt,
+                value: value_dec,
+                tx_type: tname,
+                selector: sel_opt,
+                selector_name: sel_name_opt,
+                has_receipt,
+                status_ok,
+                gas_used: gas_used_r,
+                logs: logs_r,
+            })
+        }
+    }
+
+    // Events: top 8 by count desc, then kind asc.
+    let ev_keys: [str] = events.keys_view()
+    let ev_sorted: Vec<str> = Vec.with_capacity<str>(ev_keys.len())
+    for i in 0..ev_keys.len() {
+        ev_sorted.push(ev_keys[i].clone())
+    }
+    live_sort_event_keys(mut ev_sorted, events)
+    let ev_cap: u64 = if ev_sorted.len() > LIVE_EVENTS_MAX {
+        LIVE_EVENTS_MAX
+    } else {
+        ev_sorted.len()
+    }
+    let events_out: Vec<LiveEventCount> = Vec.with_capacity<LiveEventCount>(ev_cap)
+    for i in 0..ev_cap {
+        let key: str = ev_sorted[i].clone()
+        let cnt: u64 = events.lookup(key) ?? 0u64
+        events_out.push(LiveEventCount { kind: key, count: cnt })
+    }
+
+    // Selectors: top 6 by count desc, then selector asc.
+    let sel_keys: [str] = sel_counts.keys_view()
+    let sel_sorted: Vec<str> = Vec.with_capacity<str>(sel_keys.len())
+    for i in 0..sel_keys.len() {
+        sel_sorted.push(sel_keys[i].clone())
+    }
+    live_sort_selector_keys(mut sel_sorted, sel_counts)
+    let sel_cap: u64 = if sel_sorted.len() > LIVE_SELECTORS_MAX {
+        LIVE_SELECTORS_MAX
+    } else {
+        sel_sorted.len()
+    }
+    let selectors_out: Vec<LiveSelectorCount> = Vec.with_capacity<LiveSelectorCount>(sel_cap)
+    for i in 0..sel_cap {
+        let key: str = sel_sorted[i].clone()
+        let cnt: u64 = sel_counts.lookup(key) ?? 0u64
+        let nm: str = sel_names.lookup(key) ?? ""
+        selectors_out.push(LiveSelectorCount {
+            selector: key.clone(),
+            name: nm,
+            count: cnt,
+        })
+    }
+
+    // Contracts: union of tx targets and log emitters; top 5.
+    let con_keys: Vec<str> = Vec.new<str>()
+    let ctk: [str] = con_tx.keys_view()
+    for i in 0..ctk.len() {
+        con_keys.push(ctk[i].clone())
+    }
+    let clk: [str] = con_logs.keys_view()
+    for i in 0..clk.len() {
+        let k: str = clk[i]
+        if con_tx.lookup(k) is .None {
+            con_keys.push(k.clone())
+        }
+    }
+    live_sort_contract_keys(mut con_keys, con_tx, con_logs)
+    let con_cap: u64 = if con_keys.len() > LIVE_CONTRACTS_MAX {
+        LIVE_CONTRACTS_MAX
+    } else {
+        con_keys.len()
+    }
+    let contracts_out: Vec<LiveContractCount> = Vec.with_capacity<LiveContractCount>(con_cap)
+    for i in 0..con_cap {
+        let key: str = con_keys[i].clone()
+        let tc: u64 = con_tx.lookup(key) ?? 0u64
+        let lg: u64 = con_logs.lookup(key) ?? 0u64
+        contracts_out.push(LiveContractCount {
+            address: key,
+            tx_count: tc,
+            logs: lg,
+        })
+    }
+
+    LiveBlock {
+        number,
+        hash,
+        timestamp,
+        ingested_at_ms,
+        tx_count: n_txs,
+        gas_used,
+        gas_limit,
+        utilization_pct_x10,
+        base_fee_wei,
+        burnt_fee_wei,
+        legacy,
+        access,
+        dynamic,
+        blob,
+        setcode,
+        log_count,
+        decoded_log_count,
+        events: move events_out,
+        selectors: move selectors_out,
+        contracts: move contracts_out,
+        transfers: move transfers,
+        txs: move txs_out,
+        deep: .None,
+        deep_error: "",
+    }
+}
+
+// -----------------------------------------------------------------------------
+// JSON serialization (exact dashboard contract)
+// -----------------------------------------------------------------------------
+
+pub fn live_deep_json(d: LiveDeep) -> str {
+    let j: str = "{"
+    j.push("\"matched\":${d.matched}")
+    j.push(",\"total\":${d.total}")
+    j.push(",\"steps\":${d.steps}")
+    j.push(",\"gas_used\":${d.gas_used}")
+    j.push(",\"conflicts\":${d.conflicts}")
+    j.push(",\"reexecutions\":${d.reexecutions}")
+    j.push(",\"critical_path\":${d.critical_path}")
+    j.push(",\"waves\":${d.waves}")
+    j.push(",\"parallelism_x100\":${d.parallelism_x100}")
+    j.push(",\"pages\":${d.pages}")
+    j.push(",\"page_gas\":${d.page_gas}")
+    j.push(",\"page_gas_pct_x10\":${d.page_gas_pct_x10}")
+    j.push(",\"serial_equivalent\":${block_json_bool(d.serial_equivalent)}")
+    j.push("}")
+    j
+}
+
+pub fn live_tx_json(t: LiveTx) -> str {
+    let j: str = "{"
+    j.push("\"hash\":\"${rpc_json_escape(t.hash)}\"")
+    j.push(",\"from\":\"${rpc_json_escape(t.from)}\"")
+    j.push(",\"to\":")
+    match t.to {
+        .Some(to_a) => { j.push("\"${rpc_json_escape(to_a)}\"") }
+        .None => { j.push("null") }
+    }
+    j.push(",\"value\":\"${rpc_json_escape(t.value)}\"")
+    j.push(",\"type\":\"${t.tx_type}\"")
+    j.push(",\"selector\":")
+    match t.selector {
+        .Some(s) => { j.push("\"${rpc_json_escape(s)}\"") }
+        .None => { j.push("null") }
+    }
+    j.push(",\"selector_name\":")
+    match t.selector_name {
+        .Some(nm) => { j.push("\"${rpc_json_escape(nm)}\"") }
+        .None => { j.push("null") }
+    }
+    if t.has_receipt {
+        let st: str = if t.status_ok { "ok" } else { "revert" }
+        j.push(",\"status\":\"${st}\"")
+        j.push(",\"gas_used\":${t.gas_used}")
+        j.push(",\"logs\":${t.logs}")
+    } else {
+        j.push(",\"status\":null")
+        j.push(",\"gas_used\":null")
+        j.push(",\"logs\":null")
+    }
+    j.push("}")
+    j
+}
+
+pub fn live_block_json(b: LiveBlock) -> str {
+    let j: str = "{"
+    j.push("\"number\":${b.number}")
+    j.push(",\"hash\":\"${rpc_json_escape(b.hash)}\"")
+    j.push(",\"timestamp\":${b.timestamp}")
+    j.push(",\"ingested_at_ms\":${b.ingested_at_ms}")
+    j.push(",\"tx_count\":${b.tx_count}")
+    j.push(",\"gas_used\":${b.gas_used}")
+    j.push(",\"gas_limit\":${b.gas_limit}")
+    j.push(",\"utilization_pct_x10\":${b.utilization_pct_x10}")
+    j.push(",\"base_fee_wei\":\"${b.base_fee_wei}\"")
+    j.push(",\"burnt_fee_wei\":\"${b.burnt_fee_wei}\"")
+    j.push(",\"tx_types\":{\"legacy\":${b.legacy},\"access\":${b.access},\"dynamic\":${b.dynamic},\"blob\":${b.blob},\"setcode\":${b.setcode}}")
+    j.push(",\"log_count\":${b.log_count}")
+    j.push(",\"decoded_log_count\":${b.decoded_log_count}")
+    j.push(",\"events\":[")
+    for i in 0..b.events.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push("{\"kind\":\"${rpc_json_escape(b.events[i].kind)}\",\"count\":${b.events[i].count}}")
+    }
+    j.push("],\"selectors\":[")
+    for i in 0..b.selectors.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push("{\"selector\":\"${rpc_json_escape(b.selectors[i].selector)}\",\"name\":")
+        if b.selectors[i].name == "" {
+            j.push("null")
+        } else {
+            j.push("\"${rpc_json_escape(b.selectors[i].name)}\"")
+        }
+        j.push(",\"count\":${b.selectors[i].count}}")
+    }
+    j.push("],\"contracts\":[")
+    for i in 0..b.contracts.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push("{\"address\":\"${rpc_json_escape(b.contracts[i].address)}\",\"tx_count\":${b.contracts[i].tx_count},\"logs\":${b.contracts[i].logs}}")
+    }
+    j.push("],\"transfers\":[")
+    for i in 0..b.transfers.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push("{\"token\":\"${rpc_json_escape(b.transfers[i].token)}\",\"from\":\"${rpc_json_escape(b.transfers[i].from)}\",\"to\":\"${rpc_json_escape(b.transfers[i].to)}\",\"value\":\"${rpc_json_escape(b.transfers[i].value)}\",\"log_index\":${b.transfers[i].log_index}}")
+    }
+    j.push("],\"txs\":[")
+    for i in 0..b.txs.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        j.push(live_tx_json(b.txs[i]))
+    }
+    j.push("],\"deep\":")
+    if b.deep is .Some(d) {
+        j.push(live_deep_json(d))
+    } else {
+        j.push("null")
+    }
+    if b.deep_error != "" {
+        j.push(",\"deep_error\":\"${rpc_json_escape(b.deep_error)}\"")
+    }
+    j.push("}")
+    j
+}
+
+pub fn live_deep_line(block_number: u64, d: LiveDeep, elapsed_ms: u64) -> str {
+    "  ↳ deep #${block_number}: ${d.matched}/${d.total} matched · ${d.steps} steps · ${live_speedup_str(d.parallelism_x100)} parallel · ${d.pages} pages · ${elapsed_ms} ms"
+}
+
+pub fn live_tape_line(b: LiveBlock) -> str {
+    let s: str = "#${b.number} · ${b.tx_count} tx · ${live_format_gas(b.gas_used)} gas (${block_format_pct(b.gas_used, b.gas_limit)})"
+    if b.events.len() > 0u64 {
+        s.push(" ·")
+        let cap: u64 = if b.events.len() > 4u64 { 4u64 } else { b.events.len() }
+        for i in 0..cap {
+            s.push(" ${b.events[i].kind}×${b.events[i].count}")
+        }
+    }
+    if b.deep is .Some(d) {
+        s.push(" · ${live_speedup_str(d.parallelism_x100)} deep")
+    }
+    if b.deep_error != "" {
+        s.push(" · deep failed")
+    }
+    s
+}
+
+// -----------------------------------------------------------------------------
+// Ring + feed statistics / formatting
+// -----------------------------------------------------------------------------
+
+/// Pushes `b` onto the oldest-first ring, dropping oldest entries past `max_blocks`.
+pub fn live_ring_push(mut ring: Vec<LiveBlock>, move b: LiveBlock, max_blocks: u64) {
+    ring.push(move b)
+    if ring.len() > max_blocks {
+        ring.drop_front(ring.len() - max_blocks)
+    }
+}
+
+/// Newest-first index of the first block eligible for deep analysis.
+pub fn live_find_deep_candidate(blocks: [LiveBlock], deep_every: u64) -> Option<u64> {
+    if deep_every == 0u64 {
+        return .None
+    }
+    let n: u64 = blocks.len()
+    for i in 0..n {
+        let idx: u64 = n - 1u64 - i
+        if blocks[idx].number % deep_every == 0u64 && blocks[idx].deep.is_none() && blocks[idx].deep_error == "" {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn live_stats_selectors(blocks: [LiveBlock]) -> Vec<LiveSelectorCount> {
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    let names: Map<str, str> = Map.new<str, str>()
+    for bi in 0..blocks.len() {
+        for i in 0..blocks[bi].selectors.len() {
+            let prev: u64 = counts.lookup(blocks[bi].selectors[i].selector) ?? 0u64
+            counts.insert(blocks[bi].selectors[i].selector.clone(), prev + blocks[bi].selectors[i].count)
+            if blocks[bi].selectors[i].name != "" && names.lookup(blocks[bi].selectors[i].selector) is .None {
+                names.insert(blocks[bi].selectors[i].selector.clone(), blocks[bi].selectors[i].name.clone())
+            }
+        }
+    }
+    let ks: [str] = counts.keys_view()
+    let sorted: Vec<str> = Vec.with_capacity<str>(ks.len())
+    for i in 0..ks.len() {
+        sorted.push(ks[i].clone())
+    }
+    live_sort_selector_keys(mut sorted, counts)
+    let cap: u64 = if sorted.len() > LIVE_STATS_TOP_MAX {
+        LIVE_STATS_TOP_MAX
+    } else {
+        sorted.len()
+    }
+    let out: Vec<LiveSelectorCount> = Vec.with_capacity<LiveSelectorCount>(cap)
+    for i in 0..cap {
+        let key: str = sorted[i].clone()
+        let cnt: u64 = counts.lookup(key) ?? 0u64
+        let nm: str = names.lookup(key) ?? ""
+        out.push(LiveSelectorCount {
+            selector: key.clone(),
+            name: nm,
+            count: cnt,
+        })
+    }
+    out
+}
+
+priv fn live_stats_contracts(blocks: [LiveBlock]) -> Vec<LiveContractCount> {
+    let con_tx: Map<str, u64> = Map.new<str, u64>()
+    let con_logs: Map<str, u64> = Map.new<str, u64>()
+    for bi in 0..blocks.len() {
+        for i in 0..blocks[bi].contracts.len() {
+            let pt: u64 = con_tx.lookup(blocks[bi].contracts[i].address) ?? 0u64
+            con_tx.insert(blocks[bi].contracts[i].address.clone(), pt + blocks[bi].contracts[i].tx_count)
+            let pl: u64 = con_logs.lookup(blocks[bi].contracts[i].address) ?? 0u64
+            con_logs.insert(blocks[bi].contracts[i].address.clone(), pl + blocks[bi].contracts[i].logs)
+        }
+    }
+    let ks: [str] = con_tx.keys_view()
+    let sorted: Vec<str> = Vec.with_capacity<str>(ks.len())
+    for i in 0..ks.len() {
+        sorted.push(ks[i].clone())
+    }
+    live_sort_contract_keys(mut sorted, con_tx, con_logs)
+    let cap: u64 = if sorted.len() > LIVE_STATS_TOP_MAX {
+        LIVE_STATS_TOP_MAX
+    } else {
+        sorted.len()
+    }
+    let out: Vec<LiveContractCount> = Vec.with_capacity<LiveContractCount>(cap)
+    for i in 0..cap {
+        let key: str = sorted[i].clone()
+        let tc: u64 = con_tx.lookup(key) ?? 0u64
+        let lg: u64 = con_logs.lookup(key) ?? 0u64
+        out.push(LiveContractCount {
+            address: key,
+            tx_count: tc,
+            logs: lg,
+        })
+    }
+    out
+}
+
+/// Formats the full `feed.json` document. `blocks` is oldest-first (ring order);
+/// the feed emits blocks and deep_blocks newest-first (deep_blocks max 24).
+pub fn live_format_feed(blocks: [LiveBlock], rpc_label: str, generated_at_ms: u64) -> str {
+    let n: u64 = blocks.len()
+    let head: u64 = if n > 0u64 { blocks[n - 1u64].number } else { 0u64 }
+
+    let j: str = "{"
+    j.push("\"schema\":1")
+    j.push(",\"generated_at_ms\":${generated_at_ms}")
+    j.push(",\"rpc\":\"${rpc_json_escape(rpc_label)}\"")
+    j.push(",\"head\":${head}")
+
+    // blocks: newest first
+    j.push(",\"blocks\":[")
+    for i in 0..n {
+        if i > 0u64 {
+            j.push(",")
+        }
+        j.push(live_block_json(blocks[n - 1u64 - i]))
+    }
+    j.push("]")
+
+    // deep_blocks: newest first, deep != null, max 24
+    let deep_count: u64 = 0u64
+    let deep_par_sum: u64 = 0u64
+    j.push(",\"deep_blocks\":[")
+    let emitted: u64 = 0u64
+    for i in 0..n {
+        let idx: u64 = n - 1u64 - i
+        if blocks[idx].deep is .Some(d) {
+            if emitted < LIVE_DEEP_BLOCKS_MAX {
+                if emitted > 0u64 {
+                    j.push(",")
+                }
+                j.push(live_block_json(blocks[idx]))
+                emitted += 1u64
+                deep_count += 1u64
+                deep_par_sum += d.parallelism_x100
+            }
+        }
+    }
+    j.push("]")
+
+    // stats: last up to 20 blocks (newest side)
+    let window_n: u64 = if n > LIVE_WINDOW_BLOCKS { LIVE_WINDOW_BLOCKS } else { n }
+    let sum_tx: u64 = 0u64
+    let sum_gas: u64 = 0u64
+    for i in 0..window_n {
+        sum_tx += blocks[n - 1u64 - i].tx_count
+        sum_gas += blocks[n - 1u64 - i].gas_used
+    }
+    let span_ms: u64 = if window_n >= 2u64 {
+        let newest: u64 = blocks[n - 1u64].ingested_at_ms
+        let oldest: u64 = blocks[n - window_n].ingested_at_ms
+        if newest > oldest { newest - oldest } else { 0u64 }
+    } else {
+        0u64
+    }
+    let window_s: u64 = span_ms / 1000u64
+    let tps_x10: u64 = if span_ms > 0u64 { (sum_tx * 10000u64) / span_ms } else { 0u64 }
+    let gas_per_s: u64 = if span_ms > 0u64 { (sum_gas * 1000u64) / span_ms } else { 0u64 }
+    let deep_avg: u64 = if deep_count > 0u64 { deep_par_sum / deep_count } else { 0u64 }
+    let top_sel: Vec<LiveSelectorCount> = live_stats_selectors(blocks)
+    let top_con: Vec<LiveContractCount> = live_stats_contracts(blocks)
+
+    j.push(",\"stats\":{")
+    j.push("\"tps_x10\":${tps_x10}")
+    j.push(",\"gas_per_s\":${gas_per_s}")
+    j.push(",\"window_blocks\":${window_n}")
+    j.push(",\"window_s\":${window_s}")
+    j.push(",\"deep_count\":${deep_count}")
+    j.push(",\"deep_parallelism_avg_x100\":${deep_avg}")
+    j.push(",\"top_selectors\":[")
+    for i in 0..top_sel.len() {
+        if i > 0u64 {
+            j.push(",")
+        }
+        j.push("{\"selector\":\"${rpc_json_escape(top_sel[i].selector)}\",\"name\":")
+        if top_sel[i].name == "" {
+            j.push("null")
+        } else {
+            j.push("\"${rpc_json_escape(top_sel[i].name)}\"")
+        }
+        j.push(",\"count\":${top_sel[i].count}}")
+    }
+    j.push("],\"top_contracts\":[")
+    for i in 0..top_con.len() {
+        if i > 0u64 {
+            j.push(",")
+        }
+        j.push("{\"address\":\"${rpc_json_escape(top_con[i].address)}\",\"tx_count\":${top_con[i].tx_count},\"logs\":${top_con[i].logs}}")
+    }
+    j.push("]}}")
+    j
+}
+
+/// Writes `<live_dir>/feed.json` atomically (temp file + rename via write_atomic).
+pub fn live_write_feed(live_dir: str, feed_json: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(live_dir) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let path: str = std.path.join(live_dir, "feed.json")
+    let bytes: [u8] = feed_json
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// Deep analysis (full Monocyte block pipeline, in-process)
+// -----------------------------------------------------------------------------
+
+pub fn live_deep_from_parts(
+    matched: u64,
+    total: u64,
+    steps: u64,
+    gas_used: u64,
+    par: ParallelSummary,
+    pages: monocyte.PageReport,
+) -> LiveDeep {
+    let critical_path: u64 = par.critical_path
+    let waves: u64 = if par.ran { par.wave_counts.len() } else { 0u64 }
+    let parallelism_x100: u64 = if critical_path > 0u64 {
+        (total * 100u64) / critical_path
+    } else {
+        0u64
+    }
+    let page_gas: u64 = pages.total_storage_gas
+    let page_gas_pct_x10: u64 = if gas_used > 0u64 {
+        (page_gas * 1000u64) / gas_used
+    } else {
+        0u64
+    }
+    LiveDeep {
+        matched,
+        total,
+        steps,
+        gas_used,
+        conflicts: par.conflicts,
+        reexecutions: par.reexecutions,
+        critical_path,
+        waves,
+        parallelism_x100,
+        pages: pages.page_count,
+        page_gas,
+        page_gas_pct_x10,
+        serial_equivalent: par.serial_equivalent,
+    }
+}
+
+/// Replays every non-system tx in a fetched block (tracing), aggregates storage
+/// pages, runs the optimistic parallel analyzer and summarizes for the feed.
+pub fn live_deep_analyze(data: BlockReplayData) -> LiveDeep {
+    let replay_spec: monocyte.SpecId = replay_spec_for_header(data.block.timestamp)
+    let base_state: monocyte.WorldState = monocyte.WorldState.new()
+    let earlier_writes: Set<monocyte.AccessKey> = Set.new<monocyte.AccessKey>()
+    let txs_vec: Vec<monocyte.TxEnv> = Vec.new<monocyte.TxEnv>()
+    let page_reports: Vec<monocyte.PageReport> = Vec.new<monocyte.PageReport>()
+
+    let analyzed: u64 = 0u64
+    let matched: u64 = 0u64
+    let replay_gas_used: u64 = 0u64
+    let replay_steps: u64 = 0u64
+
+    for ti in 0..data.txs.len() {
+        if is_system_tx(data.txs[ti].tx) {
+            continue
+        }
+        analyzed += 1u64
+        let snap: PrestateSnapshot = snapshot_prestate(data.txs[ti].state)
+        let _ms: BaseMergeStats = apply_prestate_snapshot(mut base_state, snap, earlier_writes)
+
+        let blk_copy: monocyte.BlockEnv = block_copy_block(data.block)
+        let st_copy: monocyte.WorldState = data.txs[ti].state.deep_copy()
+        let evm: monocyte.Evm = monocyte.Evm.with_env(replay_spec, move blk_copy, move st_copy)
+        evm.trace_enabled = true
+        let rec: monocyte.RecordingResult = evm.transact_recording(block_copy_tx(data.txs[ti].tx), false)
+
+        for wi in 0..rec.access.writes.len() {
+            let _ins = earlier_writes.insert(rec.access.writes[wi])
+        }
+
+        let page_rep: monocyte.PageReport = monocyte.analyze_pages_from_result(replay_spec, rec.result)
+        page_reports.push(move page_rep)
+
+        let logs_match: bool = logs_equal(rec.result.logs, data.txs[ti].receipt_logs)
+        let tx_invalid: bool = rec.result.tx_invalid
+        let gas_tx: u64 = rec.result.gas_used
+        let steps_tx: u64 = rec.result.trace.len()
+        let replayed_ok: bool = match rec.result.outcome {
+            .Success { .. } => true,
+            _ => false,
+        }
+        let status_match: bool = replayed_ok == data.txs[ti].receipt_status_ok && !tx_invalid
+        if status_match && logs_match {
+            matched += 1u64
+        }
+        replay_gas_used += gas_tx
+        replay_steps += steps_tx
+        txs_vec.push(block_copy_tx(data.txs[ti].tx))
+    }
+
+    let pages: monocyte.PageReport = merge_page_reports(page_reports)
+    let par: ParallelSummary = if txs_vec.len() > 0u64 {
+        let rep: monocyte.ParallelReport = monocyte.analyze_parallel(
+            replay_spec,
+            block_copy_block(data.block),
+            base_state,
+            txs_vec,
+        )
+        summarize_parallel(rep)
+    } else {
+        empty_parallel_summary()
+    }
+    live_deep_from_parts(matched, analyzed, replay_steps, replay_gas_used, par, pages)
+}
+
+pub fn live_run_deep(rpc_url: str, block_number: u64) -> LiveDeepAttempt needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t0: u64 = std.perf.now_ns()
+    let data: BlockReplayData = fetch_block_replay_batched("${block_number}", rpc_url) catch {
+        RpcError { message } => {
+            let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+            return LiveDeepAttempt { deep: .None, error: message, elapsed_ms }
+        }
+    }
+    let d: LiveDeep = live_deep_analyze(data)
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    LiveDeepAttempt { deep: .Some(d), error: "", elapsed_ms }
+}
+
+// -----------------------------------------------------------------------------
+// Batched RPC fetchers
+// -----------------------------------------------------------------------------
+
+priv fn live_tx_count_raw(block_v: std.json.Value) -> u64 {
+    let txs_v: std.json.Value = block_v.get("transactions") ?? std.json.Value.Null
+    if txs_v.is_array() { txs_v.len() } else { 0u64 }
+}
+
+/// True when the receipts result is consistent with the block (count matches,
+/// first receipt's blockNumber/blockHash match). Empty blocks accept [] or null.
+pub fn live_receipts_match(block_v: std.json.Value, receipts_v: std.json.Value, number: u64) -> bool {
+    let n_txs: u64 = live_tx_count_raw(block_v)
+    if n_txs == 0u64 {
+        if receipts_v.is_null() {
+            return true
+        }
+        if receipts_v.is_array() {
+            return receipts_v.len() == 0u64
+        }
+        return false
+    }
+    if !receipts_v.is_array() {
+        return false
+    }
+    if receipts_v.len() != n_txs {
+        return false
+    }
+    let r0: std.json.Value = receipts_v.at(0) ?? std.json.Value.Null
+    let bn_hex: str = lj_str(r0, "blockNumber")
+    if bn_hex != "" && rpc_hex_to_u64(bn_hex) != number {
+        return false
+    }
+    let bh: str = lj_str(r0, "blockHash")
+    let bhash: str = lj_str(block_v, "hash")
+    if bh != "" && bhash != "" {
+        if rpc_ascii_lower(bh) != rpc_ascii_lower(bhash) {
+            return false
+        }
+    }
+    true
+}
+
+/// One HTTP request with 2 RPC calls: latest block (full txs) + latest receipts.
+/// Falls back to an exact by-number fetch when the batch items disagree
+/// (block hash / receipt count mismatch across a block boundary).
+pub fn live_fetch_latest(ctx: RpcContext) -> Option<LiveLatest> needs { std.sys.Fs, std.sys.Process } {
+    let body: str = "[${rpc_batch_item(1u64, "eth_getBlockByNumber", rpc_params_1_bool("latest", true))},${rpc_batch_item(2u64, "eth_getBlockReceipts", rpc_params_1("latest"))}]"
+    let att: RpcBatchAttempt = rpc_call_batch(ctx, body)
+    if !att.ok {
+        return .None
+    }
+    let blk_item: RpcItem = rpc_batch_get(att.result, 1u64)
+    let rc_item: RpcItem = rpc_batch_get(att.result, 2u64)
+    if !blk_item.ok || !rc_item.ok || !blk_item.result.is_object() {
+        return .None
+    }
+    let head: u64 = rpc_hex_to_u64(lj_str(blk_item.result, "number"))
+    if head == 0u64 {
+        return .None
+    }
+    if live_receipts_match(blk_item.result, rc_item.result, head) {
+        return .Some(LiveLatest {
+            head,
+            latest: LiveRawBlock {
+                block: blk_item.result,
+                receipts: rc_item.result,
+                endpoint: att.endpoint.clone(),
+            },
+        })
+    }
+    match live_fetch_exact(ctx, head) {
+        .Some(raw) => .Some(LiveLatest { head, latest: raw }),
+        .None => .None,
+    }
+}
+
+/// Exact by-number block (full txs) + receipts in one batch HTTP request.
+pub fn live_fetch_exact(ctx: RpcContext, number: u64) -> Option<LiveRawBlock> needs { std.sys.Fs, std.sys.Process } {
+    let hex: str = blood_u256.U256.from_u64(number).to_hex()
+    let body: str = "[${rpc_batch_item(1u64, "eth_getBlockByNumber", rpc_params_1_bool(hex, true))},${rpc_batch_item(2u64, "eth_getBlockReceipts", rpc_params_1(hex))}]"
+    let att: RpcBatchAttempt = rpc_call_batch(ctx, body)
+    if !att.ok {
+        return .None
+    }
+    let blk_item: RpcItem = rpc_batch_get(att.result, 1u64)
+    let rc_item: RpcItem = rpc_batch_get(att.result, 2u64)
+    if !blk_item.ok || !rc_item.ok || !blk_item.result.is_object() {
+        return .None
+    }
+    if rpc_hex_to_u64(lj_str(blk_item.result, "number")) != number {
+        return .None
+    }
+    if !live_receipts_match(blk_item.result, rc_item.result, number) {
+        return .None
+    }
+    .Some(LiveRawBlock {
+        block: blk_item.result,
+        receipts: rc_item.result,
+        endpoint: att.endpoint.clone(),
+    })
+}
+
+/// Fetches `count` consecutive blocks (full txs + receipts) in one batch HTTP
+/// request (2 RPC calls per block; callers keep count <= 10 so <= 20 calls).
+pub fn live_fetch_many(ctx: RpcContext, start: u64, count: u64) -> Option<Vec<LiveRawBlock>> needs { std.sys.Fs, std.sys.Process } {
+    if count == 0u64 || count > 10u64 {
+        return .None
+    }
+    let body: str = "["
+    for i in 0..count {
+        let n: u64 = start + i
+        let hex: str = blood_u256.U256.from_u64(n).to_hex()
+        if i > 0u64 {
+            body.push(",")
+        }
+        body.push(rpc_batch_item(2u64 * i + 1u64, "eth_getBlockByNumber", rpc_params_1_bool(hex, true)))
+        body.push(",")
+        body.push(rpc_batch_item(2u64 * i + 2u64, "eth_getBlockReceipts", rpc_params_1(hex)))
+    }
+    body.push("]")
+    let att: RpcBatchAttempt = rpc_call_batch(ctx, body)
+    if !att.ok {
+        return .None
+    }
+    let out: Vec<LiveRawBlock> = Vec.with_capacity<LiveRawBlock>(count)
+    for i in 0..count {
+        let n: u64 = start + i
+        let blk_item: RpcItem = rpc_batch_get(att.result, 2u64 * i + 1u64)
+        let rc_item: RpcItem = rpc_batch_get(att.result, 2u64 * i + 2u64)
+        if !blk_item.ok || !rc_item.ok || !blk_item.result.is_object() {
+            return .None
+        }
+        if rpc_hex_to_u64(lj_str(blk_item.result, "number")) != n {
+            return .None
+        }
+        if !live_receipts_match(blk_item.result, rc_item.result, n) {
+            return .None
+        }
+        out.push(LiveRawBlock {
+            block: blk_item.result,
+            receipts: rc_item.result,
+            endpoint: att.endpoint.clone(),
+        })
+    }
+    .Some(out)
+}
+
+// -----------------------------------------------------------------------------
+// CLI: `cyte live`
+// -----------------------------------------------------------------------------
+
+priv fn live_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: cyte live [--rpc URL] [--interval MS] [--out DIR] [--deep-every K] [--max-blocks N] [--once] [--json] [--quiet]")
+}
+
+/// Default live dir: `<dashboard>/data/live` resolved like `cyte serve`, with a
+/// final fallback to `<exeDir>/../monocyte/dashboard/data/live`.
+pub fn live_default_out(exe_path: str) -> str needs { std.sys.Fs } {
+    match serve_resolve_dir("", exe_path) {
+        .Some(d) => std.path.join(std.path.join(d, "data"), "live"),
+        .None => {
+            if serve_parent_dir(exe_path) is .Some(exe_dir) {
+                if serve_parent_dir(exe_dir) is .Some(base_dir) {
+                    return std.path.join(std.path.join(std.path.join(std.path.join(base_dir, "monocyte"), "dashboard"), "data"), "live")
+                }
+            }
+            "dashboard/data/live"
+        },
+    }
+}
+
+pub fn cmd_live(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rpc_url: str = ""
+    let interval_ms: u64 = LIVE_DEFAULT_INTERVAL_MS
+    let out_arg: str = ""
+    let deep_every: u64 = LIVE_DEFAULT_DEEP_EVERY
+    let max_blocks: u64 = LIVE_DEFAULT_MAX_BLOCKS
+    let once: bool = false
+    let json_out: bool = false
+    let quiet: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rpc" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte live: missing value for --rpc")
+                return 2u8
+            }
+            rpc_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--interval" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte live: missing value for --interval")
+                return 2u8
+            }
+            let v: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte live: invalid --interval '${args[i + 1u64]}'")
+                    return 2u8
+                }
+            }
+            if v < 10u64 {
+                std.sys.Stdio.eprintln("cyte live: --interval must be >= 10 ms")
+                return 2u8
+            }
+            interval_ms = v
+            i += 2u64
+        } else if arg == "--out" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte live: missing value for --out")
+                return 2u8
+            }
+            out_arg = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--deep-every" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte live: missing value for --deep-every")
+                return 2u8
+            }
+            let v: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte live: invalid --deep-every '${args[i + 1u64]}'")
+                    return 2u8
+                }
+            }
+            deep_every = v
+            i += 2u64
+        } else if arg == "--max-blocks" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte live: missing value for --max-blocks")
+                return 2u8
+            }
+            let v: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte live: invalid --max-blocks '${args[i + 1u64]}'")
+                    return 2u8
+                }
+            }
+            if v == 0u64 || v > 200u64 {
+                std.sys.Stdio.eprintln("cyte live: --max-blocks must be in 1..=200")
+                return 2u8
+            }
+            max_blocks = v
+            i += 2u64
+        } else if arg == "--once" {
+            once = true
+            i += 1u64
+        } else if arg == "--json" {
+            json_out = true
+            i += 1u64
+        } else if arg == "--quiet" {
+            quiet = true
+            i += 1u64
+        } else if arg == "--help" || arg == "-h" {
+            live_usage()
+            return 0u8
+        } else {
+            std.sys.Stdio.eprintln("cyte live: unknown flag '${arg}'")
+            live_usage()
+            return 2u8
+        }
+    }
+
+    let exe_path: str = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => "cyte.exe"
+    }
+    let out_dir: str = if out_arg != "" {
+        out_arg.clone()
+    } else {
+        live_default_out(exe_path)
+    }
+
+    let ctx: RpcContext = RpcContext.new(rpc_url)
+    if once {
+        ctx.timeout_s = 15u64
+    } else {
+        // Poll batches are small; fail fast so a hung/throttled endpoint cannot
+        // stall the feed for long before endpoint fallback kicks in.
+        ctx.timeout_s = 3u64
+        ctx.total_timeout_s = 4u64
+    }
+    let rpc_label: str = if rpc_url != "" { rpc_url.clone() } else { ctx.endpoints[0].clone() }
+
+    if once {
+        match live_fetch_latest(ctx) {
+            .Some(latest) => {
+                let blk: LiveBlock = live_parse_block(latest.latest.block, latest.latest.receipts, live_now_ms())
+                let now_ms: u64 = live_now_ms()
+                let bj: str = live_block_json(blk)
+                if out_arg != "" {
+                    let ring: Vec<LiveBlock> = Vec.new<LiveBlock>()
+                    ring.push(move blk)
+                    let feed: str = live_format_feed(ring, rpc_label, now_ms)
+                    if !live_write_feed(out_dir, feed) {
+                        std.sys.Stdio.eprintln("cyte live: cannot write feed to ${out_dir}")
+                    }
+                }
+                block_write_line(bj)
+                0u8
+            },
+            .None => {
+                std.sys.Stdio.eprintln("cyte live: failed to fetch latest block from RPC")
+                1u8
+            },
+        }
+    } else {
+        if !quiet {
+            std.sys.Stdio.eprintln("cyte live · rpc=${rpc_label} · interval=${interval_ms}ms · out=${out_dir} · deep-every=${deep_every} · max-blocks=${max_blocks}")
+        }
+        let blocks: Vec<LiveBlock> = Vec.new<LiveBlock>()
+        let has_last: bool = false
+        let last_ingested: u64 = 0u64
+        let head: u64 = 0u64
+        let fails: u64 = 0u64
+        let feed_fail_logged: bool = false
+        let skip_deep: bool = false
+        while true {
+            let t_iter: u64 = std.perf.now_ns()
+            let poll_ok: bool = false
+            let poll_head: u64 = 0u64
+            let poll_blocks: Vec<LiveRawBlock> = Vec.new<LiveRawBlock>()
+            let fallback_used: bool = false
+            match live_fetch_latest(ctx) {
+                .Some(latest) => {
+                    let raw: LiveRawBlock = latest.latest
+                    let ep_used: str = raw.endpoint.clone()
+                    poll_ok = true
+                    poll_head = latest.head
+                    poll_blocks.push(move raw)
+                    if ep_used != "" && ctx.endpoints[0] != ep_used {
+                        fallback_used = true
+                    }
+                },
+                .None => {},
+            }
+            if !poll_ok {
+                fails += 1u64
+                let backoff_ms: u64 = if fails >= 4u64 {
+                    3000u64
+                } else if fails == 3u64 {
+                    1500u64
+                } else if fails == 2u64 {
+                    750u64
+                } else {
+                    350u64
+                }
+                if !quiet && (fails == 1u64 || (fails % 10u64) == 0u64) {
+                    std.sys.Stdio.eprintln("cyte live: RPC poll failed (attempt ${fails}), backing off ${backoff_ms} ms")
+                }
+                live_sleep_ms(backoff_ms)
+            } else {
+                fails = 0u64
+                head = poll_head
+                let ingested_now: u64 = 0u64
+                if !has_last {
+                    if poll_blocks.len() > 0u64 {
+                        let lb: LiveBlock = live_parse_block(poll_blocks[0].block, poll_blocks[0].receipts, live_now_ms())
+                        let num: u64 = lb.number
+                        if !quiet {
+                            if json_out {
+                                block_write_line(live_block_json(lb))
+                            } else {
+                                block_write_line(live_tape_line(lb))
+                            }
+                        }
+                        live_ring_push(mut blocks, move lb, max_blocks)
+                        last_ingested = num
+                        has_last = true
+                        ingested_now += 1u64
+                    }
+                } else {
+                    let skip_old: bool = head > last_ingested && (head - last_ingested) >= max_blocks
+                    if skip_old {
+                        last_ingested = head - max_blocks
+                    }
+                    if head > last_ingested {
+                        let gap_ok: bool = true
+                        while last_ingested + 1u64 < head && gap_ok {
+                            let remain_missing: u64 = head - last_ingested - 1u64
+                            let bn: u64 = if remain_missing > 10u64 { 10u64 } else { remain_missing }
+                            let start: u64 = last_ingested + 1u64
+                            match live_fetch_many(ctx, start, bn) {
+                                .Some(list) => {
+                                    let t_batch_ms: u64 = live_now_ms()
+                                    for bi in 0..list.len() {
+                                        let lb: LiveBlock = live_parse_block(list[bi].block, list[bi].receipts, t_batch_ms)
+                                        let num: u64 = lb.number
+                                        if !quiet {
+                                            if json_out {
+                                                block_write_line(live_block_json(lb))
+                                            } else {
+                                                block_write_line(live_tape_line(lb))
+                                            }
+                                        }
+                                        live_ring_push(mut blocks, move lb, max_blocks)
+                                        last_ingested = num
+                                        ingested_now += 1u64
+                                    }
+                                },
+                                .None => {
+                                    gap_ok = false
+                                    if !quiet {
+                                        std.sys.Stdio.eprintln("cyte live: catch-up batch failed at #${start} (will retry)")
+                                    }
+                                },
+                            }
+                        }
+                        if gap_ok && head > last_ingested {
+                            let lb: LiveBlock = live_parse_block(poll_blocks[0].block, poll_blocks[0].receipts, live_now_ms())
+                            let num: u64 = lb.number
+                            if !quiet {
+                                if json_out {
+                                    block_write_line(live_block_json(lb))
+                                } else {
+                                    block_write_line(live_tape_line(lb))
+                                }
+                            }
+                            live_ring_push(mut blocks, move lb, max_blocks)
+                            last_ingested = num
+                            ingested_now += 1u64
+                        }
+                    } else if head < last_ingested {
+                        last_ingested = head
+                    }
+                }
+
+                if ingested_now > 0u64 {
+                    let feed: str = live_format_feed(blocks, rpc_label, live_now_ms())
+                    if !live_write_feed(out_dir, feed) {
+                        if !quiet && !feed_fail_logged {
+                            std.sys.Stdio.eprintln("cyte live: cannot write feed to ${out_dir}")
+                            feed_fail_logged = true
+                        }
+                    } else {
+                        feed_fail_logged = false
+                    }
+                }
+
+                // Deep analysis: at most one per iteration, only when caught up and
+                // the poll path was fast (no fallback, < 1.5 s), and never on
+                // consecutive iterations so ingest is never starved.
+                let work_ms: u64 = (std.perf.now_ns() - t_iter) / 1_000_000u64
+                let deep_ran: bool = false
+                if deep_every > 0u64 && !skip_deep && !fallback_used && work_ms < 1500u64 && ingested_now > 0u64 && head == last_ingested {
+                    match live_find_deep_candidate(blocks, deep_every) {
+                        .Some(idx) => {
+                            deep_ran = true
+                            let num: u64 = blocks[idx].number
+                            let att: LiveDeepAttempt = live_run_deep(rpc_url, num)
+                            let err_msg: str = att.error.clone()
+                            let deep_ms: u64 = att.elapsed_ms
+                            match att.deep {
+                                .Some(d) => {
+                                    if !quiet && !json_out {
+                                        block_write_line(live_deep_line(num, d, deep_ms))
+                                    }
+                                    blocks[idx].deep = .Some(d)
+                                },
+                                .None => {
+                                    blocks[idx].deep_error = err_msg.clone()
+                                    if !quiet {
+                                        std.sys.Stdio.eprintln("cyte live: deep #${num} failed: ${err_msg}")
+                                    }
+                                },
+                            }
+                            let feed2: str = live_format_feed(blocks, rpc_label, live_now_ms())
+                            if !live_write_feed(out_dir, feed2) {
+                                if !quiet && !feed_fail_logged {
+                                    std.sys.Stdio.eprintln("cyte live: cannot write feed to ${out_dir}")
+                                    feed_fail_logged = true
+                                }
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+                if deep_ran {
+                    skip_deep = true
+                } else {
+                    skip_deep = false
+                }
+            }
+            let elapsed_ms: u64 = (std.perf.now_ns() - t_iter) / 1_000_000u64
+            if elapsed_ms < interval_ms {
+                live_sleep_ms(interval_ms - elapsed_ms)
+            }
+        }
+        0u8
+    }
+}

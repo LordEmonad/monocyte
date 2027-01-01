@@ -1,0 +1,710 @@
+namespace monocyte
+
+// =============================================================================
+// Monocyte — storage-page heat map + gas-by-page analyzer tests
+//
+// All tests run bytecode through `Evm.execute_frame` with `trace_enabled = true`
+// under `SpecId.MonadTen` (or `Cancun` where comparing schedules) and check the
+// `PageReport` produced by `analyze_pages` / `analyze_pages_from_result`.
+// =============================================================================
+
+/// Executes `code` at address 0x42 as a raw frame (no 21,000 intrinsic gas) with tracing on.
+priv fn mpp_exec(spec: SpecId, code: [u8], gas_limit: u64) -> ExecutionResult {
+    let evm: Evm = Evm.new(spec)
+    evm.trace_enabled = true
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let code_vec: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    code_vec.push_bytes(code)
+    let jd: Vec<u8> = analyze_jumpdests(code)
+    let frame: CallFrame = CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: Vec.new<u8>(),
+        code: move code_vec,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<B256>(),
+        gas_limit,
+        is_static: false,
+        depth: 0,
+    }
+    evm.execute_frame(move frame)
+}
+
+/// Executes `caller_code` at address 0x42 with an extra contract at `callee` (traced).
+priv fn mpp_exec_two(
+    spec: SpecId,
+    caller_code: [u8],
+    callee: Address,
+    callee_code: [u8],
+    gas_limit: u64,
+) -> ExecutionResult {
+    let evm: Evm = Evm.new(spec)
+    evm.trace_enabled = true
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.ZERO, 0, caller_code)
+    evm.state.set_account(callee, blood_u256.ZERO, 0, callee_code)
+    let code_vec: Vec<u8> = Vec.with_capacity<u8>(caller_code.len())
+    code_vec.push_bytes(caller_code)
+    let jd: Vec<u8> = analyze_jumpdests(caller_code)
+    let frame: CallFrame = CallFrame {
+        address: target,
+        caller: sender,
+        code_address: target,
+        origin: sender,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: Vec.new<u8>(),
+        code: move code_vec,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<B256>(),
+        gas_limit,
+        is_static: false,
+        depth: 0,
+    }
+    evm.execute_frame(move frame)
+}
+
+// =============================================================================
+// 1. SLOAD same page
+// =============================================================================
+
+test "monad_pages_sload_same_page" {
+    // PUSH1 0 SLOAD POP PUSH1 1 SLOAD POP PUSH1 200 SLOAD POP
+    // Slots 0 and 1 share page 0; slot 200 is page 1.
+    let code: Vec<u8> = hex_decode("600054506001545060c85450")?
+    let res: ExecutionResult = mpp_exec(SpecId.MonadTen, code, 100_000)
+    assert res.gas_used == 16_315
+    let rep: PageReport = analyze_pages_from_result(SpecId.MonadTen, res)
+    assert rep.page_count == 2
+    assert rep.total_storage_gas == 16_300
+    assert rep.total_gas_used == 16_315
+    // Sorted by gas desc: page 0 (8,100 + 100 = 8,200) before page 1 (8,100).
+    assert rep.pages[0].address == Address.from_u64(0x42)
+    assert rep.pages[0].page == blood_u256.ZERO
+    assert rep.pages[0].reads == 2
+    assert rep.pages[0].writes == 0
+    assert rep.pages[0].gas_spent == 8_200
+    assert rep.pages[0].cold_loads == 1
+    assert rep.pages[1].page == blood_u256.ONE
+    assert rep.pages[1].reads == 1
+    assert rep.pages[1].gas_spent == 8_100
+    assert rep.pages[1].cold_loads == 1
+}
+
+test "monad_pages_analyze_pages_direct_matches_result" {
+    // Same bytecode, analyzed directly from trace + final gas remaining.
+    // Step gas deltas (start-of-step `gas_remaining` minus next step's):
+    //   SLOAD slot 0 = 8,100 (cold page 0), SLOAD slot 1 = 100 (warm page 0),
+    //   SLOAD slot 200 = 8,100 (cold page 1) → storage gas 16,300; non-storage
+    //   PUSH/POP steps make up the remaining 15 gas (total 16,315).
+    let code: Vec<u8> = hex_decode("600054506001545060c85450")?
+    let res: ExecutionResult = mpp_exec(SpecId.MonadTen, code, 100_000)
+    assert res.gas_remaining == 83_685
+    let rep: PageReport = analyze_pages(SpecId.MonadTen, res.trace.view_of(), res.gas_remaining)
+    assert rep.page_count == 2
+    assert rep.total_storage_gas == 16_300
+    // First traced step starts at gas_limit 100,000; 100,000 - 83,685 = 16,315.
+    assert rep.total_gas_used == 16_315
+    assert rep.pages[0].gas_spent == 8_200
+    assert rep.pages[1].gas_spent == 8_100
+}
+
+// =============================================================================
+// 2. SSTORE page model
+// =============================================================================
+
+test "monad_pages_sstore_page_model" {
+    // PUSH1 1 PUSH1 0 SSTORE PUSH1 2 PUSH1 1 SSTORE
+    // MIP-8: first fresh slot 0 on cold page 0 = 27,900 (100 + 8,000 + 2,800 + 17,000);
+    //        fresh slot 1 on the warm, written page 0 = 17,100 (100 + 17,000).
+    let code: Vec<u8> = hex_decode("60016000556002600155")?
+    let res: ExecutionResult = mpp_exec(SpecId.MonadTen, code, 100_000)
+    assert res.gas_used == 45_012
+    let rep: PageReport = analyze_pages_from_result(SpecId.MonadTen, res)
+    assert rep.page_count == 1
+    assert rep.total_storage_gas == 45_000
+    assert rep.total_gas_used == 45_012
+    assert rep.pages.len() == 1
+    assert rep.pages[0].address == Address.from_u64(0x42)
+    assert rep.pages[0].page == blood_u256.ZERO
+    assert rep.pages[0].reads == 0
+    assert rep.pages[0].writes == 2
+    assert rep.pages[0].gas_spent == 45_000
+    // Only the first SSTORE (27,900) contains the 8,000 page load; 17,100 is warm.
+    assert rep.pages[0].cold_loads == 1
+}
+
+// =============================================================================
+// 3. Mixed SLOAD + SSTORE on one page
+// =============================================================================
+
+test "monad_pages_mixed_sload_sstore_same_page" {
+    // PUSH1 0 SLOAD POP PUSH1 1 PUSH1 1 SSTORE
+    // SLOAD slot 0 cold page 0: 8,100; SSTORE fresh slot 1 on now-warm page: 19,900
+    // (100 base + 2,800 page write + 17,000 growth) → 28,000 storage gas (+ 11 PUSH/POP).
+    let code: Vec<u8> = hex_decode("600054506001600155")?
+    let res: ExecutionResult = mpp_exec(SpecId.MonadTen, code, 100_000)
+    assert res.gas_used == 28_011
+    let rep: PageReport = analyze_pages_from_result(SpecId.MonadTen, res)
+    assert rep.page_count == 1
+    assert rep.total_storage_gas == 28_000
+    assert rep.total_gas_used == 28_011
+    assert rep.pages[0].page == blood_u256.ZERO
+    assert rep.pages[0].reads == 1
+    assert rep.pages[0].writes == 1
+    assert rep.pages[0].gas_spent == 28_000
+    // The page load was paid by the SLOAD; the 19,900 SSTORE is warm (no page load).
+    assert rep.pages[0].cold_loads == 1
+}
+
+// =============================================================================
+// 4. Page boundary (slot 127 vs 128)
+// =============================================================================
+
+test "monad_pages_page_boundary_127_128" {
+    // PUSH1 127 SLOAD POP PUSH1 128 SLOAD POP
+    let code: Vec<u8> = hex_decode("607f545060805450")?
+    let res: ExecutionResult = mpp_exec(SpecId.MonadTen, code, 100_000)
+    assert res.gas_used == 16_210
+    let rep: PageReport = analyze_pages_from_result(SpecId.MonadTen, res)
+    assert rep.page_count == 2
+    assert rep.total_storage_gas == 16_200
+    // Both pages spent 8,100 (cold); tie breaks by page index ascending → page 0 then page 1.
+    assert rep.pages[0].page == blood_u256.ZERO
+    assert rep.pages[0].reads == 1
+    assert rep.pages[0].gas_spent == 8_100
+    assert rep.pages[0].cold_loads == 1
+    assert rep.pages[1].page == blood_u256.ONE
+    assert rep.pages[1].reads == 1
+    assert rep.pages[1].gas_spent == 8_100
+    assert rep.pages[1].cold_loads == 1
+}
+
+// =============================================================================
+// 5. Multiple addresses (CALL storage context + DELEGATECALL shared context)
+// =============================================================================
+
+test "monad_pages_call_attributes_callee_address" {
+    // Caller 0x42: PUSH1 0 SLOAD POP; CALL(gas=0xffff, to=0x99, value=0, 0/0/0/0); STOP
+    //   "60005450" + PUSH1 0 ×5 ("6000"×5) + PUSH1 0x99 ("6099") + PUSH2 0xffff ("61ffff") + CALL ("f1") + STOP ("00")
+    // Callee 0x99: PUSH1 0 SLOAD POP STOP  => "6000545000"
+    let caller_code: Vec<u8> = hex_decode("6000545060006000600060006000609961fffff100")?
+    let callee_code: Vec<u8> = hex_decode("6000545000")?
+    let callee: Address = Address.from_u64(0x99)
+    let res: ExecutionResult = mpp_exec_two(SpecId.MonadTen, caller_code, callee, callee_code, 200_000)
+    // Verify TraceStep.address directly: exactly one SLOAD step carries the callee's address.
+    let caller_sloads: u64 = 0
+    let callee_sloads: u64 = 0
+    for i in 0..res.trace.len() {
+        if res.trace[i].opcode == 0x54u8 {
+            if res.trace[i].address == Address.from_u64(0x42) {
+                caller_sloads += 1
+            }
+            if res.trace[i].address == callee {
+                callee_sloads += 1
+            }
+        }
+    }
+    assert caller_sloads == 1
+    assert callee_sloads == 1
+    let rep: PageReport = analyze_pages_from_result(SpecId.MonadTen, res)
+    assert rep.page_count == 2
+    assert rep.total_storage_gas == 16_200
+    // Tie on gas (8,100 each) → address ascending: 0x42 (caller) before 0x99 (callee).
+    assert rep.pages[0].address == Address.from_u64(0x42)
+    assert rep.pages[0].page == blood_u256.ZERO
+    assert rep.pages[0].reads == 1
+    assert rep.pages[0].gas_spent == 8_100
+    assert rep.pages[1].address == callee
+    assert rep.pages[1].page == blood_u256.ZERO
+    assert rep.pages[1].reads == 1
+    assert rep.pages[1].gas_spent == 8_100
+    assert rep.pages[1].cold_loads == 1
+}
+
+test "monad_pages_delegatecall_uses_caller_storage_context" {
+    // Caller 0x42: SLOAD slot 0, then DELEGATECALL to 0x99 whose code SLOADs slot 1.
+    // Because DELEGATECALL runs in the caller's storage context (`frame.address == 0x42`),
+    // both SLOADs are attributed to 0x42 / page 0; slot 1 is warm (100) after slot 0
+    // loaded the page (8,100). No page exists under 0x99.
+    let caller_code: Vec<u8> = hex_decode("600054506000600060006000609961fffff400")?
+    let callee_code: Vec<u8> = hex_decode("6001545000")?
+    let callee: Address = Address.from_u64(0x99)
+    let res: ExecutionResult = mpp_exec_two(SpecId.MonadTen, caller_code, callee, callee_code, 200_000)
+    let rep: PageReport = analyze_pages_from_result(SpecId.MonadTen, res)
+    assert rep.page_count == 1
+    assert rep.total_storage_gas == 8_200
+    assert rep.pages[0].address == Address.from_u64(0x42)
+    assert rep.pages[0].page == blood_u256.ZERO
+    assert rep.pages[0].reads == 2
+    assert rep.pages[0].gas_spent == 8_200
+    assert rep.pages[0].cold_loads == 1
+}
+
+// =============================================================================
+// 6. Empty trace / no storage ops
+// =============================================================================
+
+test "monad_pages_empty_trace_and_no_storage_ops" {
+    // Empty trace slice → empty report.
+    let empty: Vec<TraceStep> = Vec.new<TraceStep>()
+    let rep0: PageReport = analyze_pages(SpecId.MonadTen, empty.view_of(), 50_000)
+    assert rep0.page_count == 0
+    assert rep0.pages.len() == 0
+    assert rep0.total_storage_gas == 0
+    assert rep0.total_gas_used == 0
+    // Empty code → empty trace from a real execution.
+    let res_empty: ExecutionResult = mpp_exec(SpecId.MonadTen, [], 50_000)
+    let rep_empty: PageReport = analyze_pages_from_result(SpecId.MonadTen, res_empty)
+    assert rep_empty.page_count == 0
+    assert rep_empty.pages.len() == 0
+    assert rep_empty.total_storage_gas == 0
+    assert rep_empty.total_gas_used == 0
+    // Non-empty trace with no SLOAD/SSTORE: PUSH1 1 PUSH1 2 ADD (9 gas).
+    let code: Vec<u8> = hex_decode("6001600201")?
+    let res: ExecutionResult = mpp_exec(SpecId.MonadTen, code, 50_000)
+    assert res.gas_used == 9
+    assert res.trace.len() == 3
+    let rep: PageReport = analyze_pages_from_result(SpecId.MonadTen, res)
+    assert rep.page_count == 0
+    assert rep.pages.len() == 0
+    assert rep.total_storage_gas == 0
+    assert rep.total_gas_used == 9
+}
+
+// =============================================================================
+// 7. Cancun vs Monad spec differences + cold_loads heuristic
+// =============================================================================
+
+test "monad_pages_spec_differences_cancun_vs_monad" {
+    // PUSH1 0 SLOAD POP PUSH1 1 SLOAD POP
+    // Monad (page-warm): slot 0 cold page 0 = 8,100, slot 1 warm = 100 → page 0 gas 8,200, cold_loads 1.
+    // Cancun (slot-warm): slot 0 cold = 2,100, slot 1 cold = 2,100 → page 0 gas 4,200, cold_loads 2.
+    let code: Vec<u8> = hex_decode("6000545060015450")?
+    let res_m: ExecutionResult = mpp_exec(SpecId.MonadTen, code, 100_000)
+    assert res_m.gas_used == 8_210
+    let rep_m: PageReport = analyze_pages_from_result(SpecId.MonadTen, res_m)
+    assert rep_m.page_count == 1
+    assert rep_m.pages[0].reads == 2
+    assert rep_m.pages[0].gas_spent == 8_200
+    assert rep_m.pages[0].cold_loads == 1
+    assert rep_m.total_storage_gas == 8_200
+
+    let res_c: ExecutionResult = mpp_exec(SpecId.Cancun, code, 100_000)
+    assert res_c.gas_used == 4_210
+    let rep_c: PageReport = analyze_pages_from_result(SpecId.Cancun, res_c)
+    assert rep_c.page_count == 1
+    assert rep_c.pages[0].reads == 2
+    assert rep_c.pages[0].gas_spent == 4_200
+    assert rep_c.pages[0].cold_loads == 2
+    assert rep_c.total_storage_gas == 4_200
+
+    // Single fresh SSTORE: Monad 27,900 (page load 8,000), Cancun 22,100 (20000 + 2,100 cold).
+    let sstore_code: Vec<u8> = hex_decode("6001600055")?
+    let res_sm: ExecutionResult = mpp_exec(SpecId.MonadTen, sstore_code, 100_000)
+    assert res_sm.gas_used == 27_906
+    let rep_sm: PageReport = analyze_pages_from_result(SpecId.MonadTen, res_sm)
+    assert rep_sm.pages[0].writes == 1
+    assert rep_sm.pages[0].gas_spent == 27_900
+    assert rep_sm.pages[0].cold_loads == 1
+    let res_sc: ExecutionResult = mpp_exec(SpecId.Cancun, sstore_code, 100_000)
+    assert res_sc.gas_used == 22_106
+    let rep_sc: PageReport = analyze_pages_from_result(SpecId.Cancun, res_sc)
+    assert rep_sc.pages[0].writes == 1
+    assert rep_sc.pages[0].gas_spent == 22_100
+    assert rep_sc.pages[0].cold_loads == 1
+
+    // Cold-load heuristic table.
+    assert looks_cold_load(SpecId.MonadEight, 0x55u8, 8_200)
+    assert looks_cold_load(SpecId.MonadNine, 0x55u8, 11_000)
+    assert looks_cold_load(SpecId.MonadEight, 0x55u8, 28_100)
+    assert !looks_cold_load(SpecId.MonadNine, 0x55u8, 27_900)
+    assert !looks_cold_load(SpecId.MonadTen, 0x55u8, 28_100)
+    assert looks_cold_load(SpecId.MonadTen, 0x54u8, 8_100)
+    assert !looks_cold_load(SpecId.MonadTen, 0x54u8, 100)
+    assert looks_cold_load(SpecId.Cancun, 0x54u8, 2_100)
+    assert !looks_cold_load(SpecId.Cancun, 0x54u8, 100)
+    assert !looks_cold_load(SpecId.Frontier, 0x54u8, 50)
+    assert !looks_cold_load(SpecId.Constantinople, 0x54u8, 200)
+    assert looks_cold_load(SpecId.MonadTen, 0x55u8, 8_100)
+    assert looks_cold_load(SpecId.MonadTen, 0x55u8, 10_900)
+    assert looks_cold_load(SpecId.MonadTen, 0x55u8, 25_100)
+    assert looks_cold_load(SpecId.MonadTen, 0x55u8, 27_900)
+    assert !looks_cold_load(SpecId.MonadTen, 0x55u8, 100)
+    assert !looks_cold_load(SpecId.MonadTen, 0x55u8, 2_900)
+    assert !looks_cold_load(SpecId.MonadTen, 0x55u8, 17_100)
+    assert !looks_cold_load(SpecId.MonadTen, 0x55u8, 19_900)
+    assert looks_cold_load(SpecId.Cancun, 0x55u8, 2_200)
+    assert looks_cold_load(SpecId.Cancun, 0x55u8, 5_000)
+    assert looks_cold_load(SpecId.Cancun, 0x55u8, 22_100)
+    assert !looks_cold_load(SpecId.Cancun, 0x55u8, 100)
+    assert !looks_cold_load(SpecId.Cancun, 0x55u8, 2_900)
+    assert !looks_cold_load(SpecId.Cancun, 0x55u8, 20_000)
+    assert !looks_cold_load(SpecId.Frontier, 0x55u8, 20_000)
+}
+
+// =============================================================================
+// 8. Ordering + page key helpers
+// =============================================================================
+
+test "monad_pages_sorted_by_gas_desc_with_tiebreaks" {
+    // Page 0 (slots 0,1): 8,100 + 100 = 8,200
+    // Page 1 (slot 128): 8,100
+    // Page 2 (slot 256, SSTORE 1): 27,900
+    // Page 3 (slot 384): 8,100
+    // Expected order: page 2 (27,900), page 0 (8,200), page 1 (8,100), page 3 (8,100).
+    let code: Vec<u8> = hex_decode("6000545060015450608054506001610100556101805450")?
+    let res: ExecutionResult = mpp_exec(SpecId.MonadTen, code, 200_000)
+    assert res.gas_used == 52_326
+    let rep: PageReport = analyze_pages_from_result(SpecId.MonadTen, res)
+    assert rep.page_count == 4
+    assert rep.total_storage_gas == 52_300
+    assert rep.pages.len() == 4
+    assert rep.pages[0].page == blood_u256.U256.from_u64(2)
+    assert rep.pages[0].gas_spent == 27_900
+    assert rep.pages[0].writes == 1
+    assert rep.pages[1].page == blood_u256.ZERO
+    assert rep.pages[1].gas_spent == 8_200
+    assert rep.pages[1].reads == 2
+    assert rep.pages[2].page == blood_u256.ONE
+    assert rep.pages[2].gas_spent == 8_100
+    assert rep.pages[3].page == blood_u256.U256.from_u64(3)
+    assert rep.pages[3].gas_spent == 8_100
+}
+
+test "monad_pages_page_key_helpers" {
+    // slot >> 7 page index across low and high limbs.
+    assert page_of_slot(blood_u256.ZERO) == blood_u256.ZERO
+    assert page_of_slot(blood_u256.U256.from_u64(127)) == blood_u256.ZERO
+    assert page_of_slot(blood_u256.U256.from_u64(128)) == blood_u256.ONE
+    assert page_of_slot(blood_u256.U256.from_u64(255)) == blood_u256.ONE
+    assert page_of_slot(blood_u256.U256.from_u64(256)) == blood_u256.U256.from_u64(2)
+    // 2^128 >> 7 = 2^121 = 2^64 * 2^57.
+    assert page_of_slot(blood_u256.U256.from_limbs(0, 0, 1, 0)) == blood_u256.U256.from_limbs(0, 1u64 << 57, 0, 0)
+    let k: PageKey = PageKey.of(Address.from_u64(0x42), blood_u256.U256.from_u64(200))
+    assert k.address == Address.from_u64(0x42)
+    assert k.page == blood_u256.ONE
+    let k2: PageKey = PageKey.from_page(Address.from_u64(0x42), blood_u256.ONE)
+    assert k2 == k
+}
+
+// =============================================================================
+// 9. Page-packing advice (upper-bound heuristic)
+// =============================================================================
+
+/// Synthetic trace step for advice tests (depth 0, stack depth 0).
+priv fn mpp_step(op: u8, top: Option<blood_u256.U256>, gas_remaining: u64, address: Address) -> TraceStep {
+    TraceStep {
+        pc: 0,
+        opcode: op,
+        gas_remaining,
+        stack_depth: 0,
+        top,
+        mem_size: 0,
+        depth: 0,
+        address,
+    }
+}
+
+priv fn mpp_sload(addr: Address, slot: u64, gas_remaining: u64) -> TraceStep {
+    mpp_step(0x54u8, .Some(blood_u256.U256.from_u64(slot)), gas_remaining, addr)
+}
+
+priv fn mpp_stop(addr: Address, gas_remaining: u64) -> TraceStep {
+    mpp_step(0x00u8, .None, gas_remaining, addr)
+}
+
+test "monad_pages_advice_three_pages_monad_and_cancun" {
+    // Slots 0, 128, 256 → 3 distinct pages → min_pages = 1, surplus = 2.
+    let a: Address = Address.from_u64(0x42)
+    let trace_m: Vec<TraceStep> = Vec.new<TraceStep>()
+    trace_m.push(mpp_sload(a, 0, 100_000))
+    trace_m.push(mpp_sload(a, 128, 91_900))
+    trace_m.push(mpp_sload(a, 256, 83_800))
+    trace_m.push(mpp_stop(a, 75_700))
+    let adv_m: Vec<ContractAdvice> = advise_pages(SpecId.MonadTen, trace_m.view_of())
+    assert adv_m.len() == 1
+    let am: ContractAdvice = adv_m[0].clone()
+    assert am.address == a
+    assert am.distinct_slots == 3
+    assert am.distinct_pages == 3
+    assert am.min_pages == 1
+    assert am.cold_loads == 3
+    assert am.surplus_pages == 2
+    assert am.est_wasted_cold_loads == 2
+    assert am.est_saving_gas == 16_200
+    assert am.storage_gas == 24_300
+
+    // Cancun: cold SLOAD 2,100 each → same page geometry, saving = 2 × 2,100 = 4,200.
+    let trace_c: Vec<TraceStep> = Vec.new<TraceStep>()
+    trace_c.push(mpp_sload(a, 0, 100_000))
+    trace_c.push(mpp_sload(a, 128, 97_900))
+    trace_c.push(mpp_sload(a, 256, 95_800))
+    trace_c.push(mpp_stop(a, 93_700))
+    let adv_c: Vec<ContractAdvice> = advise_pages(SpecId.Cancun, trace_c.view_of())
+    assert adv_c.len() == 1
+    assert adv_c[0].distinct_slots == 3
+    assert adv_c[0].distinct_pages == 3
+    assert adv_c[0].min_pages == 1
+    assert adv_c[0].cold_loads == 3
+    assert adv_c[0].surplus_pages == 2
+    assert adv_c[0].est_wasted_cold_loads == 2
+    assert adv_c[0].est_saving_gas == 4_200
+    assert adv_c[0].storage_gas == 6_300
+}
+
+test "monad_pages_advice_same_page_no_surplus" {
+    // Slots 0, 0 (dup), 1, 2 all on page 0: distinct_slots 3, distinct_pages 1 → surplus 0.
+    let a: Address = Address.from_u64(0x42)
+    let trace: Vec<TraceStep> = Vec.new<TraceStep>()
+    trace.push(mpp_sload(a, 0, 100_000))
+    trace.push(mpp_sload(a, 0, 91_900))
+    trace.push(mpp_sload(a, 1, 91_800))
+    trace.push(mpp_sload(a, 2, 91_700))
+    trace.push(mpp_stop(a, 91_600))
+    let adv: Vec<ContractAdvice> = advise_pages(SpecId.MonadTen, trace.view_of())
+    assert adv.len() == 1
+    let am: ContractAdvice = adv[0].clone()
+    assert am.distinct_slots == 3
+    assert am.distinct_pages == 1
+    assert am.min_pages == 1
+    assert am.cold_loads == 1
+    assert am.surplus_pages == 0
+    assert am.est_wasted_cold_loads == 0
+    assert am.est_saving_gas == 0
+    assert am.storage_gas == 8_400
+
+    // Cancun: 3 cold slot loads on one page → still no surplus pages → saving 0.
+    let trace_c: Vec<TraceStep> = Vec.new<TraceStep>()
+    trace_c.push(mpp_sload(a, 0, 100_000))
+    trace_c.push(mpp_sload(a, 1, 97_900))
+    trace_c.push(mpp_sload(a, 2, 95_800))
+    trace_c.push(mpp_stop(a, 93_700))
+    let adv_c: Vec<ContractAdvice> = advise_pages(SpecId.Cancun, trace_c.view_of())
+    assert adv_c.len() == 1
+    assert adv_c[0].distinct_slots == 3
+    assert adv_c[0].distinct_pages == 1
+    assert adv_c[0].min_pages == 1
+    assert adv_c[0].cold_loads == 3
+    assert adv_c[0].surplus_pages == 0
+    assert adv_c[0].est_wasted_cold_loads == 0
+    assert adv_c[0].est_saving_gas == 0
+    assert adv_c[0].storage_gas == 6_300
+}
+
+test "monad_pages_advice_min_pages_ceil_over_128_slots" {
+    // 130 distinct slots on pages 0 and 1: min_pages = ceil(130/128) = 2 → no surplus.
+    let a: Address = Address.from_u64(0x42)
+    let t130: Vec<TraceStep> = Vec.new<TraceStep>()
+    let gas: u64 = 1_000_000
+    for s in 0..130 {
+        let cost: u64 = if s == 0 || s == 128 { 8_100 } else { 100 }
+        t130.push(mpp_sload(a, s, gas))
+        gas -= cost
+    }
+    t130.push(mpp_stop(a, gas))
+    let a130: Vec<ContractAdvice> = advise_pages(SpecId.MonadTen, t130.view_of())
+    assert a130.len() == 1
+    assert a130[0].distinct_slots == 130
+    assert a130[0].distinct_pages == 2
+    assert a130[0].min_pages == 2
+    assert a130[0].surplus_pages == 0
+    assert a130[0].cold_loads == 2
+    assert a130[0].est_saving_gas == 0
+
+    // 131 distinct slots across pages 0, 1, 2 (slots 0..129 + slot 256):
+    // min_pages = ceil(131/128) = 2, distinct_pages = 3 → surplus 1 → 8,100 Monad.
+    let t131: Vec<TraceStep> = Vec.new<TraceStep>()
+    let gas2: u64 = 1_000_000
+    for s in 0..130 {
+        let cost2: u64 = if s == 0 || s == 128 { 8_100 } else { 100 }
+        t131.push(mpp_sload(a, s, gas2))
+        gas2 -= cost2
+    }
+    t131.push(mpp_sload(a, 256, gas2))
+    gas2 -= 8_100
+    t131.push(mpp_stop(a, gas2))
+    let a131: Vec<ContractAdvice> = advise_pages(SpecId.MonadTen, t131.view_of())
+    assert a131[0].distinct_slots == 131
+    assert a131[0].distinct_pages == 3
+    assert a131[0].min_pages == 2
+    assert a131[0].surplus_pages == 1
+    assert a131[0].cold_loads == 3
+    assert a131[0].est_wasted_cold_loads == 1
+    assert a131[0].est_saving_gas == 8_100
+}
+
+test "monad_pages_advice_mixed_contracts_ordering_and_tiebreak" {
+    // 0x42: 3 slots / 3 pages → save 16,200
+    // 0x55: 2 slots / 2 pages → save 8,100
+    // 0x99: 2 slots / 2 pages → save 8,100 (tie with 0x55 → address ascending)
+    // 0x77: 2 slots / 1 page  → save 0
+    let a42: Address = Address.from_u64(0x42)
+    let a55: Address = Address.from_u64(0x55)
+    let a77: Address = Address.from_u64(0x77)
+    let a99: Address = Address.from_u64(0x99)
+    let trace: Vec<TraceStep> = Vec.new<TraceStep>()
+    let g: u64 = 500_000
+    trace.push(mpp_sload(a77, 0, g))
+    g -= 8_100
+    trace.push(mpp_sload(a77, 1, g))
+    g -= 100
+    trace.push(mpp_sload(a99, 0, g))
+    g -= 8_100
+    trace.push(mpp_sload(a99, 128, g))
+    g -= 8_100
+    trace.push(mpp_sload(a42, 0, g))
+    g -= 8_100
+    trace.push(mpp_sload(a42, 128, g))
+    g -= 8_100
+    trace.push(mpp_sload(a42, 256, g))
+    g -= 8_100
+    trace.push(mpp_sload(a55, 0, g))
+    g -= 8_100
+    trace.push(mpp_sload(a55, 128, g))
+    g -= 8_100
+    trace.push(mpp_stop(a42, g))
+    let adv: Vec<ContractAdvice> = advise_pages(SpecId.MonadTen, trace.view_of())
+    assert adv.len() == 4
+    assert adv[0].address == a42
+    assert adv[0].distinct_slots == 3
+    assert adv[0].distinct_pages == 3
+    assert adv[0].min_pages == 1
+    assert adv[0].cold_loads == 3
+    assert adv[0].surplus_pages == 2
+    assert adv[0].est_wasted_cold_loads == 2
+    assert adv[0].est_saving_gas == 16_200
+    assert adv[0].storage_gas == 24_300
+    assert adv[1].address == a55
+    assert adv[1].distinct_slots == 2
+    assert adv[1].distinct_pages == 2
+    assert adv[1].min_pages == 1
+    assert adv[1].cold_loads == 2
+    assert adv[1].surplus_pages == 1
+    assert adv[1].est_wasted_cold_loads == 1
+    assert adv[1].est_saving_gas == 8_100
+    assert adv[1].storage_gas == 16_200
+    assert adv[2].address == a99
+    assert adv[2].distinct_slots == 2
+    assert adv[2].distinct_pages == 2
+    assert adv[2].min_pages == 1
+    assert adv[2].cold_loads == 2
+    assert adv[2].surplus_pages == 1
+    assert adv[2].est_wasted_cold_loads == 1
+    assert adv[2].est_saving_gas == 8_100
+    assert adv[2].storage_gas == 16_200
+    assert adv[3].address == a77
+    assert adv[3].distinct_slots == 2
+    assert adv[3].distinct_pages == 1
+    assert adv[3].min_pages == 1
+    assert adv[3].cold_loads == 1
+    assert adv[3].surplus_pages == 0
+    assert adv[3].est_wasted_cold_loads == 0
+    assert adv[3].est_saving_gas == 0
+    assert adv[3].storage_gas == 8_200
+}
+
+test "monad_pages_advice_cold_loads_cap" {
+    // 3 pages → surplus 2, but only 1 step looks cold → wasted capped at 1 (8,100).
+    let a: Address = Address.from_u64(0x42)
+    let t1: Vec<TraceStep> = Vec.new<TraceStep>()
+    t1.push(mpp_sload(a, 0, 100_000))
+    t1.push(mpp_sload(a, 128, 91_900))
+    t1.push(mpp_sload(a, 256, 91_800))
+    t1.push(mpp_stop(a, 91_700))
+    let a1: Vec<ContractAdvice> = advise_pages(SpecId.MonadTen, t1.view_of())
+    assert a1.len() == 1
+    assert a1[0].distinct_pages == 3
+    assert a1[0].min_pages == 1
+    assert a1[0].surplus_pages == 2
+    assert a1[0].cold_loads == 1
+    assert a1[0].est_wasted_cold_loads == 1
+    assert a1[0].est_saving_gas == 8_100
+    assert a1[0].storage_gas == 8_300
+
+    // 0 cold loads → 0 wasted, 0 saving even with 2 surplus pages.
+    let t0: Vec<TraceStep> = Vec.new<TraceStep>()
+    t0.push(mpp_sload(a, 0, 100_000))
+    t0.push(mpp_sload(a, 128, 99_900))
+    t0.push(mpp_sload(a, 256, 99_800))
+    t0.push(mpp_stop(a, 99_700))
+    let a0: Vec<ContractAdvice> = advise_pages(SpecId.MonadTen, t0.view_of())
+    assert a0.len() == 1
+    assert a0[0].distinct_pages == 3
+    assert a0[0].surplus_pages == 2
+    assert a0[0].cold_loads == 0
+    assert a0[0].est_wasted_cold_loads == 0
+    assert a0[0].est_saving_gas == 0
+    assert a0[0].storage_gas == 300
+}
+
+test "monad_pages_advice_from_result_matches_trace" {
+    // Doc-example bytecode: PUSH1 0 SLOAD POP PUSH1 1 SLOAD POP PUSH1 200 SLOAD POP.
+    let code: Vec<u8> = hex_decode("600054506001545060c85450")?
+    let res: ExecutionResult = mpp_exec(SpecId.MonadTen, code, 100_000)
+    let from_res: Vec<ContractAdvice> = advise_pages_from_result(SpecId.MonadTen, res)
+    let from_trace: Vec<ContractAdvice> = advise_pages(SpecId.MonadTen, res.trace.view_of())
+    assert from_res.len() == 1
+    assert from_trace.len() == 1
+    let a: ContractAdvice = from_res[0].clone()
+    let b: ContractAdvice = from_trace[0].clone()
+    assert a == b
+    assert a.address == Address.from_u64(0x42)
+    assert a.distinct_slots == 3
+    assert a.distinct_pages == 2
+    assert a.min_pages == 1
+    assert a.cold_loads == 2
+    assert a.surplus_pages == 1
+    assert a.est_wasted_cold_loads == 1
+    assert a.est_saving_gas == 8_100
+    assert a.storage_gas == 16_300
+}
+
+test "monad_pages_advice_empty_sstore_and_frontier" {
+    // Empty trace → empty advice.
+    let empty: Vec<TraceStep> = Vec.new<TraceStep>()
+    let adv0: Vec<ContractAdvice> = advise_pages(SpecId.MonadTen, empty.view_of())
+    assert adv0.len() == 0
+
+    let early: ExecutionResult = mpp_exec(SpecId.MonadNine, hex_decode("6000545060805400")?, 100_000)
+    let old: Vec<ContractAdvice> = advise_pages_from_result(SpecId.MonadNine, early)
+    assert old.len() == 1
+    assert old[0].cold_loads == 2 && old[0].distinct_pages == 2
+    assert old[0].est_wasted_cold_loads == 0 && old[0].est_saving_gas == 0
+
+    // Single fresh SSTORE: one slot, one page → no surplus, saving 0, storage gas 27,900.
+    let sstore_code: Vec<u8> = hex_decode("6001600055")?
+    let res: ExecutionResult = mpp_exec(SpecId.MonadTen, sstore_code, 100_000)
+    let adv: Vec<ContractAdvice> = advise_pages_from_result(SpecId.MonadTen, res)
+    assert adv.len() == 1
+    assert adv[0].distinct_slots == 1
+    assert adv[0].distinct_pages == 1
+    assert adv[0].min_pages == 1
+    assert adv[0].cold_loads == 1
+    assert adv[0].surplus_pages == 0
+    assert adv[0].est_wasted_cold_loads == 0
+    assert adv[0].est_saving_gas == 0
+    assert adv[0].storage_gas == 27_900
+
+    // Frontier: no warm/cold access schedule → no cold loads and no saving.
+    let a: Address = Address.from_u64(0x42)
+    let tf: Vec<TraceStep> = Vec.new<TraceStep>()
+    tf.push(mpp_sload(a, 0, 100_000))
+    tf.push(mpp_sload(a, 128, 99_950))
+    tf.push(mpp_sload(a, 256, 99_900))
+    tf.push(mpp_stop(a, 99_850))
+    let af: Vec<ContractAdvice> = advise_pages(SpecId.Frontier, tf.view_of())
+    assert af.len() == 1
+    assert af[0].distinct_pages == 3
+    assert af[0].surplus_pages == 2
+    assert af[0].cold_loads == 0
+    assert af[0].est_wasted_cold_loads == 0
+    assert af[0].est_saving_gas == 0
+}

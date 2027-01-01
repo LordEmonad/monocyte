@@ -1,0 +1,756 @@
+namespace monocyte
+
+// =============================================================================
+// EIP-7702 (type-4 transactions, authorization processing, delegated execution)
+// Tests use authorizations signed by anvil account #1
+// (pk 0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d,
+//  authority 0x70997970C51812dc3A010C7d01b50e0d17dc79C8), generated with
+// `cast wallet sign-auth`.
+// =============================================================================
+
+priv fn e77_addr_hex(s: str) -> Address {
+    Address.from_hex(s) ?? ZERO_ADDRESS
+}
+
+priv fn e77_u256_hex(s: str) -> blood_u256.U256 {
+    let b: B256 = B256.from_hex(s) ?? ZERO_B256
+    b.value
+}
+
+priv fn e77_authority() -> Address {
+    e77_addr_hex("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
+}
+
+priv fn e77_auth(chain_id: u64, target: Address, nonce: u64, parity: u8, r_hex: str, s_hex: str) -> Authorization {
+    Authorization {
+        chain_id: blood_u256.U256.from_u64(chain_id),
+        address: target,
+        nonce,
+        y_parity: parity,
+        r: e77_u256_hex(r_hex),
+        s: e77_u256_hex(s_hex),
+    }
+}
+
+priv fn e77_auth_2222_c143_n0() -> Authorization {
+    e77_auth(143, Address.from_u64(0x2222), 0, 1u8,
+        "0xbd22af69e68177403b74366ac1424510f1634f3346036cf5dcfa821817505158",
+        "0x69135ff00684e88ca330024a1194697e88623aae1ef02a097faf8d749d48f35a")
+}
+
+priv fn e77_auth_2222_c143_n1() -> Authorization {
+    e77_auth(143, Address.from_u64(0x2222), 1, 0u8,
+        "0xaaa3059c400415c240b8f784377ec2e0fffbcb5562b3d11b7abc3c79117f4d60",
+        "0x37efdc13e3a1c34db8c8c05f5837cfb0a2229f8efa8d9e6faac378f96f16f665")
+}
+
+priv fn e77_auth_2222_c1_n0() -> Authorization {
+    e77_auth(1, Address.from_u64(0x2222), 0, 0u8,
+        "0x0d801f550ea6283fb0bb1fc03ccf2015fe4e6d53f2f4668ffa8ffb3fe86ac656",
+        "0x405a0d904f9ddf44fca03c74221cfbce99e6452a61e17e115b67c42c5b4fc03a")
+}
+
+priv fn e77_auth_zero_c143_n0() -> Authorization {
+    e77_auth(143, ZERO_ADDRESS, 0, 0u8,
+        "0xc9f76103510d8e938515657fde531da739a65f89e38184cb1ade147515326bfc",
+        "0x6d54c71156bad6318ac4580f1ca27ac44f75d720fa41c65186c69a2df83c2192")
+}
+
+priv fn e77_auth_precompile1001_c143_n0() -> Authorization {
+    e77_auth(143, Address.from_u64(0x1001), 0, 1u8,
+        "0x002641de800b9a3e88570497edfb307ada3fc721a36f5e852dc9da05b430f8b2",
+        "0x53f4095d7472b967450fd3105713412c3feec8fca11a9f83ab0b7e315d5c5ca2")
+}
+
+priv fn e77_auth_precompile1000_c143_n0() -> Authorization {
+    e77_auth(143, Address.from_u64(0x1000), 0, 0u8,
+        "0xcde0abc14ea749b48e08e93788770978cf0e78832be970b0cf94eb17e5f1e482",
+        "0x113135e7b3c916e2fc61e0ab8f8a981efbf43523b2d11df07e6ac476e309c45f")
+}
+
+priv fn e77_auth_2222_c143_nmax() -> Authorization {
+    e77_auth(143, Address.from_u64(0x2222), std.u64.MAX, 0u8,
+        "0x92777e3ed0c19bbde912bd64ea978547c21f17da2b79ec0164d496f14416e0f6",
+        "0x4b1bc5db45dad2b8f6134d48b00e8f4cb4c2855b9f3d2ba420f3f273433901f8")
+}
+
+priv fn e77_tx(caller: Address, to: Option<Address>, gas_limit: u64) -> TxEnv {
+    let tx: TxEnv = TxEnv.default()
+    tx.origin = caller
+    tx.caller = caller
+    tx.to = to
+    tx.gas_limit = gas_limit
+    tx.gas_price = blood_u256.ZERO
+    tx
+}
+
+priv fn e77_auth_tx(caller: Address, to: Option<Address>, gas_limit: u64, nonce: u64) -> TxEnv {
+    let tx: TxEnv = e77_tx(caller, to, gas_limit)
+    tx.is_type4_tx = true
+    tx.nonce = nonce
+    tx
+}
+
+priv fn e77_push_addr(mut out: Vec<u8>, a: Address) {
+    out.push(0x73u8)
+    out.push_bytes(a.to_bytes())
+}
+
+priv fn e77_make_evm() -> Evm {
+    let evm: Evm = Evm.new(SpecId.MonadTen)
+    evm.block.chain_id = blood_u256.U256.from_u64(143)
+    evm.block.basefee = blood_u256.ZERO
+    evm
+}
+
+priv fn e77_is_halt(res: ExecutionResult, want: HaltReason) -> bool {
+    match res.outcome {
+        .Halt { reason } => reason == want
+        _ => false
+    }
+}
+
+priv fn e77_is_success(res: ExecutionResult) -> bool {
+    match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+}
+
+priv fn e77_is_revert(res: ExecutionResult) -> bool {
+    match res.outcome {
+        .Revert { .. } => true
+        _ => false
+    }
+}
+
+// Proxy that forwards tx calldata to `target` via `call_op` (CALL/CALLCODE/DELEGATECALL/STATICCALL),
+// returning 32-byte call status followed by full returndata (matches monad-revm test helper).
+priv fn e77_forward_call(target: Address, call_op: u8, call_gas: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(0x36u8)
+    out.push(0x5fu8)
+    out.push(0x5fu8)
+    out.push(0x37u8)
+    out.push(0x5fu8)
+    out.push(0x5fu8)
+    out.push(0x36u8)
+    out.push(0x5fu8)
+    if call_op == 0xF1u8 || call_op == 0xF2u8 {
+        out.push(0x5fu8)
+    }
+    e77_push_addr(mut out, target)
+    out.push(0x67u8)
+    let gb: [u8; 8] = [0u8; 8]
+    let g: u64 = call_gas
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        gb[i] = (g & 0xFFu64).to_u8()
+        g = g >> 8
+    }
+    out.push_bytes(gb)
+    out.push(call_op)
+    out.push(0x5fu8)
+    out.push(0x52u8)
+    out.push(0x3du8)
+    out.push(0x5fu8)
+    out.push(0x60u8)
+    out.push(0x20u8)
+    out.push(0x3eu8)
+    out.push(0x3du8)
+    out.push(0x60u8)
+    out.push(0x20u8)
+    out.push(0x01u8)
+    out.push(0x5fu8)
+    out.push(0xf3u8)
+    out
+}
+
+// =============================================================================
+// 1. Designator codec + authorization signing/recovery vectors
+// =============================================================================
+
+test "eip7702_designator_and_authorization_recovery_vectors" {
+    let d: Address = Address.from_u64(0x2222)
+    let code: Vec<u8> = delegation_code(d)
+    assert code.len() == 23
+    assert code[0] == 0xEFu8 && code[1] == 0x01u8 && code[2] == 0x00u8
+    assert is_delegation_designator(code.view_of())
+    if delegation_target(code.view_of()) is .Some(t) {
+        assert t == d
+    } else {
+        assert false
+    }
+    // Wrong length / prefix are not designators.
+    assert !is_delegation_designator(code.view_of()[0..22])
+    let bad: Vec<u8> = Vec.with_capacity<u8>(23)
+    for i in 0..23 {
+        bad.push(0u8)
+    }
+    bad[0] = 0xEFu8
+    bad[1] = 0x01u8
+    bad[2] = 0x01u8
+    assert !is_delegation_designator(bad.view_of())
+    assert delegation_code(ZERO_ADDRESS).is_empty()
+
+    // Every cast-signed vector recovers the expected authority address.
+    assert recover_authority(e77_auth_2222_c143_n0()) == .Some(e77_authority())
+    assert recover_authority(e77_auth_2222_c143_n1()) == .Some(e77_authority())
+    assert recover_authority(e77_auth_2222_c1_n0()) == .Some(e77_authority())
+    assert recover_authority(e77_auth_zero_c143_n0()) == .Some(e77_authority())
+    assert recover_authority(e77_auth_precompile1001_c143_n0()) == .Some(e77_authority())
+    assert recover_authority(e77_auth_precompile1000_c143_n0()) == .Some(e77_authority())
+    assert recover_authority(e77_auth_2222_c143_nmax()) == .Some(e77_authority())
+
+    // Invalid signatures are rejected: y_parity out of range, zero r, high s.
+    let bad_parity: Authorization = e77_auth_2222_c143_n0()
+    bad_parity.y_parity = 2u8
+    assert recover_authority(bad_parity) == .None
+    let bad_r: Authorization = e77_auth_2222_c143_n0()
+    bad_r.r = blood_u256.ZERO
+    assert recover_authority(bad_r) == .None
+    let high_s: Authorization = e77_auth_2222_c143_n0()
+    high_s.s = e77_u256_hex("0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140")
+    assert recover_authority(high_s) == .None
+}
+
+// =============================================================================
+// 2. Type-4 tx validation, intrinsic gas (25,000/auth), auth processing
+// =============================================================================
+
+test "eip7702_type4_validation_and_intrinsic_gas" {
+    // Pre-fork (Cancun) type-4 rejected.
+    let evm_c: Evm = Evm.new(SpecId.Cancun)
+    let s: Address = Address.from_u64(0x1111)
+    let t: Address = Address.from_u64(0x42)
+    evm_c.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let txc: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    txc.auth_list.push(e77_auth_2222_c143_n0())
+    assert evm_c.transact(move txc).tx_invalid
+
+    // Monad: empty authorization list -> invalid tx.
+    let evm: Evm = e77_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let txe: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    let re: ExecutionResult = evm.transact(move txe)
+    assert re.tx_invalid && e77_is_halt(re, HaltReason.InvalidTransaction)
+
+    // Type-4 with no `to` (create) is invalid.
+    let txn: TxEnv = e77_auth_tx(s, .None, 100_000, 0)
+    txn.auth_list.push(e77_auth_2222_c143_n0())
+    assert evm.transact(move txn).tx_invalid
+
+    // Intrinsic gas = 21,000 + 25,000 per listed authorization (even skipped ones).
+    // 45,999 gas limit is one short; 46,000 succeeds.
+    let tx_short: TxEnv = e77_auth_tx(s, .Some(t), 45_999, 0)
+    tx_short.auth_list.push(e77_auth_2222_c1_n0())
+    let r_short: ExecutionResult = evm.transact(move tx_short)
+    assert r_short.tx_invalid && e77_is_halt(r_short, HaltReason.OutOfGas)
+
+    let tx_ok: TxEnv = e77_auth_tx(s, .Some(t), 46_000, 0)
+    tx_ok.auth_list.push(e77_auth_2222_c1_n0())
+    let r_ok: ExecutionResult = evm.transact(move tx_ok)
+    assert !r_ok.tx_invalid && e77_is_success(r_ok)
+    assert r_ok.gas_used == 46_000
+    assert evm.state.nonce_of(s) == 1
+}
+
+test "eip7702_authorization_processing_applies_and_persists_on_revert" {
+    let evm: Evm = e77_make_evm()
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = e77_authority()
+    let d: Address = Address.from_u64(0x2222)
+    let t: Address = Address.from_u64(0x42)
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    // Target reverts: PUSH0 PUSH0 REVERT
+    evm.state.set_account(t, blood_u256.ZERO, 0, [0x5Fu8, 0x5Fu8, 0xFDu8])
+
+    let tx: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    tx.auth_list.push(e77_auth_2222_c143_n0())
+    let res: ExecutionResult = evm.transact(move tx)
+    assert !res.tx_invalid && e77_is_revert(res)
+    // Authorization persists even though execution reverted.
+    assert evm.state.is_delegated_account(a)
+    if evm.state.delegated_target_of(a) is .Some(del) {
+        assert del == d
+    } else {
+        assert false
+    }
+    assert evm.state.nonce_of(a) == 1
+    assert evm.state.nonce_of(s) == 1
+    let code: Vec<u8> = delegation_code(d)
+    let want_hash: B256 = B256.from_bytes32(keccak256(code))
+    assert evm.state.code_hash_of(a) == want_hash.value
+    // Gas includes 21,000 + 25,000 auth + 4 gas for the reverting target body.
+    assert res.gas_used == 46_004
+}
+
+test "eip7702_authorization_skipped_entries" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = e77_authority()
+    let t: Address = Address.from_u64(0x42)
+
+    // Wrong chain id -> skipped, but intrinsic still includes 25,000.
+    let evm1: Evm = e77_make_evm()
+    evm1.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx1: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    tx1.auth_list.push(e77_auth_2222_c1_n0())
+    let r1: ExecutionResult = evm1.transact(move tx1)
+    assert !r1.tx_invalid && e77_is_success(r1)
+    assert r1.gas_used == 46_000
+    assert evm1.state.code_len(a) == 0 && evm1.state.nonce_of(a) == 0
+
+    // Nonce mismatch -> skipped.
+    let evm2: Evm = e77_make_evm()
+    evm2.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm2.state.set_account(a, blood_u256.ZERO, 1, [])
+    let tx2: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    tx2.auth_list.push(e77_auth_2222_c143_n0())
+    let r2: ExecutionResult = evm2.transact(move tx2)
+    assert !r2.tx_invalid && e77_is_success(r2)
+    assert evm2.state.code_len(a) == 0 && evm2.state.nonce_of(a) == 1
+
+    // Authority with non-empty, non-delegation code -> skipped.
+    let evm3: Evm = e77_make_evm()
+    evm3.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm3.state.set_account(a, blood_u256.ZERO, 0, [0x60u8, 0x00u8])
+    let tx3: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    tx3.auth_list.push(e77_auth_2222_c143_n0())
+    let r3: ExecutionResult = evm3.transact(move tx3)
+    assert !r3.tx_invalid && e77_is_success(r3)
+    assert evm3.state.code_len(a) == 2 && evm3.state.nonce_of(a) == 0
+
+    // Invalid signature -> skipped.
+    let evm4: Evm = e77_make_evm()
+    evm4.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx4: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    let bad_sig: Authorization = e77_auth_2222_c143_n0()
+    bad_sig.r = blood_u256.ZERO
+    tx4.auth_list.push(bad_sig)
+    let r4: ExecutionResult = evm4.transact(move tx4)
+    assert !r4.tx_invalid && e77_is_success(r4)
+    assert evm4.state.code_len(a) == 0 && evm4.state.nonce_of(a) == 0
+
+    // Auth nonce == u64::MAX -> skipped even with a valid signature.
+    let evm5: Evm = e77_make_evm()
+    evm5.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx5: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    tx5.auth_list.push(e77_auth_2222_c143_nmax())
+    let r5: ExecutionResult = evm5.transact(move tx5)
+    assert !r5.tx_invalid && e77_is_success(r5)
+    assert evm5.state.code_len(a) == 0 && evm5.state.nonce_of(a) == 0
+}
+
+test "eip7702_authorization_clear_and_multiple" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = e77_authority()
+    let d: Address = Address.from_u64(0x2222)
+    let t: Address = Address.from_u64(0x42)
+
+    // address == 0 clears existing delegation code and resets code hash to KECCAK_EMPTY.
+    let evm1: Evm = e77_make_evm()
+    evm1.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm1.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    let tx1: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    tx1.auth_list.push(e77_auth_zero_c143_n0())
+    let r1: ExecutionResult = evm1.transact(move tx1)
+    assert !r1.tx_invalid && e77_is_success(r1)
+    assert evm1.state.code_len(a) == 0
+    assert evm1.state.code_hash_of(a) == EMPTY_CODE_HASH.value
+    assert evm1.state.nonce_of(a) == 1
+
+    // Two sequential authorizations on the same authority: nonce 0 -> 1 -> 2.
+    let evm2: Evm = e77_make_evm()
+    evm2.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx2: TxEnv = e77_auth_tx(s, .Some(t), 100_000, 0)
+    tx2.auth_list.push(e77_auth_2222_c143_n0())
+    tx2.auth_list.push(e77_auth_2222_c143_n1())
+    let r2: ExecutionResult = evm2.transact(move tx2)
+    assert !r2.tx_invalid && e77_is_success(r2)
+    assert r2.gas_used == 71_000
+    assert evm2.state.is_delegated_account(a)
+    assert evm2.state.nonce_of(a) == 2
+}
+
+// =============================================================================
+// 3. Top-level delegated execution + precompile interactions + delegation chains
+// =============================================================================
+
+test "eip7702_top_level_delegated_execution" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = e77_authority()
+    let d: Address = Address.from_u64(0x2222)
+
+    // Delegate stores 42 in slot 0 and returns ADDRESS (storage context must be the authority).
+    let evm: Evm = e77_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    evm.state.set_account(d, blood_u256.ZERO, 0, hex_decode("602a5f55305f5260205ff3")?)
+    let res: ExecutionResult = evm.transact(e77_tx(s, .Some(a), 100_000))
+    assert e77_is_success(res)
+    assert evm.state.sload(a, blood_u256.ZERO) == blood_u256.U256.from_u64(42)
+    assert evm.state.sload(d, blood_u256.ZERO).is_zero()
+    let out: Vec<u8> = Vec.new<u8>()
+    match res.outcome {
+        .Success { output, .. } => out.push_bytes(output)
+        _ => {}
+    }
+    assert hex_encode_prefixed(out) == "0x00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8"
+    // 21,000 intrinsic + 27,917 execution (27,900 SSTORE fresh + 17 ops).
+    assert res.gas_used == 48_917
+
+    // CALLER inside delegated code is the tx sender (EOA origin).
+    let evm2: Evm = e77_make_evm()
+    evm2.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm2.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    evm2.state.set_account(d, blood_u256.ZERO, 0, hex_decode("335f5260205ff3")?)
+    let r2: ExecutionResult = evm2.transact(e77_tx(s, .Some(a), 100_000))
+    assert e77_is_success(r2)
+    match r2.outcome {
+        .Success { output, .. } => {
+            assert hex_encode_prefixed(output) == "0x0000000000000000000000000000000000000000000000000000000000001111"
+        }
+        _ => { assert false }
+    }
+
+    // Delegated authority with no delegate code executes as empty success.
+    let evm3: Evm = e77_make_evm()
+    evm3.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm3.state.set_account(a, blood_u256.ZERO, 0, delegation_code(Address.from_u64(0x9999)))
+    let r3: ExecutionResult = evm3.transact(e77_tx(s, .Some(a), 100_000))
+    assert e77_is_success(r3)
+    assert r3.gas_used == 21_000
+}
+
+test "eip7702_top_level_delegated_precompiles_and_chains" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = e77_authority()
+
+    // Delegated EOA -> Ethereum precompile (0x04): empty success, precompile not executed.
+    let evm: Evm = e77_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(a, blood_u256.ZERO, 0, delegation_code(Address.from_u64(4)))
+    let tx: TxEnv = e77_tx(s, .Some(a), 1_000_000)
+    tx.data.push_bytes(hex_decode("68656c6c6f")?)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert e77_is_success(res)
+    assert res.gas_used == 21_080
+    match res.outcome {
+        .Success { output, .. } => { assert output.is_empty() }
+        _ => { assert false }
+    }
+
+    // Delegated EOA -> Monad native precompile (0x1001 / 0x1000): whole tx reverts, empty output.
+    let evm2: Evm = e77_make_evm()
+    evm2.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx2: TxEnv = e77_auth_tx(s, .Some(a), 100_000, 0)
+    tx2.auth_list.push(e77_auth_precompile1001_c143_n0())
+    let r2: ExecutionResult = evm2.transact(move tx2)
+    assert !r2.tx_invalid && e77_is_revert(r2)
+    assert r2.gas_used == 100_000
+    match r2.outcome {
+        .Revert { output } => { assert output.is_empty() }
+        _ => { assert false }
+    }
+    // Authorization survives the revert.
+    assert evm2.state.is_delegated_account(a)
+    if evm2.state.delegated_target_of(a) is .Some(del) {
+        assert del == Address.from_u64(0x1001)
+    } else {
+        assert false
+    }
+    assert evm2.state.nonce_of(a) == 1
+
+    let evm3: Evm = e77_make_evm()
+    evm3.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx3: TxEnv = e77_auth_tx(s, .Some(a), 100_000, 0)
+    tx3.auth_list.push(e77_auth_precompile1000_c143_n0())
+    let r3: ExecutionResult = evm3.transact(move tx3)
+    assert !r3.tx_invalid && e77_is_revert(r3)
+    assert evm3.state.is_delegated_account(a)
+
+    // Delegation chain is followed only one level: second designator runs as bytecode -> 0xEF invalid.
+    let evm4: Evm = e77_make_evm()
+    evm4.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm4.state.set_account(a, blood_u256.ZERO, 0, delegation_code(Address.from_u64(0x3333)))
+    evm4.state.set_account(Address.from_u64(0x3333), blood_u256.ZERO, 0, delegation_code(Address.from_u64(0x4444)))
+    evm4.state.set_account(Address.from_u64(0x4444), blood_u256.ZERO, 0, [0x00u8])
+    let r4: ExecutionResult = evm4.transact(e77_tx(s, .Some(a), 100_000))
+    assert e77_is_halt(r4, HaltReason.InvalidOpcode)
+    assert r4.gas_used == 100_000
+}
+
+// =============================================================================
+// 4. Delegated CALL / CALLCODE / DELEGATECALL / STATICCALL semantics + gas
+// =============================================================================
+
+test "eip7702_delegated_internal_call_semantics" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = e77_authority()
+    let d: Address = Address.from_u64(0x2222)
+    let p: Address = Address.from_u64(0x3333)
+
+    // Delegate code: SSTORE(0, 42) then STOP.
+    let dcode: Vec<u8> = hex_decode("602a5f5500")?
+
+    // (a) CALL to delegated authority: writes authority storage; proxy success flag in slot 1.
+    let evm: Evm = e77_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    evm.state.set_account(d, blood_u256.ZERO, 0, dcode)
+    let call_p: Vec<u8> = Vec.new<u8>()
+    for _ in 0..5 { call_p.push(0x5Fu8) }
+    e77_push_addr(mut call_p, a)
+    call_p.push_bytes(hex_decode("620186a0f1")?) // PUSH3 100000, CALL
+    call_p.push(0x60u8); call_p.push(0x01u8); call_p.push(0x55u8); call_p.push(0x00u8) // SSTORE(1, flag), STOP
+    evm.state.set_account(p, blood_u256.ZERO, 0, call_p)
+    let r: ExecutionResult = evm.transact(e77_tx(s, .Some(p), 200_000))
+    assert e77_is_success(r)
+    assert evm.state.sload(a, blood_u256.ZERO) == blood_u256.U256.from_u64(42)
+    assert evm.state.sload(d, blood_u256.ZERO).is_zero()
+    assert evm.state.sload(p, blood_u256.U256.from_u64(1)) == blood_u256.ONE
+
+    // (b) DELEGATECALL to delegated authority: delegate code runs in proxy's storage context.
+    let evm2: Evm = e77_make_evm()
+    evm2.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm2.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    evm2.state.set_account(d, blood_u256.ZERO, 0, dcode)
+    let dc_p: Vec<u8> = Vec.new<u8>()
+    for _ in 0..4 { dc_p.push(0x5Fu8) }
+    e77_push_addr(mut dc_p, a)
+    dc_p.push_bytes(hex_decode("620186a0f4")?) // DELEGATECALL
+    dc_p.push(0x60u8); dc_p.push(0x01u8); dc_p.push(0x55u8); dc_p.push(0x00u8)
+    evm2.state.set_account(p, blood_u256.ZERO, 0, dc_p)
+    let r2: ExecutionResult = evm2.transact(e77_tx(s, .Some(p), 200_000))
+    assert e77_is_success(r2)
+    assert evm2.state.sload(p, blood_u256.ZERO) == blood_u256.U256.from_u64(42)
+    assert evm2.state.sload(a, blood_u256.ZERO).is_zero()
+    assert evm2.state.sload(p, blood_u256.U256.from_u64(1)) == blood_u256.ONE
+
+    // (c) STATICCALL to delegated authority: delegate SSTORE halts child, returns 0.
+    let evm3: Evm = e77_make_evm()
+    evm3.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm3.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    evm3.state.set_account(d, blood_u256.ZERO, 0, dcode)
+    let sc_p: Vec<u8> = Vec.new<u8>()
+    for _ in 0..4 { sc_p.push(0x5Fu8) }
+    e77_push_addr(mut sc_p, a)
+    sc_p.push_bytes(hex_decode("620186a0fa")?) // STATICCALL
+    sc_p.push(0x60u8); sc_p.push(0x01u8); sc_p.push(0x55u8); sc_p.push(0x00u8)
+    evm3.state.set_account(p, blood_u256.ZERO, 0, sc_p)
+    let r3: ExecutionResult = evm3.transact(e77_tx(s, .Some(p), 200_000))
+    assert e77_is_success(r3)
+    assert evm3.state.sload(a, blood_u256.ZERO).is_zero()
+    assert evm3.state.sload(p, blood_u256.U256.from_u64(1)).is_zero()
+
+    // (d) CALLCODE to delegated authority: value-arg form, storage context = proxy.
+    let evm4: Evm = e77_make_evm()
+    evm4.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm4.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    evm4.state.set_account(d, blood_u256.ZERO, 0, dcode)
+    let cc_p: Vec<u8> = Vec.new<u8>()
+    for _ in 0..5 { cc_p.push(0x5Fu8) }
+    e77_push_addr(mut cc_p, a)
+    cc_p.push_bytes(hex_decode("620186a0f2")?) // CALLCODE
+    cc_p.push(0x60u8); cc_p.push(0x01u8); cc_p.push(0x55u8); cc_p.push(0x00u8)
+    evm4.state.set_account(p, blood_u256.ZERO, 0, cc_p)
+    let r4: ExecutionResult = evm4.transact(e77_tx(s, .Some(p), 200_000))
+    assert e77_is_success(r4)
+    assert evm4.state.sload(p, blood_u256.ZERO) == blood_u256.U256.from_u64(42)
+    assert evm4.state.sload(a, blood_u256.ZERO).is_zero()
+    assert evm4.state.sload(p, blood_u256.U256.from_u64(1)) == blood_u256.ONE
+}
+
+test "eip7702_delegated_precompile_gas_matches_revm" {
+    // monad-revm delegated_precompiles.rs: authority -> identity 0x04 via proxy `forward_call`.
+    // total_gas_spent = 31331 (+2 for CALL/CALLCODE value-arg PUSH0) on MonadTen.
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = e77_authority()
+    let p: Address = Address.from_u64(0x3333)
+    let ops: [u8; 4] = [0xF1u8, 0xF2u8, 0xF4u8, 0xFAu8]
+    let want: [u64; 4] = [31_333, 31_333, 31_331, 31_331]
+    for oi in 0..4 {
+        let evm: Evm = e77_make_evm()
+        evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+        evm.state.set_account(a, blood_u256.ZERO, 0, delegation_code(Address.from_u64(4)))
+        evm.state.set_account(p, blood_u256.ZERO, 0, e77_forward_call(a, ops[oi], 100_000))
+        let tx: TxEnv = e77_tx(s, .Some(p), 1_000_000)
+        tx.data.push_bytes(hex_decode("68656c6c6f")?)
+        let res: ExecutionResult = evm.transact(move tx)
+        assert e77_is_success(res)
+        assert res.gas_used == want[oi]
+        // Output = 32-byte status (1) followed by empty returndata (delegated precompile suppressed).
+        match res.outcome {
+            .Success { output, .. } => {
+                assert output.len() == 32
+                assert output[31] == 1u8
+            }
+            _ => { assert false }
+        }
+    }
+
+    // Delegated -> native Monad precompile (0x1001): internal calls of every kind fail (status 0).
+    let natives: [u64; 2] = [0x1001, 0x1000]
+    for ni in 0..2 {
+        for oi in 0..4 {
+            let evm: Evm = e77_make_evm()
+            evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+            let native: Address = Address.from_u64(natives[ni])
+            evm.state.set_account(a, blood_u256.ZERO, 0, delegation_code(native))
+            evm.state.set_account(p, blood_u256.ZERO, 0, e77_forward_call(a, ops[oi], 100_000))
+            let tx: TxEnv = e77_tx(s, .Some(p), 1_000_000)
+            tx.data.push_bytes(hex_decode("3a61584e")?)
+            let res: ExecutionResult = evm.transact(move tx)
+            assert e77_is_success(res)
+            match res.outcome {
+                .Success { output, .. } => {
+                    assert output.len() == 32
+                    assert output[31] == 0u8
+                }
+                _ => { assert false }
+            }
+        }
+    }
+}
+
+test "eip7702_extcode_and_balance_see_designator" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = e77_authority()
+    let d: Address = Address.from_u64(0x2222)
+    let t: Address = Address.from_u64(0x42)
+    let code_a: Vec<u8> = delegation_code(d)
+
+    // EXTCODESIZE(A) == 23
+    let evm: Evm = e77_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(a, blood_u256.U256.from_u64(777), 0, code_a)
+    evm.state.set_account(d, blood_u256.ZERO, 0, hex_decode("600160025500")?)
+    let c1: Vec<u8> = Vec.new<u8>()
+    e77_push_addr(mut c1, a)
+    c1.push_bytes(hex_decode("3b5f5260205ff3")?)
+    evm.state.set_account(t, blood_u256.ZERO, 0, c1)
+    let r1: ExecutionResult = evm.transact(e77_tx(s, .Some(t), 100_000))
+    assert e77_is_success(r1)
+    match r1.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 32 && output[31] == 23u8
+            for i in 0..31 { assert output[i] == 0u8 }
+        }
+        _ => { assert false }
+    }
+
+    // EXTCODEHASH(A) == keccak(designator)
+    let c2: Vec<u8> = Vec.new<u8>()
+    e77_push_addr(mut c2, a)
+    c2.push_bytes(hex_decode("3f5f5260205ff3")?)
+    evm.state.set_account(t, blood_u256.ZERO, 0, c2)
+    let tx2: TxEnv = e77_tx(s, .Some(t), 100_000)
+    tx2.nonce = 1
+    let r2: ExecutionResult = evm.transact(move tx2)
+    assert e77_is_success(r2)
+    let want_h: [u8; 32] = keccak256(code_a)
+    match r2.outcome {
+        .Success { output, .. } => {
+            assert hex_encode_prefixed(output) == hex_encode_prefixed(want_h)
+        }
+        _ => { assert false }
+    }
+
+    // BALANCE(A) == 777
+    let c3: Vec<u8> = Vec.new<u8>()
+    e77_push_addr(mut c3, a)
+    c3.push_bytes(hex_decode("315f5260205ff3")?)
+    evm.state.set_account(t, blood_u256.ZERO, 0, c3)
+    let tx3: TxEnv = e77_tx(s, .Some(t), 100_000)
+    tx3.nonce = 2
+    let r3: ExecutionResult = evm.transact(move tx3)
+    assert e77_is_success(r3)
+    match r3.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 32 && output[31] == 0x09u8 && output[30] == 0x03u8
+        }
+        _ => { assert false }
+    }
+}
+
+// =============================================================================
+// 5. CREATE / CREATE2 banned in delegated context; allowed elsewhere
+// =============================================================================
+
+test "eip7702_create_banned_in_delegated_context" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = e77_authority()
+    let d: Address = Address.from_u64(0x2222)
+
+    // CREATE in delegated storage context -> Halt{NotActivated}, all frame gas consumed.
+    let evm: Evm = e77_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    evm.state.set_account(d, blood_u256.ZERO, 0, hex_decode("5f5f5ff000")?)
+    let r1: ExecutionResult = evm.transact(e77_tx(s, .Some(a), 100_000))
+    assert e77_is_halt(r1, HaltReason.NotActivated)
+    assert r1.gas_used == 100_000
+
+    // CREATE2 in delegated storage context -> same.
+    let evm2: Evm = e77_make_evm()
+    evm2.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm2.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    evm2.state.set_account(d, blood_u256.ZERO, 0, hex_decode("5f5f5f5ff500")?)
+    let r2: ExecutionResult = evm2.transact(e77_tx(s, .Some(a), 100_000))
+    assert e77_is_halt(r2, HaltReason.NotActivated)
+    assert r2.gas_used == 100_000
+
+    // Nested DELEGATECALL keeps the delegated storage context: child CREATE fails -> flag 0.
+    let factory: Address = Address.from_u64(0x4444)
+    let evm3: Evm = e77_make_evm()
+    evm3.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm3.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    let d_dc: Vec<u8> = Vec.new<u8>()
+    for _ in 0..4 { d_dc.push(0x5Fu8) }
+    e77_push_addr(mut d_dc, factory)
+    d_dc.push_bytes(hex_decode("620186a0f4")?) // DELEGATECALL
+    d_dc.push_bytes(hex_decode("5f5500")?) // SSTORE(0, flag), STOP
+    evm3.state.set_account(d, blood_u256.ZERO, 0, d_dc)
+    evm3.state.set_account(factory, blood_u256.ZERO, 0, hex_decode("5f5f5ff000")?)
+    let r3: ExecutionResult = evm3.transact(e77_tx(s, .Some(a), 200_000))
+    assert e77_is_success(r3)
+    assert evm3.state.sload(a, blood_u256.ZERO).is_zero()
+
+    // Regular CALL from delegated code has its own (contract) storage context: CREATE allowed -> flag 1.
+    let evm4: Evm = e77_make_evm()
+    evm4.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm4.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    let d_call: Vec<u8> = Vec.new<u8>()
+    for _ in 0..5 { d_call.push(0x5Fu8) }
+    e77_push_addr(mut d_call, factory)
+    d_call.push_bytes(hex_decode("620186a0f1")?) // CALL
+    d_call.push_bytes(hex_decode("5f5500")?)
+    evm4.state.set_account(d, blood_u256.ZERO, 0, d_call)
+    evm4.state.set_account(factory, blood_u256.ZERO, 0, hex_decode("5f5f5f5ff55f5500")?) // CREATE2, store addr in slot0
+    let r4: ExecutionResult = evm4.transact(e77_tx(s, .Some(a), 300_000))
+    assert e77_is_success(r4)
+    assert evm4.state.sload(a, blood_u256.ZERO) == blood_u256.ONE
+    let created: Address = compute_create2_address(factory, blood_u256.ZERO, Vec.new<u8>().view_of())
+    assert evm4.state.nonce_of(factory) == 1
+    assert evm4.state.sload(factory, blood_u256.ZERO) == created.to_u256()
+    assert evm4.state.nonce_of(created) == 1
+}
+
+test "eip7702_create_tx_from_delegated_sender_allowed" {
+    let a: Address = e77_authority()
+    let d: Address = Address.from_u64(0x2222)
+    let evm: Evm = e77_make_evm()
+    evm.state.set_account(a, blood_u256.ZERO, 0, delegation_code(d))
+    let tx: TxEnv = e77_tx(a, .None, 100_000)
+    tx.data.push(0x00u8) // STOP -> deploys empty code
+    let res: ExecutionResult = evm.transact(move tx)
+    assert !res.tx_invalid && e77_is_success(res)
+    let target: Address = compute_create_address(a, 0)
+    assert evm.state.nonce_of(a) == 1
+    assert evm.state.nonce_of(target) == 1
+    match res.created_address {
+        .Some(c) => { assert c == target }
+        .None => { assert false }
+    }
+}

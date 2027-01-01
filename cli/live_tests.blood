@@ -1,0 +1,623 @@
+namespace cyte
+
+// =============================================================================
+// Network-free tests for cli/live_cmd.blood: saved mainnet block/receipts
+// fixture (cli/fixtures/live-block-sample.json + live-receipts-sample.json),
+// synthetic JSON for edge cases (contract creation, missing receipts, tx cap
+// 64, unknown selectors, log/transfer caps), feed stats + deep JSON + tape.
+// =============================================================================
+
+fn lt_fixture_path(name: str) -> str needs { std.sys.Fs } {
+    let cands: Vec<str> = Vec.new<str>()
+    cands.push("cli/fixtures/${name}")
+    cands.push("fixtures/${name}")
+    cands.push("../cli/fixtures/${name}")
+    for i in 0..cands.len() {
+        let present: bool = std.sys.Fs.exists(cands[i]) catch {
+            std.sys.IoError { .. } => false
+        }
+        if present {
+            return cands[i].clone()
+        }
+    }
+    "cli/fixtures/${name}"
+}
+
+fn lt_load(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text(lt_fixture_path(name))?
+    std.json.Value.parse(text)?
+}
+
+fn lt_field_u64(obj: std.json.Value, key: str) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+fn lt_parse_pair(block_json: str, receipts_json: str) -> (std.json.Value, std.json.Value) fails { std.json.Bad } {
+    let b: std.json.Value = std.json.Value.parse(block_json)?
+    let r: std.json.Value = std.json.Value.parse(receipts_json)?
+    (b, r)
+}
+
+fn lt_make_deep_par() -> ParallelSummary {
+    let wave_counts: Vec<u64> = Vec.new<u64>()
+    wave_counts.push(4u64)
+    wave_counts.push(3u64)
+    wave_counts.push(2u64)
+    ParallelSummary {
+        ran: true,
+        tx_count: 9,
+        conflicts: 3,
+        reexecutions: 1,
+        critical_path: 2,
+        max_wave: 2,
+        serial_equivalent: true,
+        wave_counts: move wave_counts,
+        waves: Vec.new<u64>(),
+        conflict_with: Vec.new<Vec<u64>>(),
+        reexecuted: Vec.new<bool>(),
+        gas_used: Vec.new<u64>(),
+        reads: Vec.new<u64>(),
+        writes: Vec.new<u64>(),
+    }
+}
+
+fn lt_make_deep_pages() -> monocyte.PageReport {
+    monocyte.PageReport {
+        pages: Vec.new<monocyte.PageStat>(),
+        total_storage_gas: 812300,
+        total_gas_used: 2942613,
+        page_count: 34,
+    }
+}
+
+fn lt_make_deep() -> LiveDeep {
+    live_deep_from_parts(9, 9, 48321, 2942613, lt_make_deep_par(), lt_make_deep_pages())
+}
+
+test "live_t_parse_sample_block" {
+    provide { std.sys.SystemFs } {
+    let bv: std.json.Value = lt_load("live-block-sample.json")?
+    let rv: std.json.Value = lt_load("live-receipts-sample.json")?
+    let b: LiveBlock = live_parse_block(bv, rv, 1798755700812)
+
+    assert b.number == 135708776
+    assert b.hash.starts_with("0x")
+    assert b.hash.len() == 66
+    assert b.timestamp > 0
+    assert b.ingested_at_ms == 1798755700812
+    assert b.tx_count == 7
+    assert b.txs.len() == 7
+    assert b.gas_used == 2487126
+    assert b.gas_limit == 150000000
+    assert b.utilization_pct_x10 == 16
+    assert b.base_fee_wei == "100000000000"
+    assert b.burnt_fee_wei == "248712600000000000"
+    assert b.legacy + b.access + b.dynamic + b.blob + b.setcode == b.tx_count
+    assert b.log_count == 28
+    assert b.decoded_log_count == 5
+    assert b.events.len() == 2
+    assert b.events[0].kind == "Transfer"
+    assert b.events[0].count == 4
+    assert b.events[1].count == 1
+    assert b.transfers.len() == 4
+    assert b.transfers[0].token.starts_with("0x")
+    assert b.transfers[0].token.len() == 42
+    assert b.transfers[0].from.len() == 42
+    assert b.transfers[0].to.len() == 42
+    assert b.transfers[0].value.len() > 0
+    assert b.transfers[0].log_index < b.log_count
+    assert b.selectors.len() > 0 && b.selectors.len() <= 6
+    assert b.selectors[0].count >= 1
+    assert b.contracts.len() > 0 && b.contracts.len() <= 5
+    assert b.txs[0].hash.len() == 66
+    assert b.txs[0].from.len() == 42
+    assert b.txs[0].has_receipt
+    assert b.txs[b.txs.len() - 1].has_receipt
+    assert b.deep.is_none()
+    assert b.deep_error == ""
+
+    // Emitted JSON must parse and carry every contract key.
+    let doc: std.json.Value = std.json.Value.parse(live_block_json(b))?
+    assert doc.is_object()
+    assert doc.get_view("number").is_some()
+    assert doc.get_view("hash").is_some()
+    assert doc.get_view("timestamp").is_some()
+    assert doc.get_view("ingested_at_ms").is_some()
+    assert doc.get_view("tx_count").is_some()
+    assert doc.get_view("gas_used").is_some()
+    assert doc.get_view("gas_limit").is_some()
+    assert doc.get_view("utilization_pct_x10").is_some()
+    assert doc.get_view("base_fee_wei").is_some()
+    assert doc.get_view("burnt_fee_wei").is_some()
+    assert doc.get_view("tx_types").is_some()
+    assert doc.get_view("log_count").is_some()
+    assert doc.get_view("decoded_log_count").is_some()
+    assert doc.get_view("events").is_some()
+    assert doc.get_view("selectors").is_some()
+    assert doc.get_view("contracts").is_some()
+    assert doc.get_view("transfers").is_some()
+    assert doc.get_view("txs").is_some()
+    assert doc.get_view("deep").is_some()
+    assert (doc.get("deep") ?? std.json.Value.Null).is_null()
+    assert lt_field_u64(doc, "number") == 135708776
+    assert lt_field_u64(doc, "tx_count") == 7
+
+    let tt: std.json.Value = doc.get("tx_types") ?? std.json.Value.Null
+    assert tt.get_view("legacy").is_some()
+    assert tt.get_view("access").is_some()
+    assert tt.get_view("dynamic").is_some()
+    assert tt.get_view("blob").is_some()
+    assert tt.get_view("setcode").is_some()
+
+    let txs_v: std.json.Value = doc.get("txs") ?? std.json.Value.Null
+    assert txs_v.is_array()
+    assert txs_v.len() == 7
+    let t0: std.json.Value = txs_v.at(0) ?? std.json.Value.Null
+    assert t0.get_view("hash").is_some()
+    assert t0.get_view("from").is_some()
+    assert t0.get_view("to").is_some()
+    assert t0.get_view("value").is_some()
+    assert t0.get_view("type").is_some()
+    assert t0.get_view("selector").is_some()
+    assert t0.get_view("selector_name").is_some()
+    assert t0.get_view("status").is_some()
+    assert t0.get_view("gas_used").is_some()
+    assert t0.get_view("logs").is_some()
+    }
+}
+
+test "live_t_synthetic_txs_and_decoders" {
+    let acct_a: str = "0x1111111111111111111111111111111111111111"
+    let acct_b: str = "0x2222222222222222222222222222222222222222"
+    let token: str = "0x3333333333333333333333333333333333333333"
+    let bh: str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let transfer_topic: str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    let pad_a: str = "0x0000000000000000000000001111111111111111111111111111111111111111"
+    let pad_b: str = "0x0000000000000000000000002222222222222222222222222222222222222222"
+    let unk1: str = "0x00000000000000000000000000000000000000000000000000000000000000ff"
+    let unk2: str = "0x00000000000000000000000000000000000000000000000000000000000000fe"
+
+    let tx0: str = "{\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"from\":\"${acct_a}\",\"to\":null,\"value\":\"0x0\",\"type\":\"0x0\",\"input\":\"0x6080604052\"}"
+    let tx1: str = "{\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000002\",\"from\":\"${acct_a}\",\"to\":\"${token}\",\"value\":\"0x10\",\"type\":\"0x2\",\"input\":\"0xa9059cbb\"}"
+    let tx2: str = "{\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000003\",\"from\":\"${acct_a}\",\"to\":\"${acct_b}\",\"value\":\"0x0\",\"type\":\"0x0\",\"input\":\"0xdeadbeef\"}"
+    let tx3: str = "{\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000004\",\"from\":\"${acct_a}\",\"to\":\"${acct_b}\",\"value\":\"0x0\",\"type\":\"0x1\",\"input\":\"0x12\"}"
+    let tx4: str = "{\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000005\",\"from\":\"${acct_a}\",\"to\":\"${token}\",\"value\":\"0x0\",\"type\":\"0x4\",\"input\":\"0xa9059cbb\"}"
+
+    let log0: str = "{\"address\":\"${acct_a}\",\"topics\":[\"${unk1}\"],\"data\":\"0x\"}"
+    let log_tr: str = "{\"address\":\"${token}\",\"topics\":[\"${transfer_topic}\",\"${pad_a}\",\"${pad_b}\"],\"data\":\"0x00000000000000000000000000000000000000000000000000000000000f4240\"}"
+    let log1: str = "{\"address\":\"${token}\",\"topics\":[\"${unk2}\"],\"data\":\"0x\"}"
+
+    let bj: str = "{\"number\":\"0x64\",\"hash\":\"${bh}\",\"timestamp\":\"0x10\",\"gasUsed\":\"0x5208\",\"gasLimit\":\"0x8f0d180\",\"baseFeePerGas\":\"0x174876e800\",\"transactions\":["
+    bj.push(tx0)
+    bj.push(",")
+    bj.push(tx1)
+    bj.push(",")
+    bj.push(tx2)
+    bj.push(",")
+    bj.push(tx3)
+    bj.push(",")
+    bj.push(tx4)
+    bj.push("]}")
+
+    let rj: str = "[{\"status\":\"0x1\",\"gasUsed\":\"0x5208\",\"logs\":[${log0}]},{\"status\":\"0x1\",\"gasUsed\":\"0x9000\",\"logs\":[${log_tr},${log1}]},{\"status\":\"0x0\",\"gasUsed\":\"0x6000\",\"logs\":[]},{\"status\":\"0x1\",\"gasUsed\":\"0x6000\",\"logs\":[]}]"
+
+    let pair = lt_parse_pair(bj, rj)?
+    let b: LiveBlock = live_parse_block(pair.0, pair.1, 777)
+
+    assert b.number == 100
+    assert b.tx_count == 5
+    assert b.txs.len() == 5
+    assert b.gas_used == 21000
+    assert b.base_fee_wei == "100000000000"
+    assert b.burnt_fee_wei == "2100000000000000"
+    assert b.legacy == 2
+    assert b.access == 1
+    assert b.dynamic == 1
+    assert b.blob == 0
+    assert b.setcode == 1
+    assert b.log_count == 3
+    assert b.decoded_log_count == 1
+
+    // events: only known kinds; unknown logs count only in log_count
+    assert b.events.len() == 1
+    assert b.events[0].kind == "Transfer"
+    assert b.events[0].count == 1
+
+    // transfers: structured ERC-20 Transfer, block-level log index
+    assert b.transfers.len() == 1
+    assert b.transfers[0].token == token
+    assert b.transfers[0].from == acct_a
+    assert b.transfers[0].to == acct_b
+    assert b.transfers[0].value == "1000000"
+    assert b.transfers[0].log_index == 1
+
+    // selectors: tx1 + tx4 share a9059cbb (all txs counted), tx2 unknown, tx3 short input
+    assert b.selectors.len() == 2
+    assert b.selectors[0].selector == "0xa9059cbb"
+    assert b.selectors[0].name == "transfer"
+    assert b.selectors[0].count == 2
+    assert b.selectors[1].selector == "0xdeadbeef"
+    assert b.selectors[1].name == ""
+    assert b.selectors[1].count == 1
+
+    // contracts: token (2 tx, 2 logs) > acct_b (2 tx, 0 logs) > acct_a (0 tx, 1 log)
+    assert b.contracts.len() == 3
+    assert b.contracts[0].address == token
+    assert b.contracts[0].tx_count == 2
+    assert b.contracts[0].logs == 2
+    assert b.contracts[1].address == acct_b
+    assert b.contracts[1].tx_count == 2
+    assert b.contracts[1].logs == 0
+    assert b.contracts[2].address == acct_a
+    assert b.contracts[2].tx_count == 0
+    assert b.contracts[2].logs == 1
+
+    // per-tx addendum
+    assert b.txs[0].to.is_none()
+    assert b.txs[0].selector.is_none()
+    assert b.txs[0].tx_type == "legacy"
+    assert b.txs[0].has_receipt
+    assert b.txs[0].status_ok
+    assert b.txs[0].gas_used == 21000
+    assert b.txs[0].logs == 1
+    assert b.txs[1].to == .Some(token.clone())
+    assert b.txs[1].tx_type == "dynamic"
+    assert b.txs[1].selector == .Some("0xa9059cbb")
+    assert b.txs[1].selector_name == .Some("transfer")
+    assert b.txs[1].gas_used == 0x9000
+    assert b.txs[1].logs == 2
+    assert b.txs[2].tx_type == "legacy"
+    assert b.txs[2].has_receipt
+    assert !b.txs[2].status_ok
+    assert b.txs[3].tx_type == "access"
+    assert b.txs[3].selector.is_none()
+    assert b.txs[4].tx_type == "setcode"
+    assert b.txs[4].selector == .Some("0xa9059cbb")
+    assert !b.txs[4].has_receipt
+
+    // JSON nulls for creation `to`, unknown selector name, missing receipt
+    let doc: std.json.Value = std.json.Value.parse(live_block_json(b))?
+    let txs_v: std.json.Value = doc.get("txs") ?? std.json.Value.Null
+    let t0: std.json.Value = txs_v.at(0) ?? std.json.Value.Null
+    assert (t0.get("to") ?? std.json.Value.Null).is_null()
+    assert (t0.get("selector") ?? std.json.Value.Null).is_null()
+    assert (t0.get("selector_name") ?? std.json.Value.Null).is_null()
+    let t1: std.json.Value = txs_v.at(1) ?? std.json.Value.Null
+    assert (t1.get("to") ?? std.json.Value.Null).as_str() == .Some(token)
+    assert (t1.get("selector") ?? std.json.Value.Null).as_str() == .Some("0xa9059cbb")
+    assert (t1.get("selector_name") ?? std.json.Value.Null).as_str() == .Some("transfer")
+    assert (t1.get("status") ?? std.json.Value.Null).as_str() == .Some("ok")
+    let t2: std.json.Value = txs_v.at(2) ?? std.json.Value.Null
+    assert (t2.get("status") ?? std.json.Value.Null).as_str() == .Some("revert")
+    let t4: std.json.Value = txs_v.at(4) ?? std.json.Value.Null
+    assert (t4.get("status") ?? std.json.Value.Null).is_null()
+    assert (t4.get("gas_used") ?? std.json.Value.Null).is_null()
+    assert (t4.get("logs") ?? std.json.Value.Null).is_null()
+    assert t4.get_view("status").is_some()
+
+    let sel_v: std.json.Value = doc.get("selectors") ?? std.json.Value.Null
+    let s1: std.json.Value = sel_v.at(1) ?? std.json.Value.Null
+    assert (s1.get("name") ?? std.json.Value.Null).is_null()
+}
+
+test "live_t_tx_cap_64_and_selector_totals" {
+    let acct_a: str = "0x1111111111111111111111111111111111111111"
+    let token: str = "0x3333333333333333333333333333333333333333"
+    let bh: str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tx: str = "{\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"from\":\"${acct_a}\",\"to\":\"${token}\",\"value\":\"0x0\",\"type\":\"0x2\",\"input\":\"0xa9059cbb\"}"
+    let bj: str = "{\"number\":\"0x65\",\"hash\":\"${bh}\",\"timestamp\":\"0x11\",\"gasUsed\":\"0x0\",\"gasLimit\":\"0x8f0d180\",\"baseFeePerGas\":\"0x174876e800\",\"transactions\":["
+    for i in 0..70u64 {
+        if i > 0u64 {
+            bj.push(",")
+        }
+        bj.push(tx)
+    }
+    bj.push("]}")
+    let pair = lt_parse_pair(bj, "[]")?
+    let b: LiveBlock = live_parse_block(pair.0, pair.1, 1000)
+    assert b.tx_count == 70
+    assert b.txs.len() == 64
+    assert b.dynamic == 70
+    assert b.selectors.len() == 1
+    assert b.selectors[0].selector == "0xa9059cbb"
+    assert b.selectors[0].count == 70
+    assert b.contracts[0].address == token
+    assert b.contracts[0].tx_count == 70
+    let doc: std.json.Value = std.json.Value.parse(live_block_json(b))?
+    let txs_v: std.json.Value = doc.get("txs") ?? std.json.Value.Null
+    assert txs_v.len() == 64
+    assert lt_field_u64(doc, "tx_count") == 70
+}
+
+test "live_t_events_and_transfer_caps" {
+    let acct_a: str = "0x1111111111111111111111111111111111111111"
+    let token: str = "0x3333333333333333333333333333333333333333"
+    let bh: str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let transfer_topic: str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    let approval_topic: str = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"
+    let pad_a: str = "0x0000000000000000000000001111111111111111111111111111111111111111"
+    let pad_b: str = "0x0000000000000000000000002222222222222222222222222222222222222222"
+    let pad_zero_digits: str = "0x000000000000000000000000000000000000000000000000000000000000000"
+    let unk: str = "0x00000000000000000000000000000000000000000000000000000000000000fe"
+
+    let logs: str = "["
+    let first: bool = true
+    for i in 0..6u64 {
+        if !first {
+            logs.push(",")
+        }
+        first = false
+        logs.push("{\"address\":\"${token}\",\"topics\":[\"${transfer_topic}\",\"${pad_a}\",\"${pad_b}\"],\"data\":\"${pad_zero_digits}${i + 1u64}\"}")
+    }
+    logs.push(",{\"address\":\"${token}\",\"topics\":[\"${approval_topic}\",\"${pad_a}\",\"${pad_b}\"],\"data\":\"${pad_zero_digits}0\"}")
+    for _ in 0..3u64 {
+        logs.push(",{\"address\":\"${token}\",\"topics\":[\"${unk}\"],\"data\":\"0x\"}")
+    }
+    logs.push("]")
+
+    let tx: str = "{\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"from\":\"${acct_a}\",\"to\":\"${token}\",\"value\":\"0x0\",\"type\":\"0x2\",\"input\":\"0xa9059cbb\"}"
+    let bj: str = "{\"number\":\"0x66\",\"hash\":\"${bh}\",\"timestamp\":\"0x12\",\"gasUsed\":\"0x5208\",\"gasLimit\":\"0x8f0d180\",\"baseFeePerGas\":\"0x174876e800\",\"transactions\":[${tx}]}"
+    let rj: str = "[{\"status\":\"0x1\",\"gasUsed\":\"0x5208\",\"logs\":${logs}}]"
+    let pair = lt_parse_pair(bj, rj)?
+    let b: LiveBlock = live_parse_block(pair.0, pair.1, 1000)
+
+    assert b.log_count == 10
+    assert b.decoded_log_count == 7
+    assert b.events.len() == 2
+    assert b.events[0].kind == "Transfer"
+    assert b.events[0].count == 6
+    assert b.events[1].kind == "Approval"
+    assert b.events[1].count == 1
+    assert b.transfers.len() == 4
+    assert b.transfers[0].value == "1"
+    assert b.transfers[0].log_index == 0
+    assert b.transfers[3].value == "4"
+    assert b.transfers[3].log_index == 3
+}
+
+test "live_t_stats_feed_and_ring" {
+    provide { std.sys.SystemFs } {
+    let bv: std.json.Value = lt_load("live-block-sample.json")?
+    let rv: std.json.Value = lt_load("live-receipts-sample.json")?
+    let b1: LiveBlock = live_parse_block(bv, rv, 100000)
+    let b2: LiveBlock = live_parse_block(bv, rv, 103000)
+    let b3: LiveBlock = live_parse_block(bv, rv, 106000)
+    let sel_selector: str = b3.selectors[0].selector.clone()
+    let sel_name: str = b3.selectors[0].name.clone()
+    let sel_count: u64 = b3.selectors[0].count
+    let con_addr: str = b3.contracts[0].address.clone()
+    let con_tx: u64 = b3.contracts[0].tx_count
+    let con_logs: u64 = b3.contracts[0].logs
+
+    let ring: Vec<LiveBlock> = Vec.new<LiveBlock>()
+    live_ring_push(mut ring, move b1, 40u64)
+    live_ring_push(mut ring, move b2, 40u64)
+    live_ring_push(mut ring, move b3, 40u64)
+    assert ring.len() == 3
+
+    let feed_text: str = live_format_feed(ring, "https://rpc.monad.xyz", 200000)
+    let feed: std.json.Value = std.json.Value.parse(feed_text)?
+    assert feed.is_object()
+    assert lt_field_u64(feed, "schema") == 1
+    assert lt_field_u64(feed, "generated_at_ms") == 200000
+    assert (feed.get("rpc") ?? std.json.Value.Null).as_str() == .Some("https://rpc.monad.xyz")
+    assert lt_field_u64(feed, "head") == 135708776
+
+    let blocks_v: std.json.Value = feed.get("blocks") ?? std.json.Value.Null
+    assert blocks_v.len() == 3
+    let fb0: std.json.Value = blocks_v.at(0) ?? std.json.Value.Null
+    let fb2: std.json.Value = blocks_v.at(2) ?? std.json.Value.Null
+    assert lt_field_u64(fb0, "ingested_at_ms") == 106000
+    assert lt_field_u64(fb2, "ingested_at_ms") == 100000
+
+    let db_v: std.json.Value = feed.get("deep_blocks") ?? std.json.Value.Null
+    assert db_v.len() == 0
+
+    let stats: std.json.Value = feed.get("stats") ?? std.json.Value.Null
+    assert lt_field_u64(stats, "window_blocks") == 3
+    assert lt_field_u64(stats, "window_s") == 6
+    assert lt_field_u64(stats, "tps_x10") == 35
+    assert lt_field_u64(stats, "gas_per_s") == 1243563
+    assert lt_field_u64(stats, "deep_count") == 0
+    assert lt_field_u64(stats, "deep_parallelism_avg_x100") == 0
+    let top_s: std.json.Value = stats.get("top_selectors") ?? std.json.Value.Null
+    assert top_s.len() > 0
+    let ts0: std.json.Value = top_s.at(0) ?? std.json.Value.Null
+    assert (ts0.get("selector") ?? std.json.Value.Null).as_str() == .Some(sel_selector)
+    assert lt_field_u64(ts0, "count") == sel_count * 3u64
+    if sel_name != "" {
+        assert (ts0.get("name") ?? std.json.Value.Null).as_str() == .Some(sel_name)
+    }
+    let top_c: std.json.Value = stats.get("top_contracts") ?? std.json.Value.Null
+    assert top_c.len() > 0
+    let tc0: std.json.Value = top_c.at(0) ?? std.json.Value.Null
+    assert (tc0.get("address") ?? std.json.Value.Null).as_str() == .Some(con_addr)
+    assert lt_field_u64(tc0, "tx_count") == con_tx * 3u64
+    assert lt_field_u64(tc0, "logs") == con_logs * 3u64
+
+    // patch a deep result into the middle block and refresh the feed
+    let d: LiveDeep = lt_make_deep()
+    ring[1].deep = .Some(d)
+    let feed2: std.json.Value = std.json.Value.parse(live_format_feed(ring, "https://rpc.monad.xyz", 200001))?
+    let db2: std.json.Value = feed2.get("deep_blocks") ?? std.json.Value.Null
+    assert db2.len() == 1
+    let db0: std.json.Value = db2.at(0) ?? std.json.Value.Null
+    assert lt_field_u64(db0, "number") == 135708776
+    let deep_v: std.json.Value = db0.get("deep") ?? std.json.Value.Null
+    assert deep_v.is_object()
+    assert lt_field_u64(deep_v, "parallelism_x100") == 450
+    assert lt_field_u64(deep_v, "page_gas_pct_x10") == 276
+    assert lt_field_u64(deep_v, "waves") == 3
+    let stats2: std.json.Value = feed2.get("stats") ?? std.json.Value.Null
+    assert lt_field_u64(stats2, "deep_count") == 1
+    assert lt_field_u64(stats2, "deep_parallelism_avg_x100") == 450
+    }
+}
+
+test "live_t_deep_json_and_tape" {
+    provide { std.sys.SystemFs } {
+    let d: LiveDeep = lt_make_deep()
+    assert d.matched == 9
+    assert d.total == 9
+    assert d.steps == 48321
+    assert d.gas_used == 2942613
+    assert d.conflicts == 3
+    assert d.reexecutions == 1
+    assert d.critical_path == 2
+    assert d.waves == 3
+    assert d.parallelism_x100 == 450
+    assert d.pages == 34
+    assert d.page_gas == 812300
+    assert d.page_gas_pct_x10 == 276
+    assert d.serial_equivalent
+
+    let dj: std.json.Value = std.json.Value.parse(live_deep_json(d))?
+    assert dj.len() == 13
+    assert lt_field_u64(dj, "parallelism_x100") == 450
+    assert lt_field_u64(dj, "page_gas_pct_x10") == 276
+    assert (dj.get("serial_equivalent") ?? std.json.Value.Null).as_bool() == .Some(true)
+
+    assert live_format_gas(2942613) == "2.9M"
+    assert live_format_gas(2487126) == "2.4M"
+    assert live_format_gas(5208) == "5.2K"
+    assert live_format_gas(999) == "999"
+    assert live_speedup_str(450) == "4.5×"
+    assert live_speedup_str(320) == "3.2×"
+
+    let bv: std.json.Value = lt_load("live-block-sample.json")?
+    let rv: std.json.Value = lt_load("live-receipts-sample.json")?
+    let b: LiveBlock = live_parse_block(bv, rv, 1798755700812)
+    let line: str = live_tape_line(b)
+    assert line.starts_with("#135708776 · 7 tx · 2.4M gas (1.6%)")
+    assert line.contains("Transfer×4")
+    assert !line.contains("deep")
+
+    let dl: str = live_deep_line(135708776, d, 812)
+    assert dl.contains("9/9 matched")
+    assert dl.contains("4.5× parallel")
+    assert dl.contains("812 ms")
+
+    b.deep = .Some(d)
+    let line2: str = live_tape_line(b)
+    assert line2.contains("4.5× deep")
+    let bj: std.json.Value = std.json.Value.parse(live_block_json(b))?
+    assert bj.get_view("deep").is_some()
+    assert (bj.get("deep") ?? std.json.Value.Null).is_object()
+
+    // deep failure: deep null + deep_error kept
+    b.deep = .None
+    b.deep_error = "boom"
+    let ej: str = live_block_json(b)
+    assert ej.contains("\"deep\":null,\"deep_error\":\"boom\"")
+    }
+}
+
+test "live_t_ring_caps_and_deep_candidate" {
+    provide { std.sys.SystemFs } {
+    let bv: std.json.Value = lt_load("live-block-sample.json")?
+    let rv: std.json.Value = lt_load("live-receipts-sample.json")?
+    let ring: Vec<LiveBlock> = Vec.new<LiveBlock>()
+    for i in 0..5u64 {
+        let b: LiveBlock = live_parse_block(bv, rv, 1000u64 + i)
+        b.number = 10u64 + i
+        live_ring_push(mut ring, move b, 3u64)
+    }
+    assert ring.len() == 3
+    let feed: std.json.Value = std.json.Value.parse(live_format_feed(ring, "r", 5000))?
+    let bv2: std.json.Value = feed.get("blocks") ?? std.json.Value.Null
+    assert bv2.len() == 3
+    assert lt_field_u64(bv2.at(0) ?? std.json.Value.Null, "number") == 14
+    assert lt_field_u64(bv2.at(1) ?? std.json.Value.Null, "number") == 13
+    assert lt_field_u64(bv2.at(2) ?? std.json.Value.Null, "number") == 12
+    assert lt_field_u64(feed, "head") == 14
+    }
+}
+
+test "live_t_deep_candidate_order_and_errors" {
+    provide { std.sys.SystemFs } {
+    let bv: std.json.Value = lt_load("live-block-sample.json")?
+    let rv: std.json.Value = lt_load("live-receipts-sample.json")?
+    let ring: Vec<LiveBlock> = Vec.new<LiveBlock>()
+    let b1: LiveBlock = live_parse_block(bv, rv, 1000)
+    b1.number = 8u64
+    let b2: LiveBlock = live_parse_block(bv, rv, 1001)
+    b2.number = 16u64
+    let b3: LiveBlock = live_parse_block(bv, rv, 1002)
+    b3.number = 24u64
+    live_ring_push(mut ring, move b1, 40u64)
+    live_ring_push(mut ring, move b2, 40u64)
+    live_ring_push(mut ring, move b3, 40u64)
+
+    assert live_find_deep_candidate(ring, 0u64) == .None
+    assert live_find_deep_candidate(ring, 8u64) == .Some(2u64)
+    ring[2].deep = .Some(lt_make_deep())
+    assert live_find_deep_candidate(ring, 8u64) == .Some(1u64)
+    ring[1].deep = .Some(lt_make_deep())
+    assert live_find_deep_candidate(ring, 8u64) == .Some(0u64)
+    ring[0].deep_error = "failed"
+    assert live_find_deep_candidate(ring, 8u64) == .None
+    assert live_find_deep_candidate(ring, 4u64) == .None
+    }
+}
+
+test "live_t_deep_blocks_cap_24" {
+    provide { std.sys.SystemFs } {
+    let bv: std.json.Value = lt_load("live-block-sample.json")?
+    let rv: std.json.Value = lt_load("live-receipts-sample.json")?
+    let ring: Vec<LiveBlock> = Vec.new<LiveBlock>()
+    for i in 0..30u64 {
+        let b: LiveBlock = live_parse_block(bv, rv, 1000u64 + i)
+        b.number = 2000u64 + i
+        b.deep = .Some(lt_make_deep())
+        live_ring_push(mut ring, move b, 40u64)
+    }
+    let feed: std.json.Value = std.json.Value.parse(live_format_feed(ring, "r", 9000))?
+    let db: std.json.Value = feed.get("deep_blocks") ?? std.json.Value.Null
+    assert db.len() == 24
+    assert lt_field_u64(db.at(0) ?? std.json.Value.Null, "number") == 2029
+    assert lt_field_u64(db.at(23) ?? std.json.Value.Null, "number") == 2006
+    let stats: std.json.Value = feed.get("stats") ?? std.json.Value.Null
+    assert lt_field_u64(stats, "deep_count") == 24
+    assert lt_field_u64(stats, "deep_parallelism_avg_x100") == 450
+    }
+}
+
+test "live_t_batch_item_and_get" {
+    let batch_json: str = "[{\"jsonrpc\":\"2.0\",\"result\":\"0x8f\",\"id\":1},{\"jsonrpc\":\"2.0\",\"result\":null,\"id\":2},{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"boom\"},\"id\":3}]"
+    let batch: std.json.Value = std.json.Value.parse(batch_json)?
+    let a: RpcItem = rpc_batch_get(batch, 1u64)
+    assert a.ok
+    assert a.result.as_str() == .Some("0x8f")
+    let b: RpcItem = rpc_batch_get(batch, 2u64)
+    assert b.ok
+    assert b.result.is_null()
+    let c: RpcItem = rpc_batch_get(batch, 3u64)
+    assert !c.ok
+    assert c.error == "boom"
+    let d: RpcItem = rpc_batch_get(batch, 9u64)
+    assert !d.ok
+    assert d.error.contains("missing")
+    let item: str = rpc_batch_item(7u64, "eth_blockNumber", "[]")
+    assert item.contains("\"id\":7")
+    assert item.contains("\"method\":\"eth_blockNumber\"")
+    let obj: std.json.Value = std.json.Value.parse(item)?
+    assert obj.get_view("jsonrpc").is_some()
+    assert obj.get_view("method").is_some()
+    assert obj.get_view("params").is_some()
+}
+
+test "live_t_tx_type_names_and_str_order" {
+    assert live_tx_type_name(0) == "legacy"
+    assert live_tx_type_name(1) == "access"
+    assert live_tx_type_name(2) == "dynamic"
+    assert live_tx_type_name(3) == "blob"
+    assert live_tx_type_name(4) == "setcode"
+    assert live_tx_type_name(9) == "legacy"
+    assert live_str_lt("0xaa", "0xab")
+    assert !live_str_lt("0xab", "0xaa")
+    assert live_str_lt("abc", "abcd")
+    assert !live_str_lt("abc", "abc")
+}

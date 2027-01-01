@@ -1,0 +1,499 @@
+namespace cyte
+
+// =============================================================================
+// `cyte trace <txhash> [--rpc URL] [--json] [--opcodes] [--limit N]`
+//
+// Fetches a real Monad mainnet transaction with its prestateTracer snapshot
+// (cli/rpc.blood: fetch_tx_replay_checked), selects the historical Monad EVM
+// revision using the block timestamp, and
+// compares the replay against the on-chain receipt (status + logs).
+// =============================================================================
+
+const TRACE_DEFAULT_LIMIT: u64 = 200
+const TRACE_MAX_LIMIT: u64 = 200_000
+
+pub struct TraceReplayReport {
+    pub replay_spec: monocyte.SpecId
+    pub res: monocyte.ExecutionResult
+    pub hash: str
+    pub tx_type: u8
+    pub from: monocyte.Address
+    pub to: Option<monocyte.Address>
+    pub value: blood_u256.U256
+    pub gas_limit: u64
+    pub nonce: u64
+    pub gas_price: blood_u256.U256
+    pub max_priority: Option<blood_u256.U256>
+    pub block_number: blood_u256.U256
+    pub block_timestamp: blood_u256.U256
+    pub block_coinbase: monocyte.Address
+    pub basefee: blood_u256.U256
+    pub prestate_accounts: u64
+    pub prestate_slots: u64
+    pub receipt_status_ok: bool
+    pub receipt_gas_used: u64
+    pub expected_logs: Vec<monocyte.Log>
+    pub calldata_len: u64
+    pub calldata_sel: Vec<u8>
+}
+
+fn trace_write_line(s: str) needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1)
+    buf.push_str(s)
+    buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(buf)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cyte: stdout write failed")
+        }
+    }
+}
+
+/// Structural equality of two log lists (address, topics in order, data bytes).
+pub fn logs_equal(a: [monocyte.Log], b: [monocyte.Log]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].address != b[i].address {
+            return false
+        }
+        if a[i].topics.len() != b[i].topics.len() {
+            return false
+        }
+        for ti in 0..a[i].topics.len() {
+            if a[i].topics[ti] != b[i].topics[ti] {
+                return false
+            }
+        }
+        if a[i].data != b[i].data {
+            return false
+        }
+    }
+    true
+}
+
+pub fn format_log_line(l: monocyte.Log) -> str {
+    let s: str = "address=${l.address.to_hex()} topics=["
+    for ti in 0..l.topics.len() {
+        if ti > 0 {
+            s.push(",")
+        }
+        s.push(l.topics[ti].to_hex())
+    }
+    s.push("] data=${monocyte.hex_encode_prefixed(l.data)}")
+    s
+}
+
+fn format_log_json(l: monocyte.Log) -> str {
+    let s: str = "{\"address\":\"${l.address.to_hex()}\",\"topics\":["
+    for ti in 0..l.topics.len() {
+        if ti > 0 {
+            s.push(",")
+        }
+        s.push("\"${l.topics[ti].to_hex()}\"")
+    }
+    s.push("],\"data\":\"${monocyte.hex_encode_prefixed(l.data)}\"}")
+    s
+}
+
+fn trace_step_top_str(top: Option<blood_u256.U256>) -> str {
+    match top {
+        .Some(v) => v.to_hex()
+        .None => "-"
+    }
+}
+
+fn trace_step_top_json(top: Option<blood_u256.U256>) -> str {
+    match top {
+        .Some(v) => "\"${v.to_hex()}\""
+        .None => "null"
+    }
+}
+
+fn trace_run_replay(move data: ReplayTxData, trace_on: bool) -> TraceReplayReport {
+    let hash: str = data.hash.clone()
+    let tx_type: u8 = data.tx_type
+    let from: monocyte.Address = data.tx.caller
+    let to_opt: Option<monocyte.Address> = data.tx.to
+    let value: blood_u256.U256 = data.tx.value
+    let gas_limit: u64 = data.tx.gas_limit
+    let nonce: u64 = data.tx.nonce
+    let gas_price: blood_u256.U256 = data.tx.gas_price
+    let max_priority: Option<blood_u256.U256> = data.tx.max_priority_fee_per_gas
+    let block_number: blood_u256.U256 = data.block.number
+    let block_timestamp: blood_u256.U256 = data.block.timestamp
+    let block_coinbase: monocyte.Address = data.block.coinbase
+    let basefee: blood_u256.U256 = data.block.basefee
+    let prestate_accounts: u64 = data.prestate_accounts
+    let prestate_slots: u64 = data.prestate_slots
+    let receipt_status_ok: bool = data.receipt_status_ok
+    let receipt_gas_used: u64 = data.receipt_gas_used
+    let expected_logs: Vec<monocyte.Log> = move data.receipt_logs
+    let calldata_len: u64 = data.tx.data.len()
+    let calldata_sel: Vec<u8> = Vec.new<u8>()
+    let sel_take: u64 = if calldata_len < 4 { calldata_len } else { 4 }
+    for si in 0..sel_take {
+        calldata_sel.push(data.tx.data[si])
+    }
+
+    let replay_spec: monocyte.SpecId = replay_spec_for_header(block_timestamp)
+    let evm: monocyte.Evm = monocyte.Evm.with_env(replay_spec, move data.block, move data.state)
+    evm.trace_enabled = trace_on
+    let res: monocyte.ExecutionResult = evm.transact(move data.tx)
+    TraceReplayReport {
+        replay_spec,
+        res: move res,
+        hash: move hash,
+        tx_type,
+        from,
+        to: to_opt,
+        value,
+        gas_limit,
+        nonce,
+        gas_price,
+        max_priority,
+        block_number,
+        block_timestamp,
+        block_coinbase,
+        basefee,
+        prestate_accounts,
+        prestate_slots,
+        receipt_status_ok,
+        receipt_gas_used,
+        expected_logs: move expected_logs,
+        calldata_len,
+        calldata_sel,
+    }
+}
+
+fn trace_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: cyte trace <txhash> [--rpc URL] [--json] [--opcodes] [--limit N]")
+}
+
+priv fn trace_execute(tx_hash: str, rpc_url: str, json_out: bool, want_opcodes: bool, limit: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let data: ReplayTxData = fetch_tx_replay_checked(tx_hash, rpc_url) catch {
+        RpcError { message } => {
+            std.sys.Stdio.eprintln("cyte: ${message}")
+            if json_out {
+                trace_write_line("{\"ok\":false,\"command\":\"trace\",\"tx\":\"${rpc_json_escape(tx_hash)}\",\"error\":\"${rpc_json_escape(message)}\"}")
+            }
+            return 1u8
+        }
+    }
+
+    // The call-frame tree is shown in the default text output and in --json,
+    // so tracing is always recorded (--opcodes/--limit only gate step printing).
+    let trace_on: bool = true
+    let rep: TraceReplayReport = trace_run_replay(move data, trace_on)
+
+    let replayed_ok: bool = false
+    let outcome_kind: str = "halt"
+    let outcome_detail: str = ""
+    let return_data: Vec<u8> = Vec.new<u8>()
+    match rep.res.outcome {
+        .Success { reason, output } => {
+            replayed_ok = true
+            outcome_kind = "success"
+            outcome_detail = "SUCCESS (${std.text.show(reason)})"
+            return_data = move output
+        }
+        .Revert { output } => {
+            outcome_kind = "revert"
+            outcome_detail = "REVERT"
+            return_data = move output
+        }
+        .Halt { reason } => {
+            outcome_kind = "halt"
+            outcome_detail = "HALT (${std.text.show(reason)})"
+        }
+    }
+
+    let root_tree_outcome: str = if outcome_kind == "revert" { "revert" } else if outcome_kind == "halt" { "halt" } else { "ok" }
+    let call_frames: Vec<CallFrameNode> = build_call_tree_with_root(rep.res.trace.view_of(), root_tree_outcome)
+
+    let log_decodes: Vec<LogDecode> = Vec.new<LogDecode>()
+    for li in 0..rep.res.logs.len() {
+        match decode_log(li, rep.res.logs[li]) {
+            .Some(d) => {
+                log_decodes.push(d)
+            }
+            .None => { }
+        }
+    }
+
+    let revert_kind: str = ""
+    let revert_text: str = ""
+    if outcome_kind == "revert" {
+        let rd: RevertDecode = decode_revert_reason(return_data.view_of())
+        revert_kind = rd.kind
+        revert_text = rd.text
+    }
+
+    let sel_hex: str = selector_hex(rep.calldata_sel.view_of())
+    let sel_opt: Option<SelectorInfo> = lookup_selector(rep.calldata_sel.view_of())
+
+    let status_match: bool = replayed_ok == rep.receipt_status_ok && !rep.res.tx_invalid
+    let logs_match: bool = logs_equal(rep.res.logs, rep.expected_logs)
+    let all_match: bool = status_match && logs_match
+    let exit_code: u8 = if all_match {
+        0u8
+    } else {
+        1u8
+    }
+
+    let block_num: u64 = monocyte.u256_to_u64_opt(rep.block_number) ?? 0
+    let block_ts: u64 = monocyte.u256_to_u64_opt(rep.block_timestamp) ?? 0
+    let to_hex_str: str = match rep.to {
+        .Some(a) => a.to_hex()
+        .None => "(create)"
+    }
+    let max_prio_str: str = match rep.max_priority {
+        .Some(v) => v.to_hex()
+        .None => "-"
+    }
+    let total_steps: u64 = rep.res.trace.len()
+    let shown_steps: u64 = if limit < total_steps { limit } else { total_steps }
+
+    if json_out {
+        let j: str = "{"
+        j.push("\"ok\":true")
+        j.push(",\"command\":\"trace\"")
+        j.push(",\"tx\":\"${rep.hash}\"")
+        j.push(",\"type\":${rep.tx_type}")
+        j.push(",\"spec\":\"${audit_spec_name(rep.replay_spec)}\"")
+        j.push(",\"block\":${block_num}")
+        j.push(",\"block_hex\":\"${rep.block_number.to_hex()}\"")
+        j.push(",\"block_timestamp\":${block_ts}")
+        j.push(",\"coinbase\":\"${rep.block_coinbase.to_hex()}\"")
+        j.push(",\"from\":\"${rep.from.to_hex()}\"")
+        if rep.to is .Some(_) {
+            j.push(",\"to\":\"${to_hex_str}\"")
+        } else {
+            j.push(",\"to\":null")
+        }
+        j.push(",\"value\":\"${rep.value.to_hex()}\"")
+        j.push(",\"nonce\":${rep.nonce}")
+        j.push(",\"gas_limit\":${rep.gas_limit}")
+        j.push(",\"gas_price\":\"${rep.gas_price.to_hex()}\"")
+        if rep.max_priority is .Some(_) {
+            j.push(",\"max_priority_fee_per_gas\":\"${max_prio_str}\"")
+        } else {
+            j.push(",\"max_priority_fee_per_gas\":null")
+        }
+        j.push(",\"basefee\":\"${rep.basefee.to_hex()}\"")
+        j.push(",\"prestate_accounts\":${rep.prestate_accounts}")
+        j.push(",\"prestate_slots\":${rep.prestate_slots}")
+        j.push(",\"status\":\"${outcome_kind}\"")
+        j.push(",\"status_detail\":\"${rpc_json_escape(outcome_detail)}\"")
+        j.push(",\"tx_invalid\":${if rep.res.tx_invalid { "true" } else { "false" }}")
+        j.push(",\"replayed_status_ok\":${if replayed_ok { "true" } else { "false" }}")
+        j.push(",\"receipt_status_ok\":${if rep.receipt_status_ok { "true" } else { "false" }}")
+        j.push(",\"status_match\":${if status_match { "true" } else { "false" }}")
+        j.push(",\"logs_match\":${if logs_match { "true" } else { "false" }}")
+        j.push(",\"logs_replayed\":${rep.res.logs.len()}")
+        j.push(",\"logs_expected\":${rep.expected_logs.len()}")
+        j.push(",\"gas_used\":${rep.res.gas_used}")
+        j.push(",\"gas_remaining\":${rep.res.gas_remaining}")
+        j.push(",\"gas_refunded\":${rep.res.gas_refunded}")
+        j.push(",\"receipt_gas_used\":${rep.receipt_gas_used}")
+        j.push(",\"return_data\":\"${monocyte.hex_encode_prefixed(return_data)}\"")
+        j.push(",\"step_count\":${total_steps}")
+        j.push(",\"steps_shown\":${if want_opcodes { shown_steps } else { 0u64 }}")
+        j.push(",\"logs\":[")
+        for li in 0..rep.res.logs.len() {
+            if li > 0 {
+                j.push(",")
+            }
+            j.push(format_log_json(rep.res.logs[li]))
+        }
+        j.push("]")
+        j.push(",\"receipt_logs\":[")
+        for li in 0..rep.expected_logs.len() {
+            if li > 0 {
+                j.push(",")
+            }
+            j.push(format_log_json(rep.expected_logs[li]))
+        }
+        j.push("]")
+        if want_opcodes {
+            j.push(",\"steps\":[")
+            for si in 0..shown_steps {
+                let st = rep.res.trace[si]
+                if si > 0 {
+                    j.push(",")
+                }
+                j.push("{\"pc\":${st.pc},\"opcode\":${st.opcode},\"op\":\"${opcode_name(st.opcode)}\",\"gas_left\":${st.gas_remaining},\"sp\":${st.stack_depth},\"top\":${trace_step_top_json(st.top)},\"mem\":${st.mem_size},\"depth\":${st.depth}}")
+            }
+            j.push("]")
+        }
+        if sel_hex == "" {
+            j.push(",\"selector\":null")
+        } else {
+            j.push(",\"selector\":\"${sel_hex}\"")
+        }
+        if sel_opt is .Some(si) {
+            j.push(",\"selector_name\":\"${si.name}\"")
+            j.push(",\"selector_signature\":\"${rpc_json_escape(si.signature)}\"")
+        } else {
+            j.push(",\"selector_name\":null")
+            j.push(",\"selector_signature\":null")
+        }
+        if outcome_kind == "revert" {
+            j.push(",\"revert_reason_kind\":\"${revert_kind}\"")
+            j.push(",\"revert_reason\":\"${rpc_json_escape(revert_text)}\"")
+        } else {
+            j.push(",\"revert_reason_kind\":null")
+            j.push(",\"revert_reason\":null")
+        }
+        let frames_n: u64 = call_frames.len()
+        j.push(",\"call_tree_frames\":${frames_n}")
+        j.push(",\"call_tree\":${call_tree_json(call_frames)}")
+        j.push(",\"log_decodes\":[")
+        for di in 0..log_decodes.len() {
+            if di > 0 {
+                j.push(",")
+            }
+            let ld = log_decodes[di]
+            j.push("{\"index\":${ld.index},\"kind\":\"${ld.kind}\",\"text\":\"${rpc_json_escape(ld.text)}\"}")
+        }
+        j.push("]")
+        j.push("}")
+        trace_write_line(j)
+        return exit_code
+    }
+
+    // ---- human-readable report ----
+    trace_write_line("tx: ${rep.hash}  type: ${rep.tx_type}")
+    trace_write_line("block: ${block_num} (${rep.block_number.to_hex()})  timestamp: ${block_ts}  coinbase: ${rep.block_coinbase.to_hex()}")
+    trace_write_line("from: ${rep.from.to_hex()}  to: ${to_hex_str}  value: ${rep.value.to_hex()} wei  nonce: ${rep.nonce}")
+    if sel_hex != "" {
+        if sel_opt is .Some(si) {
+            trace_write_line("selector: ${sel_hex} → ${si.name} (${si.signature})")
+        } else {
+            trace_write_line("selector: ${sel_hex} (unknown)")
+        }
+    }
+    trace_write_line("gas_limit: ${rep.gas_limit}  gas_price(maxFee): ${rep.gas_price.to_hex()}  max_priority_fee: ${max_prio_str}  basefee: ${rep.basefee.to_hex()}")
+    trace_write_line("prestate: ${rep.prestate_accounts} accounts, ${rep.prestate_slots} slots  | spec: ${audit_spec_name(rep.replay_spec)}")
+    trace_write_line("replay: ${outcome_detail}  gas_used=${rep.res.gas_used} gas_remaining=${rep.res.gas_remaining} refunded=${rep.res.gas_refunded} steps=${total_steps}")
+    if outcome_kind == "revert" {
+        if revert_kind == "empty" {
+            trace_write_line("revert_reason: (empty)")
+        } else {
+            trace_write_line("revert_reason: ${revert_text}")
+        }
+    }
+
+    let receipt_status_str: str = if rep.receipt_status_ok { "1 (ok)" } else { "0 (failed)" }
+    let charge_on_limit: str = if rep.receipt_gas_used == rep.gas_limit { "yes" } else { "no" }
+    trace_write_line("receipt: status=${receipt_status_str}  gasUsed=${rep.receipt_gas_used} (tx gasLimit=${rep.gas_limit}, charge-on-limit=${charge_on_limit})  logs=${rep.expected_logs.len()}")
+
+    if status_match {
+        trace_write_line("match: status=OK (${outcome_detail} vs receipt status ${receipt_status_str})  logs=${if logs_match { "OK" } else { "MISMATCH" }} (expected=${rep.expected_logs.len()} replayed=${rep.res.logs.len()})")
+    } else {
+        trace_write_line("match: status=MISMATCH (replayed ${outcome_detail}${if rep.res.tx_invalid { ", tx_invalid" } else { "" }} vs receipt status ${receipt_status_str})  logs=${if logs_match { "OK" } else { "MISMATCH" }} (expected=${rep.expected_logs.len()} replayed=${rep.res.logs.len()})")
+    }
+
+    if rep.expected_logs.len() == 0 && rep.res.logs.len() == 0 {
+        trace_write_line("logs: none")
+    } else {
+        trace_write_line("logs (replayed):")
+        let dnext: u64 = 0
+        for li in 0..rep.res.logs.len() {
+            trace_write_line("  [${li}] ${format_log_line(rep.res.logs[li])}")
+            if dnext < log_decodes.len() && log_decodes[dnext].index == li {
+                let dtext: str = log_decodes[dnext].text
+                trace_write_line("      decoded: ${dtext}")
+                dnext += 1
+            }
+        }
+        if !logs_match {
+            trace_write_line("logs (expected from receipt):")
+            for li in 0..rep.expected_logs.len() {
+                trace_write_line("  [${li}] ${format_log_line(rep.expected_logs[li])}")
+            }
+        }
+    }
+    trace_write_line("return_data: ${monocyte.hex_encode_prefixed(return_data)} (${return_data.len()} bytes)")
+
+    let tree_lines: Vec<str> = format_call_tree_lines(call_frames.view_of(), CALL_TREE_PRINT_CAP)
+    for ti in 0..tree_lines.len() {
+        trace_write_line(tree_lines[ti])
+    }
+
+    if want_opcodes {
+        trace_write_line("trace: ${total_steps} steps recorded (showing ${shown_steps} of ${total_steps})")
+        trace_write_line("pc | op | gas_left | sp | top | mem | depth")
+        for si in 0..shown_steps {
+            let st = rep.res.trace[si]
+            trace_write_line("${st.pc} | ${opcode_name(st.opcode)} | ${st.gas_remaining} | ${st.stack_depth} | ${trace_step_top_str(st.top)} | ${st.mem_size} | ${st.depth}")
+        }
+    }
+    exit_code
+}
+
+pub fn cmd_trace(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tx_hash: str = ""
+    let rpc_url: str = ""
+    let json_out: bool = false
+    let want_opcodes: bool = false
+    let limit: u64 = TRACE_DEFAULT_LIMIT
+
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rpc" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --rpc")
+                return 2u8
+            }
+            rpc_url = args[i + 1].clone()
+            i += 2
+        } else if arg == "--json" {
+            json_out = true
+            i += 1
+        } else if arg == "--opcodes" {
+            want_opcodes = true
+            i += 1
+        } else if arg == "--limit" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --limit")
+                return 2u8
+            }
+            let parsed: u64 = std.num.parse_u64(args[i + 1]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --limit value '${args[i + 1]}'")
+                    return 2u8
+                }
+            }
+            if parsed > TRACE_MAX_LIMIT {
+                std.sys.Stdio.eprintln("cyte: --limit must be in 0..=${TRACE_MAX_LIMIT}, got ${parsed}")
+                return 2u8
+            }
+            limit = parsed
+            i += 2
+        } else if arg == "--help" || arg == "-h" {
+            trace_usage()
+            return 0u8
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("cyte: unknown flag '${arg}'")
+            trace_usage()
+            return 2u8
+        } else if tx_hash == "" {
+            tx_hash = arg.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("cyte: unexpected argument '${arg}'")
+            trace_usage()
+            return 2u8
+        }
+    }
+
+    if tx_hash == "" {
+        trace_usage()
+        return 2u8
+    }
+    trace_execute(tx_hash, rpc_url, json_out, want_opcodes, limit)
+}

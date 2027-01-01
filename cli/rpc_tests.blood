@@ -1,0 +1,492 @@
+﻿namespace cyte
+
+// =============================================================================
+// Network-free tests for cli/rpc.blood (hex helpers, JSON -> Monocyte parsers,
+// and offline replay of real Monad mainnet transactions from saved fixtures in
+// cli/fixtures/, copied verbatim from research/samples/).
+// No test here touches the network or needs the `.Process` cap.
+// =============================================================================
+
+fn rt_fixture_path(name: str) -> str needs { std.sys.Fs } {
+    let cands: Vec<str> = Vec.new<str>()
+    cands.push("cli/fixtures/${name}")
+    cands.push("fixtures/${name}")
+    cands.push("../cli/fixtures/${name}")
+    cands.push("../research/samples/${name}")
+    for i in 0..cands.len() {
+        let present: bool = std.sys.Fs.exists(cands[i]) catch {
+            std.sys.IoError { .. } => false
+        }
+        if present {
+            return cands[i].clone()
+        }
+    }
+    "cli/fixtures/${name}"
+}
+
+fn rt_load(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    let path: str = rt_fixture_path(name)
+    let text: str = std.sys.Fs.read_text(path)?
+    std.json.Value.parse(text)?
+}
+
+fn rt_result(doc: std.json.Value) -> std.json.Value {
+    doc.get("result") ?? std.json.Value.Null
+}
+
+fn rt_replay_fixture(
+    tx_file: str,
+    rcpt_file: str,
+    pre_file: str,
+    blk_file: str,
+    hash: str,
+) -> ReplayTxData needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    let tx_doc: std.json.Value = rt_load(tx_file)?
+    let rcpt_doc: std.json.Value = rt_load(rcpt_file)?
+    let pre_doc: std.json.Value = rt_load(pre_file)?
+    let blk_doc: std.json.Value = rt_load(blk_file)?
+    rpc_build_replay(rt_result(tx_doc), rt_result(rcpt_doc), rt_result(pre_doc), rt_result(blk_doc), hash)
+}
+
+test "rpc_t_hex_and_param_helpers" {
+    assert rpc_hex_to_u64("0x8f") == 143
+    assert rpc_hex_to_u64("0x0") == 0
+    assert rpc_hex_to_u64("") == 0
+    assert rpc_hex_to_u64("0x5208") == 21000
+    assert rpc_hex_to_u64("0x8156574") == 135619956
+    assert rpc_hex_to_u256("0xd11402c77c977580").to_hex() == "0xd11402c77c977580"
+    assert rpc_hex_to_u256("0x174876e800").to_hex() == "0x174876e800"
+    assert rpc_hex_to_u256("0x0").to_hex() == "0x0"
+    assert rpc_hex_to_u256("0x0000000000000000000000000000000000000000000000000000000000000002").to_hex() == "0x2"
+    assert rpc_hex_to_address("0x201503906a7a2eecd2ae817601b9b59ba875ac93").to_hex() == "0x201503906a7a2eecd2ae817601b9b59ba875ac93"
+    assert rpc_hex_to_address("0x0").to_hex() == "0x0000000000000000000000000000000000000000"
+
+    let b0: Vec<u8> = rpc_hex_to_bytes("0x")
+    assert b0.len() == 0
+    let b1: Vec<u8> = rpc_hex_to_bytes("0x0400ff")
+    assert b1.len() == 3
+    assert b1[0] == 4u8
+    assert b1[1] == 0u8
+    assert b1[2] == 0xffu8
+    let b2: Vec<u8> = rpc_hex_to_bytes("0xabc")
+    assert b2.len() == 2
+    assert b2[0] == 0x0au8
+    assert b2[1] == 0xbcu8
+    let b3: Vec<u8> = rpc_hex_to_bytes("deadbeef")
+    assert b3.len() == 4
+    assert monocyte.hex_encode(b3) == "deadbeef"
+
+    assert rpc_is_tx_hash("0xea42e833eeb9ec3d6fb65d041cf526e54f4a885bf978e1da8112b64b13e28d6b")
+    assert !rpc_is_tx_hash("0x1234")
+    assert !rpc_is_tx_hash("ea42e833eeb9ec3d6fb65d041cf526e54f4a885bf978e1da8112b64b13e28d6b")
+    assert !rpc_is_tx_hash("0xea42e833eeb9ec3d6fb65d041cf526e54f4a885bf978e1da8112b64b13e28d6g")
+
+    assert rpc_ascii_lower("0xAbCdEf") == "0xabcdef"
+    assert rpc_normalize_block_id("135619956") == "0x8156574"
+    assert rpc_normalize_block_id("0x8156574") == "0x8156574"
+    assert rpc_normalize_block_id("latest") == "latest"
+    assert rpc_normalize_block_id(" 0 ") == "0x0"
+
+    assert rpc_params_1("0xabc") == "[\"0xabc\"]"
+    assert rpc_params_1_bool("latest", true) == "[\"latest\",true]"
+    assert rpc_params_1_bool("0x1", false) == "[\"0x1\",false]"
+    assert rpc_params_trace_prestate("0xabc") == "[\"0xabc\",{\"tracer\":\"prestateTracer\"}]"
+    assert rpc_json_escape("a\"b\\c") == "a\\\"b\\\\c"
+}
+
+test "rpc_t_parse_mon_transfer_tx" {
+    provide { std.sys.SystemFs } {
+    let doc: std.json.Value = rt_load("tx_mon_transfer.json")?
+    let pt: ParsedTx = rpc_parse_tx(rt_result(doc))
+    assert pt.tx_type == 2u8
+    assert pt.tx.origin.to_hex() == "0x3775e82ea49c22cf10474c09cda07ba82f037166"
+    assert pt.tx.caller == pt.tx.origin
+    let to_addr: monocyte.Address = match pt.tx.to {
+        .Some(a) => a
+        .None => monocyte.ZERO_ADDRESS
+    }
+    assert to_addr.to_hex() == "0x201503906a7a2eecd2ae817601b9b59ba875ac93"
+    assert pt.tx.value.to_hex() == "0xd11402c77c977580"
+    assert pt.tx.gas_limit == 21000
+    assert pt.tx.gas_price.to_hex() == "0x2e90edd000"
+    match pt.tx.max_priority_fee_per_gas {
+        .Some(v) => assert v.to_hex() == "0x3b9aca00"
+        .None => assert false
+    }
+    assert pt.tx.nonce == 104520
+    assert pt.tx.data.len() == 0
+    assert pt.tx.access_list.len() == 0
+    assert pt.tx.blob_hashes.len() == 0
+    assert pt.tx.max_fee_per_blob_gas.is_none()
+    assert !pt.tx.is_type4_tx
+    }
+}
+
+test "rpc_t_parse_usdc_authorization_tx" {
+    provide { std.sys.SystemFs } {
+    let doc: std.json.Value = rt_load("tx_usdc_auth.json")?
+    let pt: ParsedTx = rpc_parse_tx(rt_result(doc))
+    assert pt.tx_type == 2u8
+    assert pt.tx.caller.to_hex() == "0x95d181c4f8778ad81a5b9764446cb1985ee4304c"
+    let to_addr: monocyte.Address = match pt.tx.to {
+        .Some(a) => a
+        .None => monocyte.ZERO_ADDRESS
+    }
+    assert to_addr.to_hex() == "0x754704bc059f8c67012fed69bc8a327a5aafb603"
+    assert pt.tx.gas_limit == 147303
+    assert pt.tx.nonce == 27018971
+    assert pt.tx.gas_price.to_hex() == "0x2eaf2da5e0"
+    match pt.tx.max_priority_fee_per_gas {
+        .Some(v) => assert v.to_hex() == "0x1e3fd5e0"
+        .None => assert false
+    }
+    assert pt.tx.data.len() == 292
+    assert pt.tx.data[0] == 0xe3u8
+    assert pt.tx.data[1] == 0xeeu8
+    assert pt.tx.data[2] == 0x16u8
+    assert pt.tx.data[3] == 0x0eu8
+    assert pt.tx.access_list.len() == 0
+    assert !pt.tx.is_type4_tx
+    }
+}
+
+test "rpc_t_parse_legacy_type0_tx" {
+    provide { std.sys.SystemFs } {
+    let doc: std.json.Value = rt_load("tx_legacy_type0.json")?
+    let pt: ParsedTx = rpc_parse_tx(rt_result(doc))
+    assert pt.tx_type == 0u8
+    assert pt.tx.caller.to_hex() == "0xdeabc937c246a8a36218e5a49c4db3ddc948fc1d"
+    assert pt.tx.gas_limit == 500000
+    assert pt.tx.gas_price.to_hex() == "0x17bfac7c00"
+    assert pt.tx.max_priority_fee_per_gas.is_none()
+    assert pt.tx.max_fee_per_blob_gas.is_none()
+    assert pt.tx.data.len() == 1188
+    assert !pt.tx.is_type4_tx
+    }
+}
+
+test "rpc_t_parse_receipts_and_logs" {
+    provide { std.sys.SystemFs } {
+    let mon_doc: std.json.Value = rt_load("receipt_mon_transfer.json")?
+    let mon_r: ParsedReceipt = rpc_parse_receipt(rt_result(mon_doc))
+    assert mon_r.status_ok
+    assert mon_r.gas_used == 21000
+    assert mon_r.logs.len() == 0
+
+    let usdc_doc: std.json.Value = rt_load("receipt_usdc_auth.json")?
+    let usdc_r: ParsedReceipt = rpc_parse_receipt(rt_result(usdc_doc))
+    assert usdc_r.status_ok
+    assert usdc_r.gas_used == 147303
+    assert usdc_r.logs.len() == 2
+    assert usdc_r.logs[0].address.to_hex() == "0x754704bc059f8c67012fed69bc8a327a5aafb603"
+    assert usdc_r.logs[0].topics.len() == 3
+    assert usdc_r.logs[0].topics[0].to_hex() == "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5"
+    assert usdc_r.logs[0].data.len() == 0
+    assert usdc_r.logs[1].topics[0].to_hex() == "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    assert usdc_r.logs[1].data.len() == 32
+    assert usdc_r.logs[1].data[31] == 0x64u8
+
+    let dex_doc: std.json.Value = rt_load("receipt_dex_swap.json")?
+    let dex_r: ParsedReceipt = rpc_parse_receipt(rt_result(dex_doc))
+    assert dex_r.status_ok
+    assert dex_r.gas_used == 660960
+    assert dex_r.logs.len() == 9
+
+    let swap_doc: std.json.Value = rt_load("receipt_swap_eb31.json")?
+    let swap_r: ParsedReceipt = rpc_parse_receipt(rt_result(swap_doc))
+    assert swap_r.status_ok
+    assert swap_r.gas_used == 149519
+    assert swap_r.logs.len() == 3
+    }
+}
+
+test "rpc_t_parse_prestate_contract_call" {
+    provide { std.sys.SystemFs } {
+    let doc: std.json.Value = rt_load("prestate_contract_call.json")?
+    let state: monocyte.WorldState = monocyte.WorldState.new()
+    let stats: PrestateStats = rpc_parse_prestate(mut state, rt_result(doc))
+    assert stats.accounts == 3
+    assert stats.slots == 2
+
+    let contract: monocyte.Address = rpc_hex_to_address("0x0cc080b1122862c10474f33e48fb57ad7fa4c5a8")
+    let sender: monocyte.Address = rpc_hex_to_address("0x14b05d52a5b33edce8e29c5ff64461af7ebd3a4b")
+    let coinbase: monocyte.Address = rpc_hex_to_address("0x6236cc0219353e9e3e73208699b14f16c75aa899")
+
+    assert state.nonce_of(contract) == 1
+    assert state.balance_of(contract).is_zero()
+    assert state.code_len(contract) == 40307
+    assert state.sload(contract, blood_u256.U256.from_u64(2)).to_hex_padded() == "0x65f38db6c000000000000000000000000c5de0c5f3027df127e320022fa02304"
+    assert state.sload(contract, blood_u256.U256.from_u64(12)).to_hex_padded() == "0x0000000000000000000001d073033b2646c98b212a38347626d958cb4afaf800"
+    assert state.sload(contract, blood_u256.U256.from_u64(3)).is_zero()
+
+    assert state.nonce_of(sender) == 705041
+    assert state.balance_of(sender).to_hex() == "0x13b290fa4a1c3e5a0"
+    assert state.code_len(sender) == 0
+    assert state.nonce_of(coinbase) == 4
+    assert state.balance_of(coinbase).to_hex() == "0x44b3ce416661380dc8f3"
+    }
+}
+
+test "rpc_t_parse_prestate_mon_and_usdc" {
+    provide { std.sys.SystemFs } {
+    let mon_doc: std.json.Value = rt_load("prestate_mon_transfer.json")?
+    let mon_state: monocyte.WorldState = monocyte.WorldState.new()
+    let mon_stats: PrestateStats = rpc_parse_prestate(mut mon_state, rt_result(mon_doc))
+    assert mon_stats.accounts == 3
+    assert mon_stats.slots == 0
+    let sender: monocyte.Address = rpc_hex_to_address("0x3775e82ea49c22cf10474c09cda07ba82f037166")
+    let recipient: monocyte.Address = rpc_hex_to_address("0x201503906a7a2eecd2ae817601b9b59ba875ac93")
+    let miner: monocyte.Address = rpc_hex_to_address("0xc273c37dfe9eb5bacfe9f768d90779620a46a918")
+    assert mon_state.nonce_of(sender) == 104520
+    assert mon_state.balance_of(sender).to_hex() == "0x5548a52d2c0723d6e9"
+    assert mon_state.nonce_of(recipient) == 705393
+    assert mon_state.balance_of(recipient).to_hex() == "0x113fdfa9f16c60a80"
+    assert mon_state.nonce_of(miner) == 16
+    assert mon_state.balance_of(miner).to_hex() == "0x5ff424c539eebf2de1ab"
+
+    let usdc_doc: std.json.Value = rt_load("prestate_usdc_auth.json")?
+    let usdc_state: monocyte.WorldState = monocyte.WorldState.new()
+    let usdc_stats: PrestateStats = rpc_parse_prestate(mut usdc_state, rt_result(usdc_doc))
+    assert usdc_stats.accounts == 7
+    assert usdc_stats.slots == 7
+    let usdc: monocyte.Address = rpc_hex_to_address("0x754704bc059f8c67012fed69bc8a327a5aafb603")
+    assert usdc_state.code_len(usdc) == 1798
+    assert usdc_state.sload(usdc, blood_u256.U256.from_u64(1)).to_hex_padded() == "0x000000000000000000000000a5fa8efd52bf10d259b13ff9bb12503a49f6e8ea"
+    assert usdc_state.sload(usdc, blood_u256.U256.from_u64(4)).to_hex_padded() == "0x5553444300000000000000000000000000000000000000000000000000000008"
+    // Prestate lists one zero-valued slot; set_storage drops zeros so sload stays zero.
+    assert usdc_state.sload(usdc, rpc_hex_to_u256("0xed6d18fd0d0833b2ac166a024726b21a92ad2bfa432f855b1312db599bb0d360")).is_zero()
+    }
+}
+
+test "rpc_t_parse_block_env" {
+    provide { std.sys.SystemFs } {
+    let doc: std.json.Value = rt_load("block_8156574_with_txs.json")?
+    let blk_v: std.json.Value = rt_result(doc)
+    let env: monocyte.BlockEnv = rpc_parse_block_env(blk_v)
+    assert env.number.to_hex() == "0x8156574"
+    assert env.timestamp.to_hex() == "0x6b366e93"
+    assert env.coinbase.to_hex() == "0x6236cc0219353e9e3e73208699b14f16c75aa899"
+    assert env.gas_limit.to_hex() == "0x8f0d180"
+    assert env.basefee.to_hex() == "0x174876e800"
+    assert env.prevrandao.to_hex() == "0x340ff5470c2a388baed30c387d870d75e41b84946ace884a7ce88847000fc6cb"
+    assert env.chain_id.to_hex() == "0x8f"
+    assert env.synthetic_block_hashes
+    assert env.blob_basefee.to_hex() == "0x1"
+    // parentHash is stored for BLOCKHASH(number - 1)
+    let parent_opt: Option<monocyte.B256> = env.block_hashes.lookup(135619955)
+    match parent_opt {
+        .Some(h) => assert h.to_hex() == "0x57be9ddba99ac718a52bbf28d9623f4b594c777e8d4a0e6d569cecf2f0ed4446"
+        .None => assert false
+    }
+    assert env.block_hashes.lookup(135619954).is_none()
+
+    // The full block response also embeds the full tx objects (transactions=true).
+    let txs_v: std.json.Value = blk_v.get("transactions") ?? std.json.Value.Null
+    assert txs_v.len() == 47
+    let tx3: std.json.Value = txs_v.at(3) ?? std.json.Value.Null
+    let pt3: ParsedTx = rpc_parse_tx(tx3)
+    assert pt3.tx_type == 2u8
+    assert pt3.tx.gas_limit == 100000
+    assert pt3.tx.caller.to_hex() == "0x14b05d52a5b33edce8e29c5ff64461af7ebd3a4b"
+
+    let hdr_doc: std.json.Value = rt_load("block_8156734_header.json")?
+    let env2: monocyte.BlockEnv = rpc_parse_block_env(rt_result(hdr_doc))
+    assert env2.number.to_hex() == "0x8156734"
+    assert env2.coinbase.to_hex() == "0xc273c37dfe9eb5bacfe9f768d90779620a46a918"
+    assert env2.basefee.to_hex() == "0x174876e800"
+    }
+}
+
+test "rpc_t_parse_traceblock_entries" {
+    provide { std.sys.SystemFs } {
+    // First 4 entries of debug_traceBlockByNumber(0x8156574, prestateTracer).
+    let doc: std.json.Value = rt_load("traceblock_prestate_8156574_first4.json")?
+    let entries: std.json.Value = doc
+    assert entries.is_array()
+    assert entries.len() == 4
+    let old_hash: str = "0xcdebd8872f67420fdb9d131b74967ec171909bb414ecdd6210e971143bb6129b"
+    assert rpc_prestate_for_tx(entries, old_hash, std.u64.MAX).is_object()
+    assert !rpc_prestate_for_tx(entries, "0xdead", std.u64.MAX).is_object()
+    assert !rpc_prestate_for_tx(entries, "0xdead", 0u64).is_object()
+    let e0: std.json.Value = entries.at(0) ?? std.json.Value.Null
+    assert rj_str(e0, "txHash") == "0x881d1116cec16ec72ac8af283672007255aab190e2c6c95906c8cd30e1d91dcd"
+    let pre0: std.json.Value = e0.get("result") ?? std.json.Value.Null
+    let st0: monocyte.WorldState = monocyte.WorldState.new()
+    let stats0: PrestateStats = rpc_parse_prestate(mut st0, pre0)
+    assert stats0.accounts == 2
+    assert stats0.slots == 10
+    // Entries are parallel to block.transactions: index 3 is tx 0xcdebd887… (contract call).
+    let e3: std.json.Value = entries.at(3) ?? std.json.Value.Null
+    assert rj_str(e3, "txHash") == "0xcdebd8872f67420fdb9d131b74967ec171909bb414ecdd6210e971143bb6129b"
+    let pre3: std.json.Value = e3.get("result") ?? std.json.Value.Null
+    let st3: monocyte.WorldState = monocyte.WorldState.new()
+    let stats3: PrestateStats = rpc_parse_prestate(mut st3, pre3)
+    assert stats3.accounts == 3
+    assert stats3.slots == 2
+    }
+}
+
+test "rpc_t_offline_replay_mon_transfer" {
+    provide { std.sys.SystemFs } {
+    let d: ReplayTxData = rt_replay_fixture(
+        "tx_mon_transfer.json",
+        "receipt_mon_transfer.json",
+        "prestate_mon_transfer.json",
+        "block_8156734_header.json",
+        "0xea42e833eeb9ec3d6fb65d041cf526e54f4a885bf978e1da8112b64b13e28d6b",
+    )?
+    assert d.prestate_accounts == 3
+    assert d.prestate_slots == 0
+    assert d.receipt_status_ok
+    assert d.tx_type == 2u8
+    let expected_logs: Vec<monocyte.Log> = move d.receipt_logs
+    let evm: monocyte.Evm = monocyte.Evm.with_env(monocyte.SpecId.MonadTen, move d.block, move d.state)
+    let res: monocyte.ExecutionResult = evm.transact(move d.tx)
+    let ok: bool = match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+    assert ok
+    assert !res.tx_invalid
+    assert res.gas_used == 21000
+    assert res.logs.len() == 0
+    assert logs_equal(res.logs, expected_logs)
+    }
+}
+
+test "rpc_t_offline_replay_contract_call" {
+    provide { std.sys.SystemFs } {
+    let d: ReplayTxData = rt_replay_fixture(
+        "tx_contract_call.json",
+        "receipt_contract_call.json",
+        "prestate_contract_call.json",
+        "block_8156574_with_txs.json",
+        "0xcdebd8872f67420fdb9d131b74967ec171909bb414ecdd6210e971143bb6129b",
+    )?
+    assert d.prestate_accounts == 3
+    assert d.prestate_slots == 2
+    assert d.receipt_status_ok
+    let expected_logs: Vec<monocyte.Log> = move d.receipt_logs
+    let evm: monocyte.Evm = monocyte.Evm.with_env(monocyte.SpecId.MonadTen, move d.block, move d.state)
+    let res: monocyte.ExecutionResult = evm.transact(move d.tx)
+    let ok: bool = match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+    assert ok
+    assert !res.tx_invalid
+    assert res.gas_used >= 21000
+    assert res.gas_used <= 100000
+    assert res.logs.len() == 0
+    assert logs_equal(res.logs, expected_logs)
+    }
+}
+
+test "rpc_t_offline_replay_usdc_authorization_logs" {
+    provide { std.sys.SystemFs } {
+    let d: ReplayTxData = rt_replay_fixture(
+        "tx_usdc_auth.json",
+        "receipt_usdc_auth.json",
+        "prestate_usdc_auth.json",
+        "block_8156574_with_txs.json",
+        "0xc69f0b7f0537140ba19944a169b115634f9b52cd3ba29d28c7095b3663bc781a",
+    )?
+    assert d.prestate_accounts == 7
+    assert d.prestate_slots == 7
+    assert d.receipt_status_ok
+    assert d.receipt_gas_used == 147303
+    assert d.receipt_logs.len() == 2
+    let expected_logs: Vec<monocyte.Log> = move d.receipt_logs
+    let evm: monocyte.Evm = monocyte.Evm.with_env(monocyte.SpecId.MonadTen, move d.block, move d.state)
+    let res: monocyte.ExecutionResult = evm.transact(move d.tx)
+    let ok: bool = match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+    assert ok
+    assert !res.tx_invalid
+    assert res.gas_used <= 147303
+    assert res.logs.len() == 2
+    assert logs_equal(res.logs, expected_logs)
+    }
+}
+
+test "rpc_t_offline_replay_dex_swap_logs" {
+    provide { std.sys.SystemFs } {
+    let d: ReplayTxData = rt_replay_fixture(
+        "tx_swap_eb31.json",
+        "receipt_swap_eb31.json",
+        "prestate_swap_eb31.json",
+        "block_8156574_with_txs.json",
+        "0x0d8f048507855e31a9d5d9d15bc1d6f4c5757180d858b2f95acaf8f77b5c48f0",
+    )?
+    assert d.prestate_accounts == 11
+    assert d.prestate_slots == 21
+    assert d.receipt_status_ok
+    assert d.receipt_logs.len() == 3
+    let expected_logs: Vec<monocyte.Log> = move d.receipt_logs
+    let evm: monocyte.Evm = monocyte.Evm.with_env(monocyte.SpecId.MonadTen, move d.block, move d.state)
+    let res: monocyte.ExecutionResult = evm.transact(move d.tx)
+    let ok: bool = match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+    assert ok
+    assert !res.tx_invalid
+    assert res.gas_used <= 149519
+    assert res.logs.len() == 3
+    assert logs_equal(res.logs, expected_logs)
+    }
+}
+
+test "rpc_t_offline_replay_legacy_type0_logs" {
+    provide { std.sys.SystemFs } {
+    let d: ReplayTxData = rt_replay_fixture(
+        "tx_legacy_type0.json",
+        "receipt_legacy_type0.json",
+        "prestate_legacy_type0.json",
+        "block_8156574_with_txs.json",
+        "0x2070971582c083421657fe4f4035256e28b9d171200adecd3ecf5f9761a65e53",
+    )?
+    assert d.prestate_accounts == 5
+    assert d.prestate_slots == 11
+    assert d.tx_type == 0u8
+    assert d.receipt_status_ok
+    assert d.receipt_logs.len() == 3
+    let expected_logs: Vec<monocyte.Log> = move d.receipt_logs
+    let evm: monocyte.Evm = monocyte.Evm.with_env(monocyte.SpecId.MonadTen, move d.block, move d.state)
+    let res: monocyte.ExecutionResult = evm.transact(move d.tx)
+    let ok: bool = match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+    assert ok
+    assert !res.tx_invalid
+    assert res.gas_used <= 500000
+    assert res.logs.len() == 3
+    assert logs_equal(res.logs, expected_logs)
+    }
+}
+
+fn rt_test_log(addr: u64) -> monocyte.Log {
+    monocyte.Log {
+        address: monocyte.Address.from_u64(addr),
+        topics: Vec.new<monocyte.B256>(),
+        data: Vec.new<u8>(),
+    }
+}
+
+test "rpc_t_logs_equal_and_opcodes" {
+    assert logs_equal([rt_test_log(1)], [rt_test_log(1)])
+    assert !logs_equal([rt_test_log(1)], [rt_test_log(2)])
+    assert !logs_equal([rt_test_log(1)], [rt_test_log(1), rt_test_log(1)])
+    assert !logs_equal([rt_test_log(1)], [])
+    assert opcode_name(0x00u8) == "STOP"
+    assert opcode_name(0x1eu8) == "CLZ"
+    assert opcode_name(0x5fu8) == "PUSH0"
+    assert opcode_name(0x7fu8) == "PUSH32"
+    assert opcode_name(0xfdu8) == "REVERT"
+    assert opcode_name(0xffu8) == "SELFDESTRUCT"
+    assert opcode_name(0x0cu8) == "UNKNOWN"
+    assert opcode_name(0xfeu8) == "INVALID"
+}

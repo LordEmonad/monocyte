@@ -1,0 +1,567 @@
+namespace monocyte
+
+// =============================================================================
+// Monad reserve-balance adjudication (MIP-4 / MONAD_TEN) + 0x1001 precompile tests
+// =============================================================================
+
+priv fn rb_mon(n: u64) -> blood_u256.U256 {
+    blood_u256.U256.from_u64(n * 1_000_000_000_000_000_000u64)
+}
+
+priv fn rb_make_evm() -> Evm {
+    let evm: Evm = Evm.new(SpecId.MonadTen)
+    evm.block.chain_id = blood_u256.U256.from_u64(143)
+    evm.block.basefee = blood_u256.ZERO
+    evm
+}
+
+priv fn rb_tx(caller: Address, to: Option<Address>, value: blood_u256.U256, gas_limit: u64) -> TxEnv {
+    let tx: TxEnv = TxEnv.default()
+    tx.origin = caller
+    tx.caller = caller
+    tx.to = to
+    tx.value = value
+    tx.gas_limit = gas_limit
+    tx.gas_price = blood_u256.ZERO
+    tx
+}
+
+priv fn rb_is_halt(res: ExecutionResult, want: HaltReason) -> bool {
+    match res.outcome {
+        .Halt { reason } => reason == want
+        _ => false
+    }
+}
+
+priv fn rb_is_success(res: ExecutionResult) -> bool {
+    match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+}
+
+priv fn rb_is_revert(res: ExecutionResult) -> bool {
+    match res.outcome {
+        .Revert { .. } => true
+        _ => false
+    }
+}
+
+priv fn rb_bytes(s: str) -> Vec<u8> {
+    hex_decode(s) ?? Vec.new<u8>()
+}
+
+priv fn rb_push_addr(mut out: Vec<u8>, a: Address) {
+    out.push(0x73u8)
+    out.push_bytes(a.to_bytes())
+}
+
+priv fn rb_push_u256(mut out: Vec<u8>, v: blood_u256.U256) {
+    out.push(0x7fu8)
+    out.push_bytes(v.to_be_bytes())
+}
+
+// Code that CALLs `beneficiary` transferring `value` wei from the executing account, then STOPs.
+priv fn rb_send_code(beneficiary: Address, value: blood_u256.U256) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for _ in 0..4 { out.push(0x5fu8) }
+    rb_push_u256(mut out, value)
+    rb_push_addr(mut out, beneficiary)
+    out.push_bytes(rb_bytes("5af15000")) // GAS CALL POP STOP
+    out
+}
+
+// Code that CALLs `target` with 100,000 gas (zero value) and stores the success flag at slot 1.
+priv fn rb_call_target_proxy(target: Address) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for _ in 0..5 { out.push(0x5fu8) }
+    rb_push_addr(mut out, target)
+    out.push_bytes(rb_bytes("620186a0f1")) // PUSH3 100000 CALL
+    out.push_bytes(rb_bytes("60015500")) // PUSH1 1 SSTORE (slot1 = flag), STOP
+    out
+}
+
+// forward_call helper (same as eip7702_tests) returning 32-byte status + full returndata.
+priv fn rb_forward_call(target: Address, call_op: u8, call_gas: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(0x36u8); out.push(0x5fu8); out.push(0x5fu8); out.push(0x37u8)
+    out.push(0x5fu8); out.push(0x5fu8); out.push(0x36u8); out.push(0x5fu8)
+    if call_op == 0xF1u8 || call_op == 0xF2u8 { out.push(0x5fu8) }
+    rb_push_addr(mut out, target)
+    out.push(0x67u8)
+    let gb: [u8; 8] = [0u8; 8]
+    let g: u64 = call_gas
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        gb[i] = (g & 0xFFu64).to_u8()
+        g = g >> 8
+    }
+    out.push_bytes(gb)
+    out.push(call_op)
+    out.push(0x5fu8); out.push(0x52u8)
+    out.push(0x3du8); out.push(0x5fu8); out.push(0x60u8); out.push(0x20u8); out.push(0x3eu8)
+    out.push(0x3du8); out.push(0x60u8); out.push(0x20u8); out.push(0x01u8); out.push(0x5fu8); out.push(0xf3u8)
+    out
+}
+
+// forward_call with nonzero 1 wei value on a CALL.
+priv fn rb_forward_call_value1(target: Address, call_gas: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(0x36u8); out.push(0x5fu8); out.push(0x5fu8); out.push(0x37u8)
+    out.push(0x5fu8); out.push(0x5fu8); out.push(0x36u8); out.push(0x5fu8)
+    out.push(0x60u8); out.push(0x01u8) // PUSH1 1 (value)
+    rb_push_addr(mut out, target)
+    out.push(0x67u8)
+    let gb: [u8; 8] = [0u8; 8]
+    let g: u64 = call_gas
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        gb[i] = (g & 0xFFu64).to_u8()
+        g = g >> 8
+    }
+    out.push_bytes(gb)
+    out.push(0xF1u8)
+    out.push(0x5fu8); out.push(0x52u8)
+    out.push(0x3du8); out.push(0x5fu8); out.push(0x60u8); out.push(0x20u8); out.push(0x3eu8)
+    out.push(0x3du8); out.push(0x60u8); out.push(0x20u8); out.push(0x01u8); out.push(0x5fu8); out.push(0xf3u8)
+    out
+}
+
+// =============================================================================
+// 1. Sender reserve adjudication (H numbers: 6 MON out of 15 -> violation, restored to 15)
+// =============================================================================
+
+test "reserve_delegated_sender_call_violation_rolls_back" {
+    let s: Address = Address.from_u64(0x1111)
+    let t: Address = Address.from_u64(0x42)
+    let d: Address = Address.from_u64(0x2222)
+
+    // Delegated sender: no emptying exception. 15 MON - 6 MON = 9 MON < 10 MON reserve.
+    let evm: Evm = rb_make_evm()
+    evm.state.set_account(s, rb_mon(15), 0, delegation_code(d))
+    let tx: TxEnv = rb_tx(s, .Some(t), rb_mon(6), 100_000)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert rb_is_halt(res, HaltReason.ReserveBalanceViolation)
+    assert evm.state.balance_of(s) == rb_mon(15)
+    assert evm.state.nonce_of(s) == 1
+    assert evm.state.balance_of(t).is_zero()
+    assert res.logs.len() == 0
+    // CALL-type root preserves remaining gas: intrinsic 21,000 consumed, 0 execution.
+    assert res.gas_used == 21_000
+    assert res.gas_remaining == 79_000
+
+    // Plain EOA sender may dip (emptying tx): same transfer succeeds, 15 -> 9 MON.
+    let evm2: Evm = rb_make_evm()
+    evm2.state.set_account(s, rb_mon(15), 0, [])
+    let tx2: TxEnv = rb_tx(s, .Some(t), rb_mon(6), 100_000)
+    let r2: ExecutionResult = evm2.transact(move tx2)
+    assert !r2.tx_invalid && rb_is_success(r2)
+    assert evm2.state.balance_of(s) == rb_mon(9)
+    assert evm2.state.balance_of(t) == rb_mon(6)
+}
+
+test "reserve_create_violation_spends_all_gas" {
+    let s: Address = Address.from_u64(0x1111)
+    let d: Address = Address.from_u64(0x2222)
+    let evm: Evm = rb_make_evm()
+    evm.state.set_account(s, rb_mon(15), 0, delegation_code(d))
+    let tx: TxEnv = rb_tx(s, .None, rb_mon(6), 100_000)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert rb_is_halt(res, HaltReason.ReserveBalanceViolation)
+    assert res.gas_used == 100_000
+    assert res.gas_remaining == 0
+    assert evm.state.balance_of(s) == rb_mon(15)
+    assert evm.state.nonce_of(s) == 1
+    let created: Address = compute_create_address(s, 0)
+    assert evm.state.balance_of(created).is_zero()
+    assert evm.state.nonce_of(created) == 0
+    assert evm.state.code_len(created) == 0
+    match res.created_address {
+        .Some(_) => { assert false }
+        .None => {}
+    }
+}
+
+test "reserve_fee_nonce_and_authorizations_persist_on_violation" {
+    // Sender == authority (0x7099...) with auth nonce 1 (post tx nonce bump 0 -> 1).
+    let auth: Authorization = Authorization {
+        chain_id: blood_u256.U256.from_u64(143),
+        address: Address.from_u64(0x2222),
+        nonce: 1,
+        y_parity: 0u8,
+        r: B256.from_hex("0xaaa3059c400415c240b8f784377ec2e0fffbcb5562b3d11b7abc3c79117f4d60")?.value,
+        s: B256.from_hex("0x37efdc13e3a1c34db8c8c05f5837cfb0a2229f8efa8d9e6faac378f96f16f665")?.value,
+    }
+    let a: Address = Address.from_hex("0x70997970C51812dc3A010C7d01b50e0d17dc79C8") ?? ZERO_ADDRESS
+    let t: Address = Address.from_u64(0x42)
+    let evm: Evm = rb_make_evm()
+    evm.state.set_account(a, rb_mon(15), 0, [])
+    let tx: TxEnv = rb_tx(a, .Some(t), rb_mon(6), 100_000)
+    tx.is_type4_tx = true
+    tx.gas_price = blood_u256.ONE
+    tx.auth_list.push(auth)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert rb_is_halt(res, HaltReason.ReserveBalanceViolation)
+    // Fee kept (100,000 gas * 1 wei), auth nonce bumped, authorization code persists.
+    assert evm.state.balance_of(a) == blood_u256.wrapping_sub(rb_mon(15), blood_u256.U256.from_u64(100_000))
+    assert evm.state.nonce_of(a) == 2
+    assert evm.state.is_delegated_account(a)
+    if evm.state.delegated_target_of(a) is .Some(del) {
+        assert del == Address.from_u64(0x2222)
+    } else {
+        assert false
+    }
+    assert evm.state.balance_of(t).is_zero()
+    assert res.gas_used == 46_000
+}
+
+test "reserve_authority_condition_blocks_non_delegated_sender_dip" {
+    // Sender is a recovered authority in a skipped (wrong-chain) auth: cannot dip.
+    let auth: Authorization = Authorization {
+        chain_id: blood_u256.U256.from_u64(1),
+        address: Address.from_u64(0x2222),
+        nonce: 0,
+        y_parity: 0u8,
+        r: B256.from_hex("0x0d801f550ea6283fb0bb1fc03ccf2015fe4e6d53f2f4668ffa8ffb3fe86ac656")?.value,
+        s: B256.from_hex("0x405a0d904f9ddf44fca03c74221cfbce99e6452a61e17e115b67c42c5b4fc03a")?.value,
+    }
+    let a: Address = Address.from_hex("0x70997970C51812dc3A010C7d01b50e0d17dc79C8") ?? ZERO_ADDRESS
+    let t: Address = Address.from_u64(0x42)
+    let evm: Evm = rb_make_evm()
+    evm.state.set_account(a, rb_mon(15), 0, [])
+    let tx: TxEnv = rb_tx(a, .Some(t), rb_mon(6), 100_000)
+    tx.is_type4_tx = true
+    tx.auth_list.push(auth)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert rb_is_halt(res, HaltReason.ReserveBalanceViolation)
+    assert evm.state.balance_of(a) == rb_mon(15)
+    assert evm.state.balance_of(t).is_zero()
+    assert evm.state.nonce_of(a) == 1
+    assert evm.state.code_len(a) == 0
+    assert res.gas_used == 46_000
+}
+
+// =============================================================================
+// 2. Non-sender delegated EOA floor, contracts not tracked, nested reverts
+// =============================================================================
+
+test "reserve_delegated_non_sender_floor_and_thresholds" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = Address.from_u64(0xaaaa)
+    let d: Address = Address.from_u64(0x2222)
+    let b: Address = Address.from_u64(0x5555)
+    let p: Address = Address.from_u64(0x3333)
+
+    // Delegated non-sender A (15 MON) sends 6 MON -> 9 MON < 10 MON floor: whole tx violation.
+    let evm: Evm = rb_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(a, rb_mon(15), 0, delegation_code(d))
+    evm.state.set_account(d, blood_u256.ZERO, 0, rb_send_code(b, rb_mon(6)))
+    evm.state.set_account(p, blood_u256.ZERO, 0, rb_call_target_proxy(a))
+    let tx: TxEnv = rb_tx(s, .Some(p), blood_u256.ZERO, 500_000)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert rb_is_halt(res, HaltReason.ReserveBalanceViolation)
+    assert evm.state.balance_of(a) == rb_mon(15)
+    assert evm.state.balance_of(b).is_zero()
+    assert evm.state.sload(p, blood_u256.U256.from_u64(1)).is_zero()
+
+    // Floor = min(10 MON, pre-tx balance): 5 MON pre, sends 1 MON -> 4 < 5: violation.
+    let evm2: Evm = rb_make_evm()
+    evm2.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm2.state.set_account(a, rb_mon(5), 0, delegation_code(d))
+    evm2.state.set_account(d, blood_u256.ZERO, 0, rb_send_code(b, rb_mon(1)))
+    let tx2: TxEnv = rb_tx(s, .Some(a), blood_u256.ZERO, 300_000)
+    let r2: ExecutionResult = evm2.transact(move tx2)
+    assert rb_is_halt(r2, HaltReason.ReserveBalanceViolation)
+    assert evm2.state.balance_of(a) == rb_mon(5)
+    assert evm2.state.balance_of(b).is_zero()
+
+    // Below 10 MON but unchanged: no violation (5 MON >= threshold 5 MON).
+    let evm3: Evm = rb_make_evm()
+    evm3.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm3.state.set_account(a, rb_mon(5), 0, delegation_code(d))
+    evm3.state.set_account(d, blood_u256.ZERO, 0, [0x00u8])
+    let tx3: TxEnv = rb_tx(s, .Some(a), blood_u256.ZERO, 100_000)
+    let r3: ExecutionResult = evm3.transact(move tx3)
+    assert rb_is_success(r3)
+    assert evm3.state.balance_of(a) == rb_mon(5)
+
+    // Contracts are never reserve-tracked: contract P (5 MON) sending 4 MON -> 1 MON is fine.
+    let evm4: Evm = rb_make_evm()
+    evm4.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm4.state.set_account(p, rb_mon(5), 0, rb_send_code(b, rb_mon(4)))
+    let tx4: TxEnv = rb_tx(s, .Some(p), blood_u256.ZERO, 300_000)
+    let r4: ExecutionResult = evm4.transact(move tx4)
+    assert rb_is_success(r4)
+    assert evm4.state.balance_of(p) == rb_mon(1)
+    assert evm4.state.balance_of(b) == rb_mon(4)
+}
+
+test "reserve_nested_frame_reverts_roll_back_violation_tracking" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = Address.from_u64(0xaaaa)
+    let d: Address = Address.from_u64(0x2222)
+    let b: Address = Address.from_u64(0x5555)
+    let p: Address = Address.from_u64(0x3333)
+
+    // Delegate code: CALL B with 6 MON, then REVERT.
+    let c_rev: Vec<u8> = Vec.new<u8>()
+    for _ in 0..4 { c_rev.push(0x5fu8) }
+    rb_push_u256(mut c_rev, rb_mon(6))
+    rb_push_addr(mut c_rev, b)
+    c_rev.push_bytes(hex_decode("5af1505f5ffd")?) // GAS CALL POP PUSH0 PUSH0 REVERT
+
+    // Root frame REVERT while dipped: revm adjudication surfaces ReserveBalanceViolation.
+    let evm: Evm = rb_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(a, rb_mon(15), 0, delegation_code(d))
+    evm.state.set_account(d, blood_u256.ZERO, 0, c_rev)
+    let tx: TxEnv = rb_tx(s, .Some(a), blood_u256.ZERO, 200_000)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert rb_is_halt(res, HaltReason.ReserveBalanceViolation)
+    assert res.gas_used < 200_000
+    assert evm.state.balance_of(a) == rb_mon(15)
+    assert evm.state.balance_of(b).is_zero()
+
+    // OOG-halting root frame while dipped: violation spends all gas and overrides the halt reason.
+    let evm_oog: Evm = rb_make_evm()
+    let t_oog: Address = Address.from_u64(0x42)
+    evm_oog.state.set_account(s, rb_mon(15), 0, delegation_code(d))
+    evm_oog.state.set_account(t_oog, blood_u256.ZERO, 0, hex_decode("5b600056")?) // JUMPDEST PUSH1 0 JUMP
+    let tx_oog: TxEnv = rb_tx(s, .Some(t_oog), rb_mon(6), 100_000)
+    let r_oog: ExecutionResult = evm_oog.transact(move tx_oog)
+    assert rb_is_halt(r_oog, HaltReason.ReserveBalanceViolation)
+    assert r_oog.gas_used == 100_000
+    assert r_oog.gas_remaining == 0
+    assert evm_oog.state.balance_of(s) == rb_mon(15)
+    assert evm_oog.state.balance_of(t_oog).is_zero()
+
+    // Nested child frame reverts: temporary dip is rolled back, parent tx succeeds.
+    let evm2: Evm = rb_make_evm()
+    evm2.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm2.state.set_account(a, rb_mon(15), 0, delegation_code(d))
+    evm2.state.set_account(d, blood_u256.ZERO, 0, c_rev)
+    evm2.state.set_account(p, blood_u256.ZERO, 0, rb_call_target_proxy(a))
+    let tx2: TxEnv = rb_tx(s, .Some(p), blood_u256.ZERO, 300_000)
+    let r2: ExecutionResult = evm2.transact(move tx2)
+    assert rb_is_success(r2)
+    assert evm2.state.balance_of(a) == rb_mon(15)
+    assert evm2.state.balance_of(b).is_zero()
+    // CALL to A reverted -> success flag stored at P slot 1 is 0.
+    assert evm2.state.sload(p, blood_u256.U256.from_u64(1)).is_zero()
+}
+
+// =============================================================================
+// 3. 0x1001 dippedIntoReserve() precompile
+// =============================================================================
+
+test "reserve_dipped_into_reserve_observes_and_repairs" {
+    let s: Address = Address.from_u64(0x1111)
+    let a: Address = Address.from_u64(0xaaaa)
+    let d: Address = Address.from_u64(0x2222)
+    let b: Address = Address.from_u64(0x5555)
+    let r_addr: Address = Address.from_u64(0x6666)
+
+    // Delegate code running in A's context:
+    // 1) dippedIntoReserve() -> slot 0 (expect 0)
+    // 2) CALL B with 6 MON (dip: 15 -> 9 < 10 reserve)
+    // 3) dippedIntoReserve() -> slot 1 (expect 1)
+    // 4) CALL R whose SELFDESTRUCT returns 6 MON to A (repair)
+    let c: Vec<u8> = Vec.new<u8>()
+    c.push_bytes(hex_decode("633a61584e60e01b5f52")?) // selector << 224 stored at mem[0]
+    c.push_bytes(hex_decode("6020604060045f5f6110015af150")?) // 0x1001 CALL, ret at mem[0x40]
+    c.push_bytes(hex_decode("6040515f55")?) // slot0 = bool
+    for _ in 0..4 { c.push(0x5fu8) }
+    rb_push_u256(mut c, rb_mon(6))
+    rb_push_addr(mut c, b)
+    c.push_bytes(hex_decode("5af150")?) // CALL B value 6 MON, POP
+    c.push_bytes(hex_decode("6020604060045f5f6110015af150")?) // 0x1001 CALL again
+    c.push_bytes(hex_decode("604051600155")?) // slot1 = bool
+    for _ in 0..5 { c.push(0x5fu8) }
+    rb_push_addr(mut c, r_addr)
+    c.push_bytes(hex_decode("5af15000")?) // CALL R, POP, STOP
+
+    // R: SELFDESTRUCT to A (transfers its 6 MON back to A without executing A's delegation).
+    let r_code: Vec<u8> = Vec.new<u8>()
+    rb_push_addr(mut r_code, a)
+    r_code.push(0xFFu8)
+
+    let evm: Evm = rb_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(a, rb_mon(15), 0, delegation_code(d))
+    evm.state.set_account(d, blood_u256.ZERO, 0, c)
+    evm.state.set_account(r_addr, rb_mon(6), 0, r_code)
+    let tx: TxEnv = rb_tx(s, .Some(a), blood_u256.ZERO, 500_000)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert !res.tx_invalid && rb_is_success(res)
+    assert evm.state.sload(a, blood_u256.ZERO).is_zero()
+    assert evm.state.sload(a, blood_u256.U256.from_u64(1)) == blood_u256.ONE
+    assert evm.state.balance_of(a) == rb_mon(15)
+    assert evm.state.balance_of(b) == rb_mon(6)
+    assert evm.state.balance_of(r_addr).is_zero()
+}
+
+test "reserve_precompile_0x1001_call_rules_and_errors" {
+    let s: Address = Address.from_u64(0x1111)
+    let p: Address = Address.from_u64(0x3333)
+    let pc: Address = Address.from_u64(0x1001)
+
+    // Successful CALL with selector returns 32-byte bool false (no violation tracked) and costs 100 gas.
+    let evm: Evm = rb_make_evm()
+    evm.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(p, blood_u256.ZERO, 0, rb_forward_call(pc, 0xF1u8, 100_000))
+    let tx: TxEnv = rb_tx(s, .Some(p), blood_u256.ZERO, 1_000_000)
+    tx.data.push_bytes(hex_decode("3a61584e")?)
+    let res: ExecutionResult = evm.transact(move tx)
+    assert rb_is_success(res)
+    assert res.gas_used == 21_321
+    match res.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 64
+            assert output[31] == 1u8
+            assert output[63] == 0u8
+        }
+        _ => { assert false }
+    }
+
+    // Wrong selector -> revert with "method not supported" (status 0 + raw error bytes).
+    let evm2: Evm = rb_make_evm()
+    evm2.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm2.state.set_account(p, blood_u256.ZERO, 0, rb_forward_call(pc, 0xF1u8, 100_000))
+    let tx2: TxEnv = rb_tx(s, .Some(p), blood_u256.ZERO, 1_000_000)
+    tx2.data.push_bytes(hex_decode("deadbeef")?)
+    let r2: ExecutionResult = evm2.transact(move tx2)
+    assert rb_is_success(r2)
+    match r2.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 32 + 20
+            assert output[31] == 0u8
+            assert hex_encode(output[32..52]) == "6d6574686f64206e6f7420737570706f72746564"
+        }
+        _ => { assert false }
+    }
+
+    // Selector + extra byte -> "input is invalid".
+    let evm3: Evm = rb_make_evm()
+    evm3.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm3.state.set_account(p, blood_u256.ZERO, 0, rb_forward_call(pc, 0xF1u8, 100_000))
+    let tx3: TxEnv = rb_tx(s, .Some(p), blood_u256.ZERO, 1_000_000)
+    tx3.data.push_bytes(hex_decode("3a61584e00")?)
+    let r3: ExecutionResult = evm3.transact(move tx3)
+    assert rb_is_success(r3)
+    match r3.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 32 + 16
+            assert output[31] == 0u8
+            assert hex_encode(output[32..48]) == "696e70757420697320696e76616c6964"
+        }
+        _ => { assert false }
+    }
+
+    // Nonzero value -> "value is nonzero" (and value transfer is rolled back).
+    let evm4: Evm = rb_make_evm()
+    evm4.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm4.state.set_account(p, blood_u256.U256.from_u64(10), 0, rb_forward_call_value1(pc, 100_000))
+    let tx4: TxEnv = rb_tx(s, .Some(p), blood_u256.ZERO, 1_000_000)
+    tx4.data.push_bytes(hex_decode("3a61584e")?)
+    let r4: ExecutionResult = evm4.transact(move tx4)
+    assert rb_is_success(r4)
+    match r4.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 32 + 16
+            assert output[31] == 0u8
+            assert hex_encode(output[32..48]) == "76616c7565206973206e6f6e7a65726f"
+        }
+        _ => { assert false }
+    }
+    assert evm4.state.balance_of(p) == blood_u256.U256.from_u64(10)
+    assert evm4.state.balance_of(pc).is_zero()
+
+    // gas_limit < 100 -> OOG (status 0, empty returndata, all forwarded gas consumed).
+    let evm5: Evm = rb_make_evm()
+    evm5.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm5.state.set_account(p, blood_u256.ZERO, 0, rb_forward_call(pc, 0xF1u8, 99))
+    let tx5: TxEnv = rb_tx(s, .Some(p), blood_u256.ZERO, 1_000_000)
+    tx5.data.push_bytes(hex_decode("3a61584e")?)
+    let r5: ExecutionResult = evm5.transact(move tx5)
+    assert rb_is_success(r5)
+    match r5.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 32
+            assert output[31] == 0u8
+        }
+        _ => { assert false }
+    }
+
+    // STATICCALL / DELEGATECALL / CALLCODE -> Revert empty consuming all passed gas (status 0).
+    let ops: [u8; 3] = [0xFAu8, 0xF4u8, 0xF2u8]
+    for oi in 0..3 {
+        let evmo: Evm = rb_make_evm()
+        evmo.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+        evmo.state.set_account(p, blood_u256.ZERO, 0, rb_forward_call(pc, ops[oi], 100_000))
+        let txo: TxEnv = rb_tx(s, .Some(p), blood_u256.ZERO, 1_000_000)
+        txo.data.push_bytes(hex_decode("3a61584e")?)
+        let ro: ExecutionResult = evmo.transact(move txo)
+        assert rb_is_success(ro)
+        match ro.outcome {
+            .Success { output, .. } => {
+                assert output.len() == 32
+                assert output[31] == 0u8
+            }
+            _ => { assert false }
+        }
+    }
+
+    // Direct top-level tx to 0x1001: success returns 32-byte bool, costs 21,000 + 100 gas.
+    let evm6: Evm = rb_make_evm()
+    evm6.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx6: TxEnv = rb_tx(s, .Some(pc), blood_u256.ZERO, 100_000)
+    tx6.data.push_bytes(hex_decode("3a61584e")?)
+    let r6: ExecutionResult = evm6.transact(move tx6)
+    assert rb_is_success(r6)
+    assert r6.gas_used == 21_164
+    match r6.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 32
+            assert output[31] == 0u8
+        }
+        _ => { assert false }
+    }
+
+    // Direct top-level tx to 0x1001 with bad selector reverts with raw error string.
+    let evm7: Evm = rb_make_evm()
+    evm7.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx7: TxEnv = rb_tx(s, .Some(pc), blood_u256.ZERO, 100_000)
+    tx7.data.push_bytes(hex_decode("deadbeef")?)
+    let r7: ExecutionResult = evm7.transact(move tx7)
+    assert rb_is_revert(r7)
+    assert r7.gas_used == 100_000
+    match r7.outcome {
+        .Revert { output } => {
+            assert hex_encode(output) == "6d6574686f64206e6f7420737570706f72746564"
+        }
+        _ => { assert false }
+    }
+
+    // 0x1000 (staking) still fails closed: Halt PrecompileError.
+    let evm8: Evm = rb_make_evm()
+    evm8.state.set_account(s, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    let tx8: TxEnv = rb_tx(s, .Some(Address.from_u64(0x1000)), blood_u256.ZERO, 100_000)
+    let r8: ExecutionResult = evm8.transact(move tx8)
+    assert rb_is_halt(r8, HaltReason.PrecompileError)
+
+    // Stateless direct dispatch (execute_precompile) handles 0x1001.
+    match execute_precompile(SpecId.MonadTen, pc, hex_decode("3a61584e")?, 100) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 100
+            assert output.len() == 32 && output[31] == 0u8
+        }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, pc, hex_decode("3a61584e")?, 99) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+}

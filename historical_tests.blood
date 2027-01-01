@@ -1,0 +1,521 @@
+namespace monocyte
+
+// =============================================================================
+// Historical Monad replay tests (network-free)
+//
+// Grounded in `reference/category-labs__monad-revm` (crates/monad-revm/src):
+//  - spec.rs      MonadHardfork (MonadEight/MonadNine/MonadTen), mainnet timestamps, PRAGUE/OSAKA foundation
+//  - instructions.rs  monad_gas_params (cold storage 8100, cold account 10100), MonadNine+ MIP-3
+//                     memory opcode replacements, MonadTen page SSTORE gate
+//  - cfg.rs       tx gas cap 30M, 128KB code / 256KB initcode, 8 MiB memory cap MonadNine+
+//  - journal.rs   page_access_enabled only on MonadTen; pre-Ten per-slot storage warmth
+//  - precompiles.rs  MODEXP BERLIN (MonadEight) vs OSAKA EIP-7823/7883 (MonadNine+), reserve 0x1001 Nine+
+//  - reserve_balance/tracker.rs  allow_init_selfdestruct_exemption Only MonadNine+
+// =============================================================================
+
+priv fn ht_tx(sender: Address, target: Address, gas_limit: u64) -> TxEnv {
+    TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0u64,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+}
+
+test "historical_t_schedule_and_feature_matrix" {
+    // Mainnet activation timestamps (monad-revm spec.rs:63-69; monad-execution-specs monad.ml:113-127).
+    assert MONAD_EIGHT_MAINNET_TIMESTAMP == 1_763_649_000u64
+    assert MONAD_NINE_MAINNET_TIMESTAMP == 1_773_930_600u64
+    assert MONAD_TEN_MAINNET_TIMESTAMP == 1_788_359_400u64
+    // Schedule resolution (monad-revm spec.rs:82-105): older revisions collapse to MonadEight.
+    assert monad_spec_for_timestamp(0u64) == SpecId.MonadEight
+    assert monad_spec_for_timestamp(1_763_648_999u64) == SpecId.MonadEight
+    assert monad_spec_for_timestamp(1_763_649_000u64) == SpecId.MonadEight
+    assert monad_spec_for_timestamp(1_773_930_599u64) == SpecId.MonadEight
+    assert monad_spec_for_timestamp(1_773_930_600u64) == SpecId.MonadNine
+    assert monad_spec_for_timestamp(1_788_359_399u64) == SpecId.MonadNine
+    assert monad_spec_for_timestamp(1_788_359_400u64) == SpecId.MonadTen
+    assert monad_spec_for_timestamp(std.u64.MAX) == SpecId.MonadTen
+    assert spec_for_block_timestamp(1_773_930_600u64) == SpecId.MonadNine
+    // Observed MONAD_TEN activation boundary: block 101352492 ts=1788359399, 101352493 ts=1788359400.
+    assert monad_spec_for_timestamp(1_788_359_399u64) == SpecId.MonadNine
+    assert monad_spec_for_timestamp(1_788_359_400u64) == SpecId.MonadTen
+
+    // Coherence of has_* predicates across every engine spec.
+    let f: SpecId = SpecId.Frontier
+    assert !f.has_homestead()
+    assert !f.has_eip150()
+    assert !f.has_spurious_dragon()
+    assert !f.has_byzantium()
+    assert !f.has_constantinople()
+    assert !f.has_cancun()
+    assert !f.has_monad()
+    assert !f.has_monad_nine()
+    assert !f.has_monad_ten()
+
+    let c: SpecId = SpecId.Constantinople
+    assert c.has_homestead()
+    assert c.has_constantinople()
+    assert !c.has_cancun()
+    assert !c.has_monad()
+
+    let k: SpecId = SpecId.Cancun
+    assert k.has_cancun()
+    assert !k.has_monad()
+    assert !k.has_monad_nine()
+    assert !k.has_monad_ten()
+
+    let e: SpecId = SpecId.MonadEight
+    assert e.has_homestead() && e.has_eip150() && e.has_spurious_dragon() && e.has_byzantium() && e.has_constantinople()
+    assert e.has_cancun()
+    assert e.has_monad()
+    assert !e.has_monad_nine()
+    assert !e.has_monad_ten()
+    assert !e.has_mip3_memory() && !e.has_mip4_reserve() && !e.has_mip8_pages() && !e.has_clz()
+    assert e.has_eip7702() && e.has_eip2537() && e.has_eip7623() && e.has_eip7951()
+
+    let n: SpecId = SpecId.MonadNine
+    assert n.has_cancun()
+    assert n.has_monad()
+    assert n.has_monad_nine()
+    assert !n.has_monad_ten()
+    assert n.has_mip3_memory() && n.has_mip4_reserve() && n.has_clz()
+    assert !n.has_mip8_pages()
+    assert n.has_eip7702() && n.has_eip2537() && n.has_eip7623() && n.has_eip7951()
+
+    let t: SpecId = SpecId.MonadTen
+    assert t.has_cancun()
+    assert t.has_monad()
+    assert t.has_monad_nine()
+    assert t.has_monad_ten()
+    assert t.has_mip3_memory() && t.has_mip4_reserve() && t.has_mip8_pages() && t.has_clz()
+    assert t.has_eip7702() && t.has_eip2537() && t.has_eip7623() && t.has_eip7951()
+}
+
+test "historical_t_memory_fork_schedule" {
+    // MonadNine+ MIP-3 linear memory: floor(words / 2), 8 MiB pooled cap.
+    // MonadEight (Prague foundation) keeps Ethereum quadratic 3w + w^2/512 with no 8 MiB cap.
+    assert memory_cost_for(SpecId.MonadEight, 257u64) == .Some(900u64)
+    assert memory_cost_for(SpecId.MonadNine, 257u64) == .Some(128u64)
+    assert memory_cost_for(SpecId.MonadTen, 257u64) == .Some(128u64)
+    assert memory_cost_for(SpecId.MonadEight, 262_144u64) == .Some(135_004_160u64)
+    assert memory_cost_for(SpecId.MonadNine, 262_144u64) == .Some(131_072u64)
+    assert memory_cost_for(SpecId.MonadTen, 262_144u64) == .Some(131_072u64)
+    assert memory_cost_for(SpecId.MonadNine, 262_145u64) == .None
+    assert memory_cost_for(SpecId.MonadTen, 262_145u64) == .None
+    match memory_cost_for(SpecId.MonadEight, 262_145u64) {
+        .Some(cost) => assert cost > 135_004_160u64
+        .None => assert false
+    }
+    // Call-like expansion from empty memory to 0x2020 bytes = 257 words (reference instructions.rs
+    // test_call_like_memory_expansion_cost_is_spec_dependent): standard 900 vs MIP-3 128.
+    assert memory_expansion_cost(SpecId.MonadEight, 0u64, 0u64, 8_224u64) == .Some((900u64, 257u64))
+    assert memory_expansion_cost(SpecId.MonadNine, 0u64, 0u64, 8_224u64) == .Some((128u64, 257u64))
+    // MSTORE at 0x2000: PUSH1 1 (3) + PUSH2 0x2000 (3) + MSTORE (3) + memory expansion.
+    let code: Vec<u8> = hex_decode("60016120005200")?
+    let r8: ExecutionResult = run_bytecode(SpecId.MonadEight, code, [], 100_000u64)
+    let r9: ExecutionResult = run_bytecode(SpecId.MonadNine, code, [], 100_000u64)
+    let r10: ExecutionResult = run_bytecode(SpecId.MonadTen, code, [], 100_000u64)
+    assert r8.gas_used == 909u64
+    assert r9.gas_used == 137u64
+    assert r10.gas_used == 137u64
+}
+
+test "historical_t_sstore_pre_mip8_and_page_models" {
+    let z: blood_u256.U256 = blood_u256.ZERO
+    let one: blood_u256.U256 = blood_u256.ONE
+    let two: blood_u256.U256 = blood_u256.U256.from_u64(2u64)
+
+    // EIP-2200/3529 with Monad gas params (cold_storage_cost = 8,100; warm base 100;
+    // set 19,900; reset 2,800): warm/cold no-op 100/8,200; warm/cold set 20,000/28,100;
+    // warm/cold reset 2,900/11,000; dirty write 100/8,200.
+    assert sstore_cost(SpecId.MonadEight, z, z, one, true, 100_000u64) == .Some((20_000u64, 0i64))
+    assert sstore_cost(SpecId.MonadEight, z, z, one, false, 100_000u64) == .Some((28_100u64, 0i64))
+    assert sstore_cost(SpecId.MonadEight, one, one, two, true, 100_000u64) == .Some((2_900u64, 0i64))
+    assert sstore_cost(SpecId.MonadEight, one, one, two, false, 100_000u64) == .Some((11_000u64, 0i64))
+    assert sstore_cost(SpecId.MonadEight, z, z, z, true, 100_000u64) == .Some((100u64, 0i64))
+    assert sstore_cost(SpecId.MonadEight, z, z, z, false, 100_000u64) == .Some((8_200u64, 0i64))
+    assert sstore_cost(SpecId.MonadEight, z, one, two, true, 100_000u64) == .Some((100u64, 0i64))
+    assert sstore_cost(SpecId.MonadEight, z, one, two, false, 100_000u64) == .Some((8_200u64, 0i64))
+    assert sstore_cost(SpecId.MonadNine, z, z, one, false, 100_000u64) == .Some((28_100u64, 0i64))
+    assert sstore_cost(SpecId.MonadNine, one, one, two, false, 100_000u64) == .Some((11_000u64, 0i64))
+    // EIP-2200 sentry: gas_left <= 2300 fails before charging.
+    assert sstore_cost(SpecId.MonadNine, z, z, one, true, 2_300u64) == .None
+    assert sstore_cost(SpecId.MonadNine, z, z, one, true, 2_301u64) == .Some((20_000u64, 0i64))
+    // MonadTen uses monad_sstore_cost page model instead of sstore_cost.
+    assert sstore_cost(SpecId.MonadTen, z, z, one, true, 100_000u64) == .None
+    // Cancun regression: 2,100 cold SLOAD surcharge unchanged.
+    assert sstore_cost(SpecId.Cancun, z, z, one, false, 100_000u64) == .Some((22_100u64, 0i64))
+    assert sstore_cost(SpecId.Cancun, one, one, two, false, 100_000u64) == .Some((5_000u64, 0i64))
+
+    // Raw SSTORE fresh slot 0->1: PUSH1 1 PUSH1 0 SSTORE STOP.
+    let code1: Vec<u8> = hex_decode("600160005500")?
+    let e8: ExecutionResult = run_bytecode(SpecId.MonadEight, code1, [], 100_000u64)
+    let e9: ExecutionResult = run_bytecode(SpecId.MonadNine, code1, [], 100_000u64)
+    let e10: ExecutionResult = run_bytecode(SpecId.MonadTen, code1, [], 100_000u64)
+    assert e8.gas_used == 28_106u64
+    assert e9.gas_used == 28_106u64
+    assert e10.gas_used == 27_906u64
+
+    // Two writes, same page (slots 0,1) vs different pages (slots 0,128).
+    let code2: Vec<u8> = hex_decode("6001600055600160015500")?
+    let code3: Vec<u8> = hex_decode("6001600055600160805500")?
+    // MonadNine: per-slot warmth (no page amortization) -> both 12 + 2*28,100 = 56,212.
+    let n2: ExecutionResult = run_bytecode(SpecId.MonadNine, code2, [], 100_000u64)
+    let n3: ExecutionResult = run_bytecode(SpecId.MonadNine, code3, [], 100_000u64)
+    assert n2.gas_used == 56_212u64
+    assert n3.gas_used == 56_212u64
+    // MonadTen MIP-8: same page 12 + 27,900 + 17,100 = 45,012; new page 12 + 2*27,900 = 55,812.
+    let t2: ExecutionResult = run_bytecode(SpecId.MonadTen, code2, [], 100_000u64)
+    let t3: ExecutionResult = run_bytecode(SpecId.MonadTen, code3, [], 100_000u64)
+    assert t2.gas_used == 45_012u64
+    assert t3.gas_used == 55_812u64
+    assert t3.gas_used - t2.gas_used == 10_800u64
+
+    // SLOAD page warming (reference test_mip8_sload_warms_entire_page):
+    // PUSH1 0 SLOAD POP PUSH1 0x7f SLOAD POP STOP vs slot 0x80 (new page).
+    let sa: Vec<u8> = hex_decode("60005450607f545000")?
+    let sb: Vec<u8> = hex_decode("600054506080545000")?
+    let na: ExecutionResult = run_bytecode(SpecId.MonadNine, sa, [], 100_000u64)
+    let nb: ExecutionResult = run_bytecode(SpecId.MonadNine, sb, [], 100_000u64)
+    assert na.gas_used == 16_210u64
+    assert nb.gas_used == 16_210u64
+    let ta: ExecutionResult = run_bytecode(SpecId.MonadTen, sa, [], 100_000u64)
+    let tb: ExecutionResult = run_bytecode(SpecId.MonadTen, sb, [], 100_000u64)
+    assert ta.gas_used == 8_210u64
+    assert tb.gas_used == 16_210u64
+    assert tb.gas_used - ta.gas_used == 8_000u64
+}
+
+test "historical_t_mod_exp_and_precompile_set" {
+    // MODEXP with 32-byte base/exp/mod: base 2, exp 1, mod 5 -> 2.
+    let input: Vec<u8> = Vec.filled<u8>(192u64, 0u8)
+    input[31] = 32u8
+    input[63] = 32u8
+    input[95] = 32u8
+    input[96 + 31] = 2u8
+    input[96 + 32 + 31] = 1u8
+    input[96 + 64 + 31] = 5u8
+    // MonadEight: EIP-2565 (BERLIN modexp) max(200, floor(16*1/3)) = 200.
+    match execute_precompile(SpecId.MonadEight, Address.from_u64(5), input, 1_000u64) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 200u64
+            assert output.len() == 32u64
+            assert output[31] == 2u8
+        }
+        _ => assert false
+    }
+    // MonadNine/Ten: EIP-7883 max(500, 16*1) = 500.
+    match execute_precompile(SpecId.MonadNine, Address.from_u64(5), input, 1_000u64) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 500u64
+            assert output.len() == 32u64
+            assert output[31] == 2u8
+        }
+        _ => assert false
+    }
+    match execute_precompile(SpecId.MonadNine, Address.from_u64(5), input, 499u64) {
+        .OutOfGas => {}
+        _ => assert false
+    }
+    match execute_precompile(SpecId.MonadEight, Address.from_u64(5), input, 200u64) {
+        .Ok { gas_used, output: _out } => assert gas_used == 200u64
+        _ => assert false
+    }
+    // EIP-7823 length bound (>1024) active on MonadNine+ only; MonadEight computes EIP-2565 gas.
+    let big: Vec<u8> = Vec.filled<u8>(96u64, 0u8)
+    big[30] = 0x04u8
+    big[31] = 0x01u8
+    match execute_precompile(SpecId.MonadNine, Address.from_u64(5), big, 100_000u64) {
+        .Error => {}
+        _ => assert false
+    }
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(5), big, 100_000u64) {
+        .Error => {}
+        _ => assert false
+    }
+    match execute_precompile(SpecId.MonadEight, Address.from_u64(5), big, 100_000u64) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 5_547u64
+            assert output.len() == 0u64
+        }
+        _ => assert false
+    }
+    // Precompile set: BLS 0x0b..0x11 + P256 0x0100 on every Monad fork; reserve 0x1001 Nine+ only.
+    let a11: Address = Address.from_u64(11)
+    let a100: Address = Address.from_u64(0x100)
+    let a1000: Address = Address.from_u64(0x1000)
+    let a1001: Address = Address.from_u64(0x1001)
+    assert is_precompile(SpecId.MonadEight, a11)
+    assert is_precompile(SpecId.MonadNine, a11)
+    assert is_precompile(SpecId.MonadTen, a11)
+    assert !is_precompile(SpecId.Cancun, a11)
+    assert is_precompile(SpecId.MonadEight, a100)
+    assert is_precompile(SpecId.MonadNine, a100)
+    assert is_precompile(SpecId.MonadEight, a1000)
+    assert !is_precompile(SpecId.MonadEight, a1001)
+    assert is_precompile(SpecId.MonadNine, a1001)
+    assert is_precompile(SpecId.MonadTen, a1001)
+    assert !is_precompile(SpecId.Cancun, a1001)
+    // Monad pricing on every Monad fork: ecrecover 6,000; P256 6,900 (empty output on invalid).
+    let zero128: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+    match execute_precompile(SpecId.MonadEight, Address.from_u64(1), zero128, 10_000u64) {
+        .Ok { gas_used, output: _out } => assert gas_used == 6_000u64
+        _ => assert false
+    }
+    let p256_bad: Vec<u8> = Vec.filled<u8>(160u64, 0u8)
+    match execute_precompile(SpecId.MonadEight, a100, p256_bad, 6_900u64) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 6_900u64
+            assert output.len() == 0u64
+        }
+        _ => assert false
+    }
+    match execute_precompile(SpecId.MonadNine, a100, p256_bad, 6_900u64) {
+        .Ok { gas_used, output: _out } => assert gas_used == 6_900u64
+        _ => assert false
+    }
+    // Reserve-balance precompile dispatch: MonadNine+ succeeds, MonadEight not a precompile.
+    let sel: Vec<u8> = hex_decode("3a61584e")?
+    match execute_precompile(SpecId.MonadNine, a1001, sel, 100u64) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 100u64
+            assert output.len() == 32u64
+        }
+        _ => assert false
+    }
+    match execute_precompile(SpecId.MonadEight, a1001, sel, 100u64) {
+        .Error => {}
+        _ => assert false
+    }
+}
+
+test "historical_t_warm_sets_and_storage_pages" {
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(2)
+    let coinbase: Address = Address.from_u64(3)
+    let empty_al8: Vec<AccessListItem> = Vec.new<AccessListItem>()
+    let st8: WorldState = WorldState.new()
+    st8.begin_tx(SpecId.MonadEight, caller, target, coinbase, empty_al8)
+    assert st8.warm_addresses.contains(Address.from_u64(0x11))
+    assert st8.warm_addresses.contains(Address.from_u64(0x100))
+    assert st8.warm_addresses.contains(Address.from_u64(0x1000))
+    assert !st8.warm_addresses.contains(Address.from_u64(0x1001))
+    let empty_al9: Vec<AccessListItem> = Vec.new<AccessListItem>()
+    let st9: WorldState = WorldState.new()
+    st9.begin_tx(SpecId.MonadNine, caller, target, coinbase, empty_al9)
+    assert st9.warm_addresses.contains(Address.from_u64(0x1001))
+    // Storage warmth key: exact slot before MonadTen, 128-slot page base on MonadTen.
+    let slot0: blood_u256.U256 = blood_u256.ZERO
+    let slot127: blood_u256.U256 = blood_u256.U256.from_u64(127u64)
+    let slot128: blood_u256.U256 = blood_u256.U256.from_u64(128u64)
+    let k8a: StorageKey = storage_warm_key(SpecId.MonadEight, target, slot0)
+    let k8b: StorageKey = storage_warm_key(SpecId.MonadEight, target, slot127)
+    let k9a: StorageKey = storage_warm_key(SpecId.MonadNine, target, slot0)
+    let k9b: StorageKey = storage_warm_key(SpecId.MonadNine, target, slot127)
+    assert k8a != k8b
+    assert k9a != k9b
+    let k10a: StorageKey = storage_warm_key(SpecId.MonadTen, target, slot0)
+    let k10b: StorageKey = storage_warm_key(SpecId.MonadTen, target, slot127)
+    let k10c: StorageKey = storage_warm_key(SpecId.MonadTen, target, slot128)
+    assert k10a == k10b
+    assert k10a != k10c
+}
+
+test "historical_t_reserve_init_selfdestruct_exemption_gate" {
+    let addr: Address = Address.from_u64(0x2002)
+    let other: Address = Address.from_u64(0x2003)
+    let st: WorldState = WorldState.new()
+    st.set_account(addr, blood_u256.U256.from_u64(15_000_000_000_000_000_000u64), 1u64, [])
+    capture_tx_original(mut st, addr)
+    st.set_account(addr, blood_u256.U256.from_u64(1_000_000_000_000_000_000u64), 1u64, [])
+    st.reserve_active = true
+    st.reserve_sender = other
+    let _t = st.touch_account(addr, true)
+    // MonadEight: exemption off -> threshold = min(10 MON, 15 MON original) = 10 MON > 1 MON.
+    st.reserve_allow_init_selfdestruct = false
+    st.mark_selfdestruct(addr)
+    assert st.reserve_failed.contains(addr)
+    // MonadNine+: exemption on -> threshold zero, no violation for created+selfdestructed.
+    st.reserve_known.clear()
+    st.reserve_thresholds.clear()
+    st.reserve_failed.clear()
+    st.reserve_allow_init_selfdestruct = true
+    reserve_update_account(mut st, addr)
+    assert !st.reserve_failed.contains(addr)
+}
+
+test "historical_t_clz_fork_gating" {
+    // PUSH1 1 CLZ PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
+    let code: Vec<u8> = hex_decode("60011e60005260206000f3")?
+    let r9: ExecutionResult = run_bytecode(SpecId.MonadNine, code, [], 100_000u64)
+    match r9.outcome {
+        .Success { output, .. } => {
+            assert output.len() == 32u64
+            assert output[31] == 255u8
+        }
+        _ => assert false
+    }
+    let r10: ExecutionResult = run_bytecode(SpecId.MonadTen, code, [], 100_000u64)
+    match r10.outcome {
+        .Success { output, .. } => assert output[31] == 255u8
+        _ => assert false
+    }
+    let r8: ExecutionResult = run_bytecode(SpecId.MonadEight, code, [], 100_000u64)
+    match r8.outcome {
+        .Halt { reason } => assert reason == HaltReason.NotActivated
+        _ => assert false
+    }
+    let rc: ExecutionResult = run_bytecode(SpecId.Cancun, code, [], 100_000u64)
+    match rc.outcome {
+        .Halt { reason } => assert reason == HaltReason.InvalidOpcode
+        _ => assert false
+    }
+}
+
+priv fn ht_check_tx_rules(spec: SpecId) {
+    let sender: Address = Address.from_u64(0x1001)
+    let target: Address = Address.from_u64(0x2002)
+    // 30M tx gas limit cap on every Monad revision (monad-revm cfg.rs:12,133-135).
+    let evm_over: Evm = Evm.new(spec)
+    evm_over.block.gas_limit = blood_u256.U256.from_u64(150_000_000u64)
+    evm_over.state.set_account(sender, blood_u256.ZERO, 0u64, [])
+    let tx_over: TxEnv = ht_tx(sender, target, 30_000_001u64)
+    let over: ExecutionResult = evm_over.transact(move tx_over)
+    assert over.tx_invalid
+
+    let evm_ok: Evm = Evm.new(spec)
+    evm_ok.block.gas_limit = blood_u256.U256.from_u64(150_000_000u64)
+    evm_ok.state.set_account(sender, blood_u256.ZERO, 0u64, [])
+    let tx_ok: TxEnv = ht_tx(sender, target, 30_000_000u64)
+    let ok: ExecutionResult = evm_ok.transact(move tx_ok)
+    assert !ok.tx_invalid
+
+    // EIP-7623 calldata floor validity check active on every Monad fork (Prague foundation):
+    // 10,000 zero bytes -> intrinsic 61,000 fits, floor 121,000 does not.
+    let evm_floor: Evm = Evm.new(spec)
+    evm_floor.block.gas_limit = blood_u256.U256.from_u64(150_000_000u64)
+    evm_floor.state.set_account(sender, blood_u256.ZERO, 0u64, [])
+    let tx_floor: TxEnv = ht_tx(sender, target, 61_000u64)
+    tx_floor.data = Vec.filled<u8>(10_000u64, 0u8)
+    let floor_res: ExecutionResult = evm_floor.transact(move tx_floor)
+    assert floor_res.tx_invalid
+
+    // EIP-7702 type-4 support on every Monad fork: empty auth list invalid, non-empty accepted
+    // (invalid signatures are skipped, never invalidate the tx).
+    let evm_t4_empty: Evm = Evm.new(spec)
+    evm_t4_empty.block.gas_limit = blood_u256.U256.from_u64(150_000_000u64)
+    evm_t4_empty.state.set_account(sender, blood_u256.ZERO, 0u64, [])
+    let tx_t4_empty: TxEnv = ht_tx(sender, target, 21_000u64)
+    tx_t4_empty.is_type4_tx = true
+    let t4_empty_res: ExecutionResult = evm_t4_empty.transact(move tx_t4_empty)
+    assert t4_empty_res.tx_invalid
+
+    let evm_t4: Evm = Evm.new(spec)
+    evm_t4.block.gas_limit = blood_u256.U256.from_u64(150_000_000u64)
+    evm_t4.state.set_account(sender, blood_u256.ZERO, 0u64, [])
+    let tx_t4: TxEnv = ht_tx(sender, target, 46_000u64)
+    tx_t4.is_type4_tx = true
+    tx_t4.auth_list.push(Authorization {
+        chain_id: blood_u256.U256.from_u64(143u64),
+        address: target,
+        nonce: 0u64,
+        y_parity: 2u8,
+        r: blood_u256.ZERO,
+        s: blood_u256.ZERO,
+    })
+    let t4_res: ExecutionResult = evm_t4.transact(move tx_t4)
+    assert !t4_res.tx_invalid
+
+    // Monad validity balance check (fee only, value excluded) applies to every Monad fork:
+    // balance = exactly gas_limit * effective_gas_price = 21,000 * 100 = 2,100,000.
+    let evm_bal: Evm = Evm.new(spec)
+    evm_bal.block.basefee = blood_u256.U256.from_u64(100u64)
+    evm_bal.state.set_account(sender, blood_u256.U256.from_u64(2_100_000u64), 0u64, [])
+    let tx_bal: TxEnv = ht_tx(sender, target, 21_000u64)
+    tx_bal.gas_price = blood_u256.U256.from_u64(100u64)
+    tx_bal.value = blood_u256.U256.from_u64(5u64)
+    let bal_res: ExecutionResult = evm_bal.transact(move tx_bal)
+    assert !bal_res.tx_invalid
+
+    let evm_short: Evm = Evm.new(spec)
+    evm_short.block.basefee = blood_u256.U256.from_u64(100u64)
+    evm_short.state.set_account(sender, blood_u256.U256.from_u64(2_099_999u64), 0u64, [])
+    let tx_short: TxEnv = ht_tx(sender, target, 21_000u64)
+    tx_short.gas_price = blood_u256.U256.from_u64(100u64)
+    let short_res: ExecutionResult = evm_short.transact(move tx_short)
+    assert short_res.tx_invalid
+}
+
+test "historical_t_tx_validity_cap_floor_and_7702" {
+    ht_check_tx_rules(SpecId.MonadEight)
+    ht_check_tx_rules(SpecId.MonadNine)
+    ht_check_tx_rules(SpecId.MonadTen)
+
+    // Cancun regression: no EIP-7623 floor check in this engine's Cancun, and type-4 rejected.
+    let sender: Address = Address.from_u64(0x1001)
+    let target: Address = Address.from_u64(0x2002)
+    let evm_c: Evm = Evm.new(SpecId.Cancun)
+    evm_c.block.gas_limit = blood_u256.U256.from_u64(150_000_000u64)
+    evm_c.state.set_account(sender, blood_u256.ZERO, 0u64, [])
+    let tx_c: TxEnv = ht_tx(sender, target, 61_000u64)
+    tx_c.data = Vec.filled<u8>(10_000u64, 0u8)
+    let c_res: ExecutionResult = evm_c.transact(move tx_c)
+    assert !c_res.tx_invalid
+
+    let evm_c2: Evm = Evm.new(SpecId.Cancun)
+    evm_c2.block.gas_limit = blood_u256.U256.from_u64(150_000_000u64)
+    evm_c2.state.set_account(sender, blood_u256.ZERO, 0u64, [])
+    let tx_c2: TxEnv = ht_tx(sender, target, 46_000u64)
+    tx_c2.is_type4_tx = true
+    let c2_res: ExecutionResult = evm_c2.transact(move tx_c2)
+    assert c2_res.tx_invalid
+}
+
+test "historical_t_monad_ten_and_cancun_regression" {
+    // Existing MonadTen/Cancun constants unchanged.
+    assert memory_cost_for(SpecId.MonadTen, 256u64) == .Some(128u64)
+    assert memory_cost_for(SpecId.Cancun, 256u64) == .Some(896u64)
+    assert sload_cost(SpecId.Cancun, false) == 2_100u64
+    assert sload_cost(SpecId.Cancun, true) == 100u64
+    assert sload_cost(SpecId.MonadEight, false) == 8_100u64
+    assert sload_cost(SpecId.MonadNine, false) == 8_100u64
+    assert sload_cost(SpecId.MonadTen, false) == 8_100u64
+    assert balance_cost(SpecId.Cancun, false) == 2_600u64
+    assert balance_cost(SpecId.MonadEight, false) == 10_100u64
+    assert balance_cost(SpecId.MonadNine, false) == 10_100u64
+    assert extcode_access_cost(SpecId.MonadEight, false) == 10_100u64
+    assert extcodehash_cost(SpecId.MonadNine, false) == 10_100u64
+    assert call_access_cost(SpecId.MonadTen, false) == 10_100u64
+    assert max_code_size(SpecId.Cancun) == 24_576u64
+    assert max_code_size(SpecId.MonadEight) == 131_072u64
+    assert max_code_size(SpecId.MonadNine) == 131_072u64
+    assert max_code_size(SpecId.MonadTen) == 131_072u64
+    assert max_initcode_size(SpecId.MonadEight) == 262_144u64
+    assert max_initcode_size(SpecId.MonadNine) == 262_144u64
+    // Raw SSTORE fresh slot: MonadTen page model 27,906 vs Cancun 22,106 (both incl. 6 push gas).
+    let code: Vec<u8> = hex_decode("600160005500")?
+    let t: ExecutionResult = run_bytecode(SpecId.MonadTen, code, [], 100_000u64)
+    assert t.gas_used == 27_906u64
+    let c: ExecutionResult = run_bytecode(SpecId.Cancun, code, [], 100_000u64)
+    assert c.gas_used == 22_106u64
+    // execute_frame zeroes refunds on Monad (MonadHandler::refund) but keeps Ethereum refunds.
+    // Code: SSTORE slot 0 = 1 then clear to 0: PUSH1 1 PUSH1 0 SSTORE PUSH1 0 PUSH1 0 SSTORE STOP.
+    let clear_code: Vec<u8> = hex_decode("6001600055600060005500")?
+    let tc: ExecutionResult = run_bytecode(SpecId.MonadNine, clear_code, [], 100_000u64)
+    assert tc.gas_refunded == 0u64
+    let cc: ExecutionResult = run_bytecode(SpecId.Cancun, clear_code, [], 100_000u64)
+    // raw_used = 6 push + 22,100 cold set + 6 push + 100 dirty clear = 22,212; raw refund 19,900,
+    // EIP-3529 cap = 22,212 / 5 = 4,442.
+    assert cc.gas_refunded == 4_442u64
+}

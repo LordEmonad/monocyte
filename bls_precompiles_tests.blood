@@ -1,0 +1,486 @@
+namespace monocyte
+
+// Vector, validation, and gas-schedule tests for the EIP-2537 BLS12-381 precompiles
+// (`bls_precompiles.blood`). Expected outputs were cross-checked against Monad anvil
+// v1.11.0 `--network monad --hardfork MonadTen` (`eth_call` on `0x0b..=0x11`).
+
+// =============================================================================
+// Test helpers
+// =============================================================================
+
+priv fn bls_test_hex(s: str) -> Vec<u8> fails { ParseError } {
+    hex_decode(s)?
+}
+
+priv fn bls_test_pad_u64(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(64, 0u8)
+    for i in 0..8 {
+        out[56 + i] = ((v >> ((7 - i) * 8)) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+priv fn bls_test_scalar_u64(v: u64) -> Vec<u8> {
+    let b: [u8; 32] = blood_u256.U256.from_u64(v).to_be_bytes()
+    let out: Vec<u8> = Vec.with_capacity<u8>(32)
+    out.push_bytes(b)
+    out
+}
+
+priv fn bls_test_concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.len() + b.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out
+}
+
+priv fn bls_test_concat4(a: [u8], b: [u8], c: [u8], d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.len() + b.len() + c.len() + d.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    out.push_bytes(d)
+    out
+}
+
+priv fn bls_test_all_zero(v: [u8]) -> bool {
+    for i in 0..v.len() {
+        if v[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bls_test_assert_ok(
+    addr: u64,
+    input: [u8],
+    gas: u64,
+    expect_gas: u64,
+    expect_hex: str,
+) {
+    match execute_bls_precompile(addr, input, gas) {
+        .Ok { gas_used, output } => {
+            assert gas_used == expect_gas
+            assert hex_encode(output) == expect_hex
+        }
+        _ => { assert false }
+    }
+}
+
+priv fn bls_test_assert_ok_zero(addr: u64, input: [u8], gas: u64, expect_gas: u64, expect_len: u64) {
+    match execute_bls_precompile(addr, input, gas) {
+        .Ok { gas_used, output } => {
+            assert gas_used == expect_gas
+            assert output.len() == expect_len
+            assert bls_test_all_zero(output)
+        }
+        _ => { assert false }
+    }
+}
+
+priv fn bls_test_assert_error(addr: u64, input: [u8], gas: u64) {
+    match execute_bls_precompile(addr, input, gas) {
+        .Error => {}
+        _ => { assert false }
+    }
+}
+
+priv fn bls_test_assert_oog(addr: u64, input: [u8], gas: u64) {
+    match execute_bls_precompile(addr, input, gas) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+}
+
+const BLS_TEST_ZERO32_HEX: str = "0000000000000000000000000000000000000000000000000000000000000000"
+const BLS_TEST_ONE32_HEX: str = "0000000000000000000000000000000000000000000000000000000000000001"
+
+// =============================================================================
+// 1. Gas schedule, discount tables, and exact formulas
+// =============================================================================
+
+test "bls_gas_schedule_and_discount_tables" {
+    assert BLS_G1ADD_GAS == 375
+    assert BLS_G2ADD_GAS == 600
+    assert BLS_MAP_FP_TO_G1_GAS == 5_500
+    assert BLS_MAP_FP2_TO_G2_GAS == 23_800
+    assert BLS_G1MSM_BASE_GAS == 12_000
+    assert BLS_G2MSM_BASE_GAS == 22_500
+    assert BLS_PAIRING_BASE_GAS == 37_700
+    assert BLS_PAIRING_PER_PAIR_GAS == 32_600
+
+    assert BLS_G1_DISCOUNT.len() == 128
+    assert BLS_G1_DISCOUNT[0] == 1000
+    assert BLS_G1_DISCOUNT[1] == 949
+    assert BLS_G1_DISCOUNT[2] == 848
+    assert BLS_G1_DISCOUNT[127] == 519
+    assert BLS_G2_DISCOUNT.len() == 128
+    assert BLS_G2_DISCOUNT[0] == 1000
+    assert BLS_G2_DISCOUNT[1] == 1000
+    assert BLS_G2_DISCOUNT[2] == 923
+    assert BLS_G2_DISCOUNT[127] == 524
+
+    // G1MSM: floor(12000 * k * d1[k] / 1000), k > 128 uses d1[128] = 519.
+    assert (bls_g1_msm_gas(1) ?? 0) == 12_000
+    assert (bls_g1_msm_gas(2) ?? 0) == 22_776
+    assert (bls_g1_msm_gas(3) ?? 0) == 30_528
+    assert (bls_g1_msm_gas(128) ?? 0) == 797_184
+    assert (bls_g1_msm_gas(130) ?? 0) == 809_640
+    assert bls_g1_msm_gas(0) == .None
+
+    // G2MSM: floor(22500 * k * d2[k] / 1000), k > 128 uses d2[128] = 524.
+    assert (bls_g2_msm_gas(1) ?? 0) == 22_500
+    assert (bls_g2_msm_gas(2) ?? 0) == 45_000
+    assert (bls_g2_msm_gas(3) ?? 0) == 62_302
+    assert (bls_g2_msm_gas(128) ?? 0) == 1_509_120
+    assert (bls_g2_msm_gas(130) ?? 0) == 1_532_700
+    assert bls_g2_msm_gas(0) == .None
+
+    // Pairing: 37700 + 32600 * k.
+    assert (bls_pairing_gas(1) ?? 0) == 70_300
+    assert (bls_pairing_gas(2) ?? 0) == 102_900
+    assert bls_pairing_gas(0) == .None
+}
+
+// =============================================================================
+// 2. G1ADD (0x0b) and G2ADD (0x0d)
+// =============================================================================
+
+test "bls_g1add_vectors_validation_and_gas" {
+    let g1: Vec<u8> = bls_test_hex(BLS_TEST_G1_GEN_HEX)?
+    let neg: Vec<u8> = bls_test_hex(BLS_TEST_G1_NEG_HEX)?
+    let inf1: Vec<u8> = Vec.filled<u8>(128, 0u8)
+    bls_test_assert_ok(11, bls_test_concat(g1, g1), 375, 375, BLS_TEST_G1_2G_HEX)
+    bls_test_assert_ok(11, bls_test_concat(g1, inf1), 1_000, 375, BLS_TEST_G1_GEN_HEX)
+    bls_test_assert_ok(11, bls_test_concat(inf1, g1), 1_000, 375, BLS_TEST_G1_GEN_HEX)
+    bls_test_assert_ok_zero(11, bls_test_concat(g1, neg), 1_000, 375, 128)
+    let g1_2g: Vec<u8> = bls_test_hex(BLS_TEST_G1_2G_HEX)?
+    bls_test_assert_ok(11, bls_test_concat(g1, g1_2g), 375, 375, BLS_TEST_G1_3G_HEX)
+    // (0, 2) has order 3 (not in prime-order subgroup): G1ADD performs no subgroup check.
+    let ns1: Vec<u8> = bls_test_concat(bls_test_pad_u64(0), bls_test_pad_u64(2))
+    bls_test_assert_ok(11, bls_test_concat(ns1, ns1), 375, 375, BLS_TEST_G1_NS_ADD_NS_HEX)
+    // Off-curve point (1, 1) rejected.
+    let off1: Vec<u8> = bls_test_concat(bls_test_pad_u64(1), bls_test_pad_u64(1))
+    bls_test_assert_error(11, bls_test_concat(off1, inf1), 1_000_000)
+    bls_test_assert_error(11, bls_test_concat(g1, off1), 1_000_000)
+    // Wrong lengths.
+    bls_test_assert_error(11, Vec.new<u8>(), 1_000_000)
+    bls_test_assert_error(11, Vec.filled<u8>(255, 0u8), 1_000_000)
+    bls_test_assert_error(11, Vec.filled<u8>(257, 0u8), 1_000_000)
+    // Non-zero padding and non-canonical x == q.
+    let badpad: Vec<u8> = bls_test_concat(g1, inf1)
+    badpad[0] = 1u8
+    bls_test_assert_error(11, badpad, 1_000_000)
+    let fp_q: Vec<u8> = bls_test_hex(BLS_TEST_FP_Q_HEX)?
+    let noncanon: Vec<u8> = bls_test_concat4(
+        fp_q,
+        bls_test_pad_u64(0),
+        bls_test_pad_u64(0),
+        bls_test_pad_u64(0),
+    )
+    bls_test_assert_error(11, noncanon, 1_000_000)
+    // Gas boundary: 375 required.
+    bls_test_assert_oog(11, bls_test_concat(g1, g1), 374)
+    bls_test_assert_ok(11, bls_test_concat(g1, g1), 375, 375, BLS_TEST_G1_2G_HEX)
+}
+
+test "bls_g2add_vectors_validation_and_gas" {
+    let g2: Vec<u8> = bls_test_hex(BLS_TEST_G2_GEN_HEX)?
+    let inf2: Vec<u8> = Vec.filled<u8>(256, 0u8)
+    bls_test_assert_ok(13, bls_test_concat(g2, g2), 600, 600, BLS_TEST_G2_2G_HEX)
+    let g2_2g: Vec<u8> = bls_test_hex(BLS_TEST_G2_2G_HEX)?
+    bls_test_assert_ok(13, bls_test_concat(g2, g2_2g), 600, 600, BLS_TEST_G2_3G_HEX)
+    bls_test_assert_ok(13, bls_test_concat(g2, inf2), 600, 600, BLS_TEST_G2_GEN_HEX)
+    bls_test_assert_ok(13, bls_test_concat(inf2, g2), 600, 600, BLS_TEST_G2_GEN_HEX)
+    // On-curve non-subgroup G2 point is accepted by G2ADD (no subgroup check).
+    let ns2: Vec<u8> = bls_test_hex(BLS_TEST_G2_NS2_HEX)?
+    bls_test_assert_ok(13, bls_test_concat(ns2, inf2), 600, 600, BLS_TEST_G2_NS2_HEX)
+    // Off-curve G2 point (1 + 0i, 1 + 0i).
+    let off2: Vec<u8> = bls_test_concat4(
+        bls_test_pad_u64(1),
+        bls_test_pad_u64(0),
+        bls_test_pad_u64(1),
+        bls_test_pad_u64(0),
+    )
+    bls_test_assert_error(13, bls_test_concat(off2, inf2), 1_000_000)
+    bls_test_assert_error(13, bls_test_concat(g2, off2), 1_000_000)
+    // Wrong lengths.
+    bls_test_assert_error(13, Vec.new<u8>(), 1_000_000)
+    bls_test_assert_error(13, Vec.filled<u8>(511, 0u8), 1_000_000)
+    bls_test_assert_error(13, Vec.filled<u8>(513, 0u8), 1_000_000)
+    // Non-canonical coordinate in G2.
+    let fp_q: Vec<u8> = bls_test_hex(BLS_TEST_FP_Q_HEX)?
+    let bad_g2: Vec<u8> = bls_test_concat4(
+        fp_q,
+        bls_test_pad_u64(0),
+        bls_test_pad_u64(0),
+        bls_test_pad_u64(0),
+    )
+    bls_test_assert_error(13, bls_test_concat(bad_g2, inf2), 1_000_000)
+    bls_test_assert_oog(13, bls_test_concat(g2, g2), 599)
+    bls_test_assert_ok(13, bls_test_concat(g2, g2), 600, 600, BLS_TEST_G2_2G_HEX)
+}
+
+// =============================================================================
+// 3. G1MSM (0x0c) and G2MSM (0x0e)
+// =============================================================================
+
+test "bls_g1msm_vectors_validation_and_gas" {
+    let g1: Vec<u8> = bls_test_hex(BLS_TEST_G1_GEN_HEX)?
+    let r_hex: Vec<u8> = bls_test_hex("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001")?
+    let rm1_hex: Vec<u8> = bls_test_hex("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000")?
+    let rp1_hex: Vec<u8> = bls_test_hex("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000002")?
+    bls_test_assert_ok(12, bls_test_concat(g1, bls_test_scalar_u64(1)), 12_000, 12_000, BLS_TEST_G1_GEN_HEX)
+    bls_test_assert_ok(12, bls_test_concat(g1, bls_test_scalar_u64(2)), 12_000, 12_000, BLS_TEST_G1_2G_HEX)
+    bls_test_assert_ok(12, bls_test_concat(g1, bls_test_scalar_u64(3)), 12_000, 12_000, BLS_TEST_G1_3G_HEX)
+    bls_test_assert_ok_zero(12, bls_test_concat(g1, bls_test_scalar_u64(0)), 12_000, 12_000, 128)
+    bls_test_assert_ok_zero(12, bls_test_concat(g1, r_hex), 12_000, 12_000, 128)
+    bls_test_assert_ok(12, bls_test_concat(g1, rm1_hex), 12_000, 12_000, BLS_TEST_G1_NEG_HEX)
+    bls_test_assert_ok(12, bls_test_concat(g1, rp1_hex), 12_000, 12_000, BLS_TEST_G1_GEN_HEX)
+    bls_test_assert_ok(12, bls_test_concat(g1, Vec.filled<u8>(32, 0xFFu8)), 12_000, 12_000, BLS_TEST_G1_MAX_HEX)
+    let k2: Vec<u8> = bls_test_concat4(g1, bls_test_scalar_u64(2), g1, bls_test_scalar_u64(3))
+    bls_test_assert_ok(12, k2, 22_776, 22_776, BLS_TEST_G1_5G_HEX)
+    // Validation: non-subgroup point rejected even with zero scalar.
+    let ns1: Vec<u8> = bls_test_concat(bls_test_pad_u64(0), bls_test_pad_u64(2))
+    bls_test_assert_error(12, bls_test_concat(ns1, bls_test_scalar_u64(1)), 1_000_000)
+    bls_test_assert_error(12, bls_test_concat(ns1, bls_test_scalar_u64(0)), 1_000_000)
+    let off1: Vec<u8> = bls_test_concat(bls_test_pad_u64(1), bls_test_pad_u64(1))
+    bls_test_assert_error(12, bls_test_concat(off1, bls_test_scalar_u64(1)), 1_000_000)
+    bls_test_assert_error(12, Vec.new<u8>(), 1_000_000)
+    bls_test_assert_error(12, Vec.filled<u8>(159, 0u8), 1_000_000)
+    bls_test_assert_error(12, Vec.filled<u8>(161, 0u8), 1_000_000)
+    // Gas boundaries for k = 1, 2, 3 and discount cap k = 128, 130 (all-zero = infinity points).
+    bls_test_assert_oog(12, bls_test_concat(g1, bls_test_scalar_u64(1)), 11_999)
+    bls_test_assert_oog(12, k2, 22_775)
+    bls_test_assert_oog(12, Vec.filled<u8>(3 * 160, 0u8), 30_527)
+    bls_test_assert_ok_zero(12, Vec.filled<u8>(3 * 160, 0u8), 30_528, 30_528, 128)
+    bls_test_assert_oog(12, Vec.filled<u8>(128 * 160, 0u8), 797_183)
+    bls_test_assert_ok_zero(12, Vec.filled<u8>(128 * 160, 0u8), 797_184, 797_184, 128)
+    bls_test_assert_oog(12, Vec.filled<u8>(130 * 160, 0u8), 809_639)
+    bls_test_assert_ok_zero(12, Vec.filled<u8>(130 * 160, 0u8), 809_640, 809_640, 128)
+}
+
+test "bls_g2msm_vectors_validation_and_gas" {
+    let g2: Vec<u8> = bls_test_hex(BLS_TEST_G2_GEN_HEX)?
+    bls_test_assert_ok(14, bls_test_concat(g2, bls_test_scalar_u64(2)), 22_500, 22_500, BLS_TEST_G2_2G_HEX)
+    bls_test_assert_ok_zero(14, bls_test_concat(g2, bls_test_scalar_u64(0)), 22_500, 22_500, 256)
+    let k2: Vec<u8> = bls_test_concat4(g2, bls_test_scalar_u64(2), g2, bls_test_scalar_u64(3))
+    bls_test_assert_ok(14, k2, 45_000, 45_000, BLS_TEST_G2_5G_HEX)
+    let ns2: Vec<u8> = bls_test_hex(BLS_TEST_G2_NS2_HEX)?
+    bls_test_assert_error(14, bls_test_concat(ns2, bls_test_scalar_u64(1)), 1_000_000)
+    bls_test_assert_error(14, bls_test_concat(ns2, bls_test_scalar_u64(0)), 1_000_000)
+    let off2: Vec<u8> = bls_test_concat4(
+        bls_test_pad_u64(1),
+        bls_test_pad_u64(0),
+        bls_test_pad_u64(1),
+        bls_test_pad_u64(0),
+    )
+    bls_test_assert_error(14, bls_test_concat(off2, bls_test_scalar_u64(1)), 1_000_000)
+    bls_test_assert_error(14, Vec.new<u8>(), 1_000_000)
+    bls_test_assert_error(14, Vec.filled<u8>(287, 0u8), 1_000_000)
+    bls_test_assert_error(14, Vec.filled<u8>(289, 0u8), 1_000_000)
+    bls_test_assert_oog(14, bls_test_concat(g2, bls_test_scalar_u64(2)), 22_499)
+    bls_test_assert_oog(14, Vec.filled<u8>(2 * 288, 0u8), 44_999)
+    bls_test_assert_ok_zero(14, Vec.filled<u8>(2 * 288, 0u8), 45_000, 45_000, 256)
+    bls_test_assert_oog(14, Vec.filled<u8>(3 * 288, 0u8), 62_301)
+    bls_test_assert_ok_zero(14, Vec.filled<u8>(3 * 288, 0u8), 62_302, 62_302, 256)
+    bls_test_assert_oog(14, Vec.filled<u8>(128 * 288, 0u8), 1_509_119)
+    bls_test_assert_ok_zero(14, Vec.filled<u8>(128 * 288, 0u8), 1_509_120, 1_509_120, 256)
+    bls_test_assert_oog(14, Vec.filled<u8>(130 * 288, 0u8), 1_532_699)
+    bls_test_assert_ok_zero(14, Vec.filled<u8>(130 * 288, 0u8), 1_532_700, 1_532_700, 256)
+}
+
+// =============================================================================
+// 4. PAIRING_CHECK (0x0f)
+// =============================================================================
+
+test "bls_pairing_vectors_validation_and_gas" {
+    let g1: Vec<u8> = bls_test_hex(BLS_TEST_G1_GEN_HEX)?
+    let g2: Vec<u8> = bls_test_hex(BLS_TEST_G2_GEN_HEX)?
+    let neg: Vec<u8> = bls_test_hex(BLS_TEST_G1_NEG_HEX)?
+    let inf1: Vec<u8> = Vec.filled<u8>(128, 0u8)
+    let inf2: Vec<u8> = Vec.filled<u8>(256, 0u8)
+    // e(G1, G2) != 1.
+    bls_test_assert_ok(15, bls_test_concat(g1, g2), 70_300, 70_300, BLS_TEST_ZERO32_HEX)
+    // e(G1, G2) * e(-G1, G2) == 1.
+    bls_test_assert_ok(15, bls_test_concat4(g1, g2, neg, g2), 102_900, 102_900, BLS_TEST_ONE32_HEX)
+    // e(G1, G2) * e(-G1, G2) * e(G1, G2) != 1.
+    let three_pairs: Vec<u8> = bls_test_concat(
+        bls_test_concat4(g1, g2, neg, g2),
+        bls_test_concat(g1, g2),
+    )
+    bls_test_assert_ok(15, three_pairs, 37_700 + 3 * 32_600, 37_700 + 3 * 32_600, BLS_TEST_ZERO32_HEX)
+    // Bilinearity across two pairs: e([2]G1, G2) * e(-G1, [2]G2) == 1.
+    let g1_2g: Vec<u8> = bls_test_hex(BLS_TEST_G1_2G_HEX)?
+    let g2_2g: Vec<u8> = bls_test_hex(BLS_TEST_G2_2G_HEX)?
+    bls_test_assert_ok(15, bls_test_concat4(g1_2g, g2, neg, g2_2g), 102_900, 102_900, BLS_TEST_ONE32_HEX)
+    // Infinity pairs contribute 1 but still validate the non-infinite point.
+    bls_test_assert_ok(15, bls_test_concat(inf1, g2), 70_300, 70_300, BLS_TEST_ONE32_HEX)
+    bls_test_assert_ok(15, bls_test_concat(g1, inf2), 70_300, 70_300, BLS_TEST_ONE32_HEX)
+    bls_test_assert_ok(15, bls_test_concat(inf1, inf2), 70_300, 70_300, BLS_TEST_ONE32_HEX)
+    let mixed: Vec<u8> = bls_test_concat(
+        bls_test_concat(inf1, g2),
+        bls_test_concat(g1, g2),
+    )
+    bls_test_assert_ok(15, mixed, 102_900, 102_900, BLS_TEST_ZERO32_HEX)
+    // Empty pairing input is rejected (EIP-2537 requires k > 0).
+    bls_test_assert_error(15, Vec.new<u8>(), 1_000_000)
+    bls_test_assert_error(15, Vec.filled<u8>(383, 0u8), 1_000_000)
+    bls_test_assert_error(15, Vec.filled<u8>(385, 0u8), 1_000_000)
+    // Non-subgroup G1/G2 fail even when paired with infinity.
+    let ns1: Vec<u8> = bls_test_concat(bls_test_pad_u64(0), bls_test_pad_u64(2))
+    let ns2: Vec<u8> = bls_test_hex(BLS_TEST_G2_NS2_HEX)?
+    bls_test_assert_error(15, bls_test_concat(ns1, g2), 1_000_000)
+    bls_test_assert_error(15, bls_test_concat(ns1, inf2), 1_000_000)
+    bls_test_assert_error(15, bls_test_concat(g1, ns2), 1_000_000)
+    bls_test_assert_error(15, bls_test_concat(inf1, ns2), 1_000_000)
+    // Off-curve points fail even when the other point is infinity.
+    let off1: Vec<u8> = bls_test_concat(bls_test_pad_u64(1), bls_test_pad_u64(1))
+    let off2: Vec<u8> = bls_test_concat4(
+        bls_test_pad_u64(1),
+        bls_test_pad_u64(0),
+        bls_test_pad_u64(1),
+        bls_test_pad_u64(0),
+    )
+    bls_test_assert_error(15, bls_test_concat(off1, g2), 1_000_000)
+    bls_test_assert_error(15, bls_test_concat(off1, inf2), 1_000_000)
+    bls_test_assert_error(15, bls_test_concat(g1, off2), 1_000_000)
+    bls_test_assert_error(15, bls_test_concat(inf1, off2), 1_000_000)
+    // Gas boundaries.
+    bls_test_assert_oog(15, bls_test_concat(g1, g2), 70_299)
+    bls_test_assert_oog(15, bls_test_concat4(g1, g2, neg, g2), 102_899)
+}
+
+// =============================================================================
+// 5. MAP_FP_TO_G1 (0x10) and MAP_FP2_TO_G2 (0x11)
+// =============================================================================
+
+test "bls_map_fp_vectors_validation_and_gas" {
+    bls_test_assert_ok(16, bls_test_pad_u64(0), 5_500, 5_500, BLS_TEST_MAP_FP_0_HEX)
+    bls_test_assert_ok(16, bls_test_pad_u64(1), 5_500, 5_500, BLS_TEST_MAP_FP_1_HEX)
+    bls_test_assert_ok(16, bls_test_pad_u64(2), 5_500, 5_500, BLS_TEST_MAP_FP_2_HEX)
+    bls_test_assert_ok(16, bls_test_pad_u64(3), 5_500, 5_500, BLS_TEST_MAP_FP_3_HEX)
+    bls_test_assert_ok(16, bls_test_pad_u64(4), 5_500, 5_500, BLS_TEST_MAP_FP_4_HEX)
+    bls_test_assert_ok(16, bls_test_pad_u64(5), 5_500, 5_500, BLS_TEST_MAP_FP_5_HEX)
+    bls_test_assert_ok(16, bls_test_pad_u64(11), 5_500, 5_500, BLS_TEST_MAP_FP_11_HEX)
+    let qm1: Vec<u8> = bls_test_hex(BLS_TEST_FP_QM1_HEX)?
+    let qm2: Vec<u8> = bls_test_hex(BLS_TEST_FP_QM2_HEX)?
+    bls_test_assert_ok(16, qm1, 5_500, 5_500, BLS_TEST_MAP_FP_QM1_HEX)
+    bls_test_assert_ok(16, qm2, 5_500, 5_500, BLS_TEST_MAP_FP_QM2_HEX)
+    // Mapped point is on-curve and in the prime-order subgroup: G1MSM with scalar 1 returns it.
+    let m0: Vec<u8> = bls_test_hex(BLS_TEST_MAP_FP_0_HEX)?
+    let m0_input: Vec<u8> = bls_test_concat(m0, bls_test_scalar_u64(1))
+    bls_test_assert_ok(12, m0_input, 12_000, 12_000, BLS_TEST_MAP_FP_0_HEX)
+    // Non-canonical Fp (== q), non-zero padding, wrong lengths.
+    let fp_q: Vec<u8> = bls_test_hex(BLS_TEST_FP_Q_HEX)?
+    bls_test_assert_error(16, fp_q, 1_000_000)
+    let badpad: Vec<u8> = bls_test_pad_u64(1)
+    badpad[0] = 1u8
+    bls_test_assert_error(16, badpad, 1_000_000)
+    bls_test_assert_error(16, Vec.new<u8>(), 1_000_000)
+    bls_test_assert_error(16, Vec.filled<u8>(63, 0u8), 1_000_000)
+    bls_test_assert_error(16, Vec.filled<u8>(65, 0u8), 1_000_000)
+    bls_test_assert_oog(16, bls_test_pad_u64(0), 5_499)
+}
+
+test "bls_map_fp2_vectors_validation_and_gas" {
+    bls_test_assert_ok(17, bls_test_concat(bls_test_pad_u64(0), bls_test_pad_u64(0)), 23_800, 23_800, BLS_TEST_MAP_FP2_0_0_HEX)
+    bls_test_assert_ok(17, bls_test_concat(bls_test_pad_u64(1), bls_test_pad_u64(0)), 23_800, 23_800, BLS_TEST_MAP_FP2_1_0_HEX)
+    bls_test_assert_ok(17, bls_test_concat(bls_test_pad_u64(0), bls_test_pad_u64(1)), 23_800, 23_800, BLS_TEST_MAP_FP2_0_1_HEX)
+    bls_test_assert_ok(17, bls_test_concat(bls_test_pad_u64(1), bls_test_pad_u64(1)), 23_800, 23_800, BLS_TEST_MAP_FP2_1_1_HEX)
+    bls_test_assert_ok(17, bls_test_concat(bls_test_pad_u64(2), bls_test_pad_u64(3)), 23_800, 23_800, BLS_TEST_MAP_FP2_2_3_HEX)
+    bls_test_assert_ok(17, bls_test_concat(bls_test_pad_u64(3), bls_test_pad_u64(7)), 23_800, 23_800, BLS_TEST_MAP_FP2_3_7_HEX)
+    bls_test_assert_ok(17, bls_test_concat(bls_test_pad_u64(123456789), bls_test_pad_u64(987654321)), 23_800, 23_800, BLS_TEST_MAP_FP2_BIG_HEX)
+    let qm1: Vec<u8> = bls_test_hex(BLS_TEST_FP_QM1_HEX)?
+    bls_test_assert_ok(17, bls_test_concat(qm1, bls_test_pad_u64(0)), 23_800, 23_800, BLS_TEST_MAP_FP2_QM1_0_HEX)
+    bls_test_assert_ok(17, bls_test_concat(qm1, qm1), 23_800, 23_800, BLS_TEST_MAP_FP2_QM1_QM1_HEX)
+    // Mapped points are on-curve and in G2: G2MSM with scalar 1 returns them.
+    let m00: Vec<u8> = bls_test_hex(BLS_TEST_MAP_FP2_0_0_HEX)?
+    let m00_input: Vec<u8> = bls_test_concat(m00, bls_test_scalar_u64(1))
+    bls_test_assert_ok(14, m00_input, 22_500, 22_500, BLS_TEST_MAP_FP2_0_0_HEX)
+    let m37: Vec<u8> = bls_test_hex(BLS_TEST_MAP_FP2_3_7_HEX)?
+    let m37_input: Vec<u8> = bls_test_concat(m37, bls_test_scalar_u64(1))
+    bls_test_assert_ok(14, m37_input, 22_500, 22_500, BLS_TEST_MAP_FP2_3_7_HEX)
+    // Non-canonical Fp components and padding, wrong lengths.
+    let fp_q: Vec<u8> = bls_test_hex(BLS_TEST_FP_Q_HEX)?
+    bls_test_assert_error(17, bls_test_concat(fp_q, bls_test_pad_u64(0)), 1_000_000)
+    bls_test_assert_error(17, bls_test_concat(bls_test_pad_u64(0), fp_q), 1_000_000)
+    let badpad: Vec<u8> = bls_test_pad_u64(0)
+    badpad[0] = 1u8
+    bls_test_assert_error(17, bls_test_concat(badpad, bls_test_pad_u64(0)), 1_000_000)
+    bls_test_assert_error(17, Vec.new<u8>(), 1_000_000)
+    bls_test_assert_error(17, Vec.filled<u8>(127, 0u8), 1_000_000)
+    bls_test_assert_error(17, Vec.filled<u8>(129, 0u8), 1_000_000)
+    bls_test_assert_oog(17, bls_test_concat(bls_test_pad_u64(0), bls_test_pad_u64(0)), 23_799)
+}
+
+// =============================================================================
+// 6. Main precompile dispatcher integration
+// =============================================================================
+
+test "bls_dispatch_integration" {
+    let g1: Vec<u8> = bls_test_hex(BLS_TEST_G1_GEN_HEX)?
+    let input: Vec<u8> = bls_test_concat(g1, g1)
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(11), input, 375) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 375
+            assert hex_encode(output) == BLS_TEST_G1_2G_HEX
+        }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(11), input, 374) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    // Empty input to G1ADD fails closed (`Error`), never succeeds as an EOA.
+    match execute_precompile(SpecId.MonadTen, Address.from_u64(11), Vec.new<u8>(), 1_000_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    // Not active before Monad: 0x0b..=0x11 dispatch falls through to Error on Cancun.
+    match execute_precompile(SpecId.Cancun, Address.from_u64(11), input, 1_000_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    bls_test_assert_error(18, input, 1_000_000)
+}
+
+// =============================================================================
+// Monad anvil cross-checked vectors
+// =============================================================================
+
+const BLS_TEST_G1_GEN_HEX: str = "0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1";
+const BLS_TEST_G2_GEN_HEX: str = "00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb80000000000000000000000000000000013e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e000000000000000000000000000000000ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801000000000000000000000000000000000606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be";
+const BLS_TEST_G1_NEG_HEX: str = "0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb00000000000000000000000000000000114d1d6855d545a8aa7d76c8cf2e21f267816aef1db507c96655b9d5caac42364e6f38ba0ecb751bad54dcd6b939c2ca";
+const BLS_TEST_G1_2G_HEX: str = "000000000000000000000000000000000572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e00000000000000000000000000000000166a9d8cabc673a322fda673779d8e3822ba3ecb8670e461f73bb9021d5fd76a4c56d9d4cd16bd1bba86881979749d28";
+const BLS_TEST_G2_2G_HEX: str = "000000000000000000000000000000001638533957d540a9d2370f17cc7ed5863bc0b995b8825e0ee1ea1e1e4d00dbae81f14b0bf3611b78c952aacab827a053000000000000000000000000000000000a4edef9c1ed7f729f520e47730a124fd70662a904ba1074728114d1031e1572c6c886f6b57ec72a6178288c47c33577000000000000000000000000000000000468fb440d82b0630aeb8dca2b5256789a66da69bf91009cbfe6bd221e47aa8ae88dece9764bf3bd999d95d71e4c9899000000000000000000000000000000000f6d4552fa65dd2638b361543f887136a43253d9c66c411697003f7a13c308f5422e1aa0a59c8967acdefd8b6e36ccf3";
+const BLS_TEST_G1_3G_HEX: str = "0000000000000000000000000000000009ece308f9d1f0131765212deca99697b112d61f9be9a5f1f3780a51335b3ff981747a0b2ca2179b96d2c0c9024e522400000000000000000000000000000000032b80d3a6f5b09f8a84623389c5f80ca69a0cddabc3097f9d9c27310fd43be6e745256c634af45ca3473b0590ae30d1";
+const BLS_TEST_G1_5G_HEX: str = "0000000000000000000000000000000010e7791fb972fe014159aa33a98622da3cdc98ff707965e536d8636b5fcc5ac7a91a8c46e59a00dca575af0f18fb13dc0000000000000000000000000000000016ba437edcc6551e30c10512367494bfb6b01cc6681e8a4c3cd2501832ab5c4abc40b4578b85cbaffbf0bcd70d67c6e2";
+const BLS_TEST_G1_MAX_HEX: str = "0000000000000000000000000000000016ea601ca88f7d3489479129b258960b4c1df37194d30803627c30c34252679a0ada1a51bc7a4006a4f0564050d3174600000000000000000000000000000000039e394a6f95c4a2f27bf38f950b2af8d2aa8e0c4a1ffbe9ca518d1bedb573e310fba8f436aec3a3c8f2655fad5e2013";
+const BLS_TEST_G1_NS_ADD_NS_HEX: str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaa9";
+const BLS_TEST_G2_NS2_HEX: str = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000135203e60180a68ee2e9c448d77a2cd91c3dedd930b1cf60ef396489f61eb45e304466cf3e67fa0af1ee7b04121bdea200000000000000000000000000000000140d2a0ca7fdc0223895aa4843747ffad8ac19034879ca1b67e64a4501b6c551cb36cb8e58c411de58318ef3c9ab641b";
+const BLS_TEST_MAP_FP_0_HEX: str = "0000000000000000000000000000000011a9a0372b8f332d5c30de9ad14e50372a73fa4c45d5f2fa5097f2d6fb93bcac592f2e1711ac43db0519870c7d0ea41500000000000000000000000000000000092c0f994164a0719f51c24ba3788de240ff926b55f58c445116e8bc6a47cd63392fd4e8e22bdf9feaa96ee773222133";
+const BLS_TEST_MAP_FP_1_HEX: str = "000000000000000000000000000000001073311196f8ef19477219ccee3a48035ff432295aa9419eed45d186027d88b90832e14c4f0e2aa4d15f54d1c3ed0f9300000000000000000000000000000000034d6e3755a2073039d609db4cf3aef548283b5cc92f1021cbdb276414bcd8072b112d80a2b0a7dbf22bdaf17e006d45";
+const BLS_TEST_MAP_FP_2_HEX: str = "00000000000000000000000000000000163d8bde8d53a02f733c7c48a57d31e7d3419f7c0ca8eee26bea104da6eed8641b2769feda6ba1f8984bcc84d3c9ffdc000000000000000000000000000000000843845d8cbf2013d604a35de7c1a2ae5e9d7ca2e048f386e193c661f949a5eb47de84ee3bf0c8567594275da9425d0b";
+const BLS_TEST_MAP_FP_3_HEX: str = "000000000000000000000000000000000dcf99aa9c7b8fd541a339bbca840216418a79a796bfafdefe05c389c6695ebde5820bbcc583834f0cd4a13475c1664c0000000000000000000000000000000011e6756f93e6c222f6e78f7e93a1bde2aa928cb237b7fd639c23b533f4082f40c4fb8e44526ba42907e9d08c23ba84d6";
+const BLS_TEST_MAP_FP_4_HEX: str = "0000000000000000000000000000000014d69fcd4fe456dbf9841126514fb00f95077db0caa7fe7d5952154618f363c749b6cef4f331da9cc57b50f1bc076eb200000000000000000000000000000000031f68fc82b2730b64a07984a15038f3ece92801a0f07e121c51507629d68822da9a3d156e9b4bf23d653befce52a55b";
+const BLS_TEST_MAP_FP_5_HEX: str = "0000000000000000000000000000000003a76914689fb401b446b4227e7b0d4d4872d8fc6d39e2b2b28fa19ef0eb6a0a13093e5654d4dc679d79e1a560e2d113000000000000000000000000000000001844f38a9c17150dfada3a0fe4de5aa8f5392e913c2ab01ad841c786696b4c2006cf4edd48a0be20eac01a9c68224f29";
+const BLS_TEST_MAP_FP_11_HEX: str = "000000000000000000000000000000000148c2a6249ec4b7740173d73b3a5dbfefff46726ebf50decd89324afaddead9e419ab897f109e9197a1a0640668c9ca0000000000000000000000000000000019e81b79a4397e6a5aa43a42cbdefdc83ac30f94f26b9fc7ca904248309171c4fa568657aa0ce6b1886eb0cb9903075c";
+const BLS_TEST_MAP_FP_QM1_HEX: str = "000000000000000000000000000000001073311196f8ef19477219ccee3a48035ff432295aa9419eed45d186027d88b90832e14c4f0e2aa4d15f54d1c3ed0f930000000000000000000000000000000016b3a3b2e3dddf6a11459ddaf657fde21c4f10282a56029d9b55ab3ce1f41e1cf39ad27e0ea35823c7d3250e81ff3d66";
+const BLS_TEST_MAP_FP_QM2_HEX: str = "00000000000000000000000000000000163d8bde8d53a02f733c7c48a57d31e7d3419f7c0ca8eee26bea104da6eed8641b2769feda6ba1f8984bcc84d3c9ffdc0000000000000000000000000000000011bd8d8cacc0c686751704585b8a0a2905d9cee2133c1f38859d0c3efd675038d6cd7b10756337a9446ad8a256bd4da0";
+const BLS_TEST_FP_Q_HEX: str = "000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab";
+const BLS_TEST_FP_QM1_HEX: str = "000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaaa";
+const BLS_TEST_FP_QM2_HEX: str = "000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaa9";
+const BLS_TEST_MAP_FP2_0_0_HEX: str = "00000000000000000000000000000000018320896ec9eef9d5e619848dc29ce266f413d02dd31d9b9d44ec0c79cd61f18b075ddba6d7bd20b7ff27a4b324bfce000000000000000000000000000000000a67d12118b5a35bb02d2e86b3ebfa7e23410db93de39fb06d7025fa95e96ffa428a7a27c3ae4dd4b40bd251ac658892000000000000000000000000000000000260e03644d1a2c321256b3246bad2b895cad13890cbe6f85df55106a0d334604fb143c7a042d878006271865bc359410000000000000000000000000000000004c69777a43f0bda07679d5805e63f18cf4e0e7c6112ac7f70266d199b4f76ae27c6269a3ceebdae30806e9a76aadf5c";
+const BLS_TEST_MAP_FP2_1_0_HEX: str = "000000000000000000000000000000001770d4f641225e1a1c0f7d05857299763e98e47ec6355b81dd6cdaf6db6825052f71d35ede3af8b70f046474c48d712e0000000000000000000000000000000000e12b55d801607d9760f8637ac80a4fececd3eb74045b342ee3c7dddd2037e72dedccc27e9a89491d4e57bde555fead0000000000000000000000000000000005695a740eaae8452a882e7647f22bc17782b00afa7b6be2d974824a2a7cba7eece26c60671d4114526658291223532300000000000000000000000000000000143ef77ba72f284b5b4f5c5ea227d269d98a8cf74a5c048a07852874d50632806cf66bc25db089319df2ee3f0212fc1c";
+const BLS_TEST_MAP_FP2_0_1_HEX: str = "000000000000000000000000000000000f5ab9ab512bac0e5aa9d4be326afefbfa5db2dba6c88000f1cfeaa0cd62b2b2604935e2794933d76f9887bae7ed28510000000000000000000000000000000005d991fb690fdad1923ac1834188ed45d160a15ee5547a4476b836a158a9884236846408b8abd5d99217876d12f8f5d6000000000000000000000000000000001055354681ba663d288d9a5256844c48ec43e27e9f2b87ce06850d4a5661095c189f8bab578093d2161db0b32550f3a000000000000000000000000000000000184ee89023a361021f9d288e65deb12b2045b1e3d2560590fc3139354c51b756018cf3c54a13f60cb7b970567c39c08f";
+const BLS_TEST_MAP_FP2_1_1_HEX: str = "0000000000000000000000000000000009bf1b857d8c15f317f649accfa7023ef21cfc03059936b83b487db476ff9d2fe64c6147140a5f0a436b875f51ffdf07000000000000000000000000000000000bb10e09bdf236cb2951bd7bcc044e1b9a6bb5fd4b2019dcc20ffde851d52d4f0d1a32382af9d7da2c5ba27e0f1c69e6000000000000000000000000000000000c2cfb4111d4ca850210f06279d7af9ff0ef9a55f6c6a6d23b3969e71a1b555a19da570dbe4643f82fdbaf5e07dbdad80000000000000000000000000000000002ebac1be9b2e21f15313be75e5c3cfb65ae7f113bd8378548675829889d49442eafde114b0b1c0ecb39c22493deaf4a";
+const BLS_TEST_MAP_FP2_2_3_HEX: str = "0000000000000000000000000000000019d6d174975cbde1577d13c59c5a0dcef11605a9be2c110c667e96c91ac3fa221747bc90f0166aeb531220712874f8e70000000000000000000000000000000017ac6f1d36aaf5afe6884a8b6f3c8e33795d2fab0864ac40bdd9622edc87538202f9689957a26c549e04d329430d4ec7000000000000000000000000000000001597ff16c48fe0b0f548f977c3f5a26654990d9d341879c0ad6ece4fa149e4d4d388ee609f54d473de37b435dda5e0ef000000000000000000000000000000000a84fc7f6dcc3682b524c7d8bfa75b53d7e9029abbbe19b6e7e8e7bcaaa9482a101b81c3117b83e35ce318290da7eae5";
+const BLS_TEST_MAP_FP2_3_7_HEX: str = "00000000000000000000000000000000151965d888f979d514bc007d82af8fe10ea8c98eb5d4b95dadc002980ebfeb69ce210e860a1cebc4a5ea20813cb33db60000000000000000000000000000000008d25e144c663756de3d4e9f715ca00b31bca14b66996603e508eaad51dd4fc832c79b199b178c32e90eab3492ee218b0000000000000000000000000000000014b4c9a01bcf0cf5cbfcbbc61e0848b1c4081f2cd9e690f948b4bae937562b9f1517f10c02cc9f3f4662d45c84a312750000000000000000000000000000000008c77eea8e04300715bd83582c37379d9ff7b5beca9df50132b3a5f938d80b924773b56a81fdd6609ddccd1f6bcfcdda";
+const BLS_TEST_MAP_FP2_BIG_HEX: str = "0000000000000000000000000000000012b73168025d57c4f5f01041a343ed5094feebe11962c6e8a568fc05c722c30e2b4d86c0cc85dd8d9ff9471737db0eeb000000000000000000000000000000000049c89d77cd9d87e1b492e0a07261f936d82b88be82cf2acaf054fcbbbd526801dd19145c304028bfa7610d4c224865000000000000000000000000000000000e684eb8db67195c57f61bb2e5c97e417e8f3d6cae5fee0511abe6e8ad4ea0304ccf0139b52adb9c7bf2771b0740e61d00000000000000000000000000000000143671231891a12615b8a1e132f500725532d07eea9c31d0afd538265ebf1c4cfe5b8c9093caff06d6d91be9b8fe5bcb";
+const BLS_TEST_MAP_FP2_QM1_0_HEX: str = "000000000000000000000000000000001770d4f641225e1a1c0f7d05857299763e98e47ec6355b81dd6cdaf6db6825052f71d35ede3af8b70f046474c48d712e0000000000000000000000000000000000e12b55d801607d9760f8637ac80a4fececd3eb74045b342ee3c7dddd2037e72dedccc27e9a89491d4e57bde555fead000000000000000000000000000000001497b7762ad4fe552093793ffb598115ecf49b79f909a6dc8dbc5056cc343ba531c9939e4a36beeb6798a7d6eddc57880000000000000000000000000000000005c21a6e9250be4eefcc4b57a123da6d8aecbe8da9290e355fabaa2c21aac3a3b1b5943c53a376ce1c0c11c0fdecae8f";
+const BLS_TEST_MAP_FP2_QM1_QM1_HEX: str = "0000000000000000000000000000000009bf1b857d8c15f317f649accfa7023ef21cfc03059936b83b487db476ff9d2fe64c6147140a5f0a436b875f51ffdf07000000000000000000000000000000000bb10e09bdf236cb2951bd7bcc044e1b9a6bb5fd4b2019dcc20ffde851d52d4f0d1a32382af9d7da2c5ba27e0f1c69e6000000000000000000000000000000000dd416a927ab1c15490ab753c973fd377387b12efcbe6bed2bf768b9dc95a0ca04d1a8f0f30dbc078a2350a1f823cfd300000000000000000000000000000000171565ce4fcd047b35ea6bcee4ef6fdbfec8cc73b7acdb3a1ec97a776e13acdfeffc21ed6648e3f0eec53ddb6c20fb61";
+
+const BLS_TEST_G2_3G_HEX: str = "00000000000000000000000000000000122915c824a0857e2ee414a3dccb23ae691ae54329781315a0c75df1c04d6d7a50a030fc866f09d516020ef82324afae0000000000000000000000000000000009380275bbc8e5dcea7dc4dd7e0550ff2ac480905396eda55062650f8d251c96eb480673937cc6d9d6a44aaa56ca66dc000000000000000000000000000000000b21da7955969e61010c7a1abc1a6f0136961d1e3b20b1a7326ac738fef5c721479dfd948b52fdf2455e44813ecfd8920000000000000000000000000000000008f239ba329b3967fe48d718a36cfe5f62a7e42e0bf1c1ed714150a166bfbd6bcf6b3b58b975b9edea56d53f23a0e849";
+const BLS_TEST_G2_5G_HEX: str = "000000000000000000000000000000000411a5de6730ffece671a9f21d65028cc0f1102378de124562cb1ff49db6f004fcd14d683024b0548eff3d1468df26880000000000000000000000000000000000fb837804dba8213329db46608b6c121d973363c1234a86dd183baff112709cf97096c5e9a1a770ee9d7dc641a894d60000000000000000000000000000000019b5e8f5d4a72f2b75811ac084a7f814317360bac52f6aab15eed416b4ef9938e0bdc4865cc2c4d0fd947e7c6925fd1400000000000000000000000000000000093567b4228be17ee62d11a254edd041ee4b953bffb8b8c7f925bd6662b4298bac2822b446f5b5de3b893e1be5aa4986";

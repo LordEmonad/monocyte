@@ -1,0 +1,510 @@
+namespace monocyte
+
+// =============================================================================
+// Monocyte — storage-page heat map + gas-by-page analyzer (Monad MIP-8)
+//
+// Monad groups contract storage into 128-slot pages (`page = slot >> 7`). The first
+// SLOAD/SSTORE touching a page pays a page load (8,100 / 8,000 gas on `MONAD_TEN`),
+// after which every slot on that page is warm (100 gas). This analysis pass walks an
+// opcode trace (`Evm.trace_enabled = true`) and attributes SLOAD/SSTORE gas to
+// `(storage-context address, page)` buckets so callers can find hot pages and cold
+// page loads.
+//
+// Gas attribution model:
+//   `TraceStep.gas_remaining` is recorded at the START of each step (before the opcode
+//   executes), so a step's total charge is
+//       step_gas = step.gas_remaining - next_step.gas_remaining
+//   (or `step.gas_remaining - gas_remaining_final` for the last traced step). This delta
+//   includes the opcode's base cost plus its dynamic gas (for Monad SSTORE that is the
+//   whole 100 + page_load + page_write + growth charge; for SLOAD 100 or 8,100).
+// =============================================================================
+
+/// Number of low slot bits addressing slots within one MIP-8 storage page (`2^7 = 128`).
+pub const PAGE_OFFSET_BITS: u64 = 7;
+
+/// Identifies one 128-slot storage page of one account: `page = slot >> 7`.
+@derive(Copy, Eq, Hash, Show)
+pub struct PageKey {
+    pub address: Address
+    pub page: blood_u256.U256
+}
+
+/// Per-(address, page) storage heat-map entry accumulated from a trace.
+@derive(Eq, Show)
+pub struct PageStat {
+    pub address: Address
+    pub page: blood_u256.U256
+    /// Number of SLOAD steps executed against this page.
+    pub reads: u64
+    /// Number of SSTORE steps executed against this page.
+    pub writes: u64
+    /// Total gas of the SLOAD/SSTORE steps on this page (incl. base opcode cost).
+    pub gas_spent: u64
+    /// Number of SLOAD/SSTORE steps whose gas is consistent with a cold page/slot load
+    /// under the analyzed `spec` (see `looks_cold_load`; a heuristic based on the exact
+    /// spec gas schedules, not on execution warmth state).
+    pub cold_loads: u64
+}
+
+/// Result of `analyze_pages` / `analyze_pages_from_result`.
+@derive(Eq, Show)
+pub struct PageReport {
+    /// Sorted by `gas_spent` descending; ties broken by `address` then `page` ascending.
+    pub pages: Vec<PageStat>
+    /// Sum of SLOAD/SSTORE step gas across all pages.
+    pub total_storage_gas: u64
+    /// Gas used by the execution (`ExecutionResult.gas_used` for
+    /// `analyze_pages_from_result`; the traced gas delta from the first step to
+    /// `gas_remaining_final` for `analyze_pages`). 0 for an empty trace.
+    pub total_gas_used: u64
+    /// Number of distinct `(address, page)` buckets in `pages`.
+    pub page_count: u64
+}
+
+// =============================================================================
+// Page keys
+// =============================================================================
+
+/// MIP-8 page index for a storage slot: `slot >> 7` (128 slots per page).
+@inline
+pub fn page_of_slot(slot: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.shr(blood_u256.U256.from_u64(PAGE_OFFSET_BITS), slot)
+}
+
+/// Builds the `PageKey` for `(address, slot)` (`page = slot >> 7`).
+pub fn PageKey.of(address: Address, slot: blood_u256.U256) -> PageKey {
+    PageKey { address, page: page_of_slot(slot) }
+}
+
+/// Builds the `PageKey` for an explicit page index (no shifting).
+pub fn PageKey.from_page(address: Address, page: blood_u256.U256) -> PageKey {
+    PageKey { address, page }
+}
+
+// =============================================================================
+// Cold-load heuristic
+// =============================================================================
+
+/// Returns `true` when an SLOAD/SSTORE step's observed gas matches a cold page/slot load
+/// under `spec` (heuristic — derived from the exact gas schedules, since the trace's
+/// `gas_remaining` deltas do not expose warmth flags directly):
+///
+/// - `SLOAD` (0x54):
+///   - `MonadTen`: cold iff `gas >= 8100` (`MONAD_GAS_PAGE_LOAD`; warm is 100). Exact.
+///   - `Cancun`: cold iff `gas >= 2100` (`GAS_COLD_SLOAD`; warm is 100). Exact.
+///   - `Frontier` / `Constantinople`: no warm/cold access list — always `false`.
+/// - `SSTORE` (0x55):
+///   - `MonadEight` / `MonadNine`: EIP-2200 with an 8,100 cold slot surcharge.
+///   - `MonadTen`: MIP-8 charges `100 + load(8000?) + write(2800?) + growth(17000?)`;
+///     the totals that contain the 8,000 page load are exactly
+///     `{8100, 10900, 25100, 27900}` (warm totals `{100, 2900, 17100, 19900}` are disjoint).
+///   - `Cancun`: EIP-2200/2929/3529 charges `base + cold(2100? + 100)`; the totals that
+///     contain the 2,100 cold surcharge are exactly `{2200, 5000, 22100}`.
+///   - `Frontier` / `Constantinople`: always `false`.
+pub fn looks_cold_load(spec: SpecId, opcode: u8, step_gas: u64) -> bool {
+    if opcode == 0x54u8 {
+        if spec.has_monad() {
+            return step_gas >= MONAD_GAS_PAGE_LOAD
+        }
+        if spec.has_cancun() {
+            return step_gas >= GAS_COLD_SLOAD
+        }
+        return false
+    }
+    if opcode == 0x55u8 {
+        if spec.has_monad() && !spec.has_mip8_pages() {
+            return step_gas == GAS_WARM_ACCESS + MONAD_GAS_PAGE_LOAD
+                || step_gas == 2900 + MONAD_GAS_PAGE_LOAD
+                || step_gas == 20000 + MONAD_GAS_PAGE_LOAD
+        }
+        if spec.has_monad() {
+            return step_gas == MONAD_GAS_SSTORE_BASE + MONAD_GAS_SSTORE_PAGE_LOAD
+                || step_gas == MONAD_GAS_SSTORE_BASE + MONAD_GAS_SSTORE_PAGE_LOAD + MONAD_GAS_SSTORE_PAGE_WRITE
+                || step_gas == MONAD_GAS_SSTORE_BASE + MONAD_GAS_SSTORE_PAGE_LOAD + MONAD_GAS_SSTORE_PAGE_WRITE + MONAD_GAS_SSTORE_GROWTH
+                || step_gas == MONAD_GAS_SSTORE_BASE + MONAD_GAS_SSTORE_PAGE_LOAD + MONAD_GAS_SSTORE_GROWTH
+        }
+        if spec.has_cancun() {
+            // 100 + 2100 (no-op / dirty), 2900 + 2100 (clean non-zero change), 20000 + 2100 (0 -> non-zero).
+            return step_gas == GAS_WARM_ACCESS + GAS_COLD_SLOAD
+                || step_gas == 2900 + GAS_COLD_SLOAD
+                || step_gas == 20000 + GAS_COLD_SLOAD
+        }
+        return false
+    }
+    false
+}
+
+// =============================================================================
+// Analyzer
+// =============================================================================
+
+@inline
+priv fn saturating_delta(from: u64, to: u64) -> u64 {
+    if from > to { from - to } else { 0 }
+}
+
+/// Returns `true` when page `a` ranks before page `b`: `gas_spent` descending, then
+/// `address` ascending (hi, mid, lo big-endian limbs), then `page` ascending.
+priv fn stat_before(a: PageStat, b: PageStat) -> bool {
+    if a.gas_spent != b.gas_spent {
+        return a.gas_spent > b.gas_spent
+    }
+    if a.address.hi != b.address.hi {
+        return a.address.hi < b.address.hi
+    }
+    if a.address.mid != b.address.mid {
+        return a.address.mid < b.address.mid
+    }
+    if a.address.lo != b.address.lo {
+        return a.address.lo < b.address.lo
+    }
+    blood_u256.lt(a.page, b.page)
+}
+
+/// In-place insertion into a `gas_spent`-descending sorted vector (small N).
+priv fn insert_sorted_stat(mut v: Vec<PageStat>, s: PageStat) {
+    let n: u64 = v.len()
+    let pos: u64 = 0
+    while pos < n && !stat_before(s, v[pos]) {
+        pos += 1
+    }
+    v.push(s.clone())
+    let j: u64 = v.len() - 1
+    while j > pos {
+        v[j] = v[j - 1].clone()
+        j -= 1
+    }
+    v[pos] = s.clone()
+}
+
+priv fn analyze_pages_impl(
+    spec: SpecId,
+    trace: [TraceStep],
+    gas_remaining_final: u64,
+    total_gas_used: u64,
+) -> PageReport {
+    let stats: Map<PageKey, PageStat> = Map.new<PageKey, PageStat>()
+    let total_storage_gas: u64 = 0
+    let n: u64 = trace.len()
+    let i: u64 = 0
+    while i < n {
+        let op: u8 = trace[i].opcode
+        if op == 0x54u8 || op == 0x55u8 {
+            if trace[i].top is .Some(slot) {
+                let cur_rem: u64 = trace[i].gas_remaining
+                let next_rem: u64 = if i + 1 < n { trace[i + 1].gas_remaining } else { gas_remaining_final }
+                let step_gas: u64 = if i + 1 < n && trace[i + 1].depth < trace[i].depth {
+                    // The next trace entry belongs to an outer frame (this frame ended right
+                    // after the storage op with no terminal opcode): the gas_remaining values
+                    // are not comparable across the frame boundary, so attribute 0.
+                    0
+                } else {
+                    saturating_delta(cur_rem, next_rem)
+                }
+                let key: PageKey = PageKey { address: trace[i].address, page: page_of_slot(slot) }
+                let is_read: bool = op == 0x54u8
+                let cold: bool = looks_cold_load(spec, op, step_gas)
+                let prev: PageStat = if stats.get_view(key) is .Some(s) {
+                    PageStat {
+                        address: s.address,
+                        page: s.page,
+                        reads: s.reads,
+                        writes: s.writes,
+                        gas_spent: s.gas_spent,
+                        cold_loads: s.cold_loads,
+                    }
+                } else {
+                    PageStat {
+                        address: key.address,
+                        page: key.page,
+                        reads: 0,
+                        writes: 0,
+                        gas_spent: 0,
+                        cold_loads: 0,
+                    }
+                }
+                let next_stat: PageStat = PageStat {
+                    address: prev.address,
+                    page: prev.page,
+                    reads: prev.reads + (if is_read { 1 } else { 0 }),
+                    writes: prev.writes + (if is_read { 0 } else { 1 }),
+                    gas_spent: prev.gas_spent + step_gas,
+                    cold_loads: prev.cold_loads + (if cold { 1 } else { 0 }),
+                }
+                stats.insert(key, next_stat)
+                total_storage_gas += step_gas
+            }
+        }
+        i += 1
+    }
+
+    let keys: [PageKey] = stats.keys_view()
+    let pages: Vec<PageStat> = Vec.with_capacity<PageStat>(keys.len())
+    for ki in 0..keys.len() {
+        if stats.get_view(keys[ki]) is .Some(s) {
+            let st: PageStat = PageStat {
+                address: s.address,
+                page: s.page,
+                reads: s.reads,
+                writes: s.writes,
+                gas_spent: s.gas_spent,
+                cold_loads: s.cold_loads,
+            }
+            insert_sorted_stat(mut pages, st)
+        }
+    }
+
+    PageReport {
+        pages,
+        total_storage_gas,
+        total_gas_used,
+        page_count: keys.len(),
+    }
+}
+
+/// Analyzes a traced execution: walks `trace` steps; for SLOAD (0x54) and SSTORE (0x55) the
+/// slot is `step.top` (some — top of stack at the step), page = slot >> 7; the step's gas is
+/// `step.gas_remaining - next.gas_remaining` (or `step.gas_remaining - gas_remaining_final`
+/// for the last step — pass the execution's final gas remaining). Groups by
+/// `(step.address, page)`.
+///
+/// Notes and caveats:
+/// - `step.address` is the frame's storage-context address (`frame.address`); for
+///   `DELEGATECALL`/`CALLCODE` frames this is the caller's address, matching EVM storage.
+/// - Steps with `top == .None` (stack underflow) are skipped entirely.
+/// - `TraceStep.gas_remaining` is recorded at the start of each step, so the delta includes
+///   the opcode base cost plus dynamic gas (and, for a step that exits a frame, gas returned
+///   to the caller — storage ops only exit if they are the last instruction of a called
+///   frame without a terminal opcode, in which case the cross-frame depth guard attributes 0).
+/// - Charge-on-limit / exceptional halt: a halting frame returns `gas_remaining = 0`, so if
+///   the trace ends in a Halt the last step's delta swallows all remaining gas (a failed
+///   SLOAD/SSTORE OOG is attributed the whole remaining frame gas).
+/// - Refunds: on `Cancun` `gas_remaining_final` (from `ExecutionResult.gas_remaining`) is
+///   post-refund, so a refund is folded into the final traced step's delta; on `MonadTen`
+///   refunds are always 0. Per-step deltas before the last step are pre-refund charges.
+/// - `total_gas_used` here is the traced gas delta from `trace[0].gas_remaining` to
+///   `gas_remaining_final` (execution gas only, excluding intrinsic tx gas); use
+///   `analyze_pages_from_result` for `ExecutionResult.gas_used`.
+/// - `spec` must be the spec the trace was produced under (cold-load thresholds depend on it).
+pub fn analyze_pages(spec: SpecId, trace: [TraceStep], gas_remaining_final: u64) -> PageReport {
+    let n: u64 = trace.len()
+    let total_gas_used: u64 = if n == 0 {
+        0
+    } else {
+        saturating_delta(trace[0].gas_remaining, gas_remaining_final)
+    }
+    analyze_pages_impl(spec, trace, gas_remaining_final, total_gas_used)
+}
+
+/// Convenience wrapper over `analyze_pages` for an `ExecutionResult`: uses `res.trace`,
+/// `res.gas_remaining` as the final gas remaining, and reports `res.gas_used` as
+/// `total_gas_used`.
+pub fn analyze_pages_from_result(spec: SpecId, res: ExecutionResult) -> PageReport {
+    let trace: [TraceStep] = res.trace.view_of()
+    analyze_pages_impl(spec, trace, res.gas_remaining, res.gas_used)
+}
+
+// =============================================================================
+// Page-packing advice (upper-bound heuristic)
+// =============================================================================
+
+/// Per-contract storage page-packing advice derived from a trace.
+///
+/// HONESTY NOTE: `est_saving_gas` is an **upper-bound heuristic**, not a claim about the
+/// contract's current storage layout. It answers: "if all slots this contract touched had
+/// been co-located in `min_pages = ceil(distinct_slots / 128)` 128-slot pages, up to
+/// `est_wasted_cold_loads` cold page loads would not have happened". It assumes a
+/// hypothetical re-layout under the same access sequence; it does not inspect deployed
+/// storage values, does not model packing conflicts or code changes, and the cap
+/// `min(surplus_pages, cold_loads)` keeps the estimate from exceeding the cold page loads
+/// actually observed in the trace.
+@derive(Eq, Show)
+pub struct ContractAdvice {
+    pub address: Address
+    /// Number of distinct storage slots (SLOAD/SSTORE `top`) touched for this address.
+    pub distinct_slots: u64
+    /// Number of distinct MIP-8 pages (`slot >> 7`) touched for this address.
+    pub distinct_pages: u64
+    /// Minimum pages needed to hold `distinct_slots`: `ceil(distinct_slots / 128)`.
+    pub min_pages: u64
+    /// Number of SLOAD/SSTORE steps whose step gas matched a cold load (`looks_cold_load`).
+    pub cold_loads: u64
+    /// `distinct_pages - min_pages`, saturating at 0.
+    pub surplus_pages: u64
+    /// `min(surplus_pages, cold_loads)` — upper bound on avoidable cold page loads.
+    pub est_wasted_cold_loads: u64
+    /// `est_wasted_cold_loads * page-load price` (8,100 gas on MonadTen, 2,100 on
+    /// Cancun, 0 on pre-access-list specs). Upper bound — see struct docs.
+    pub est_saving_gas: u64
+    /// SLOAD/SSTORE step gas attributed to this address (same model as `PageReport`).
+    pub storage_gas: u64
+}
+
+/// `(address, slot)` key used to count distinct storage slots per contract.
+@derive(Copy, Eq, Hash, Show)
+priv struct SlotKey {
+    address: Address
+    slot: blood_u256.U256
+}
+
+/// Page-load price used to convert avoidable cold loads into gas for `spec`:
+/// 8,100 on MonadTen (`MONAD_GAS_PAGE_LOAD`), 2,100 on Cancun (`GAS_COLD_SLOAD`),
+/// 0 on Frontier/Constantinople (no warm/cold access list).
+priv fn advice_page_load_gas(spec: SpecId) -> u64 {
+    if spec.has_monad() {
+        return MONAD_GAS_PAGE_LOAD
+    }
+    if spec.has_cancun() {
+        return GAS_COLD_SLOAD
+    }
+    0
+}
+
+/// Address ordering: hi, mid, lo big-endian limbs ascending.
+priv fn address_before(a: Address, b: Address) -> bool {
+    if a.hi != b.hi {
+        return a.hi < b.hi
+    }
+    if a.mid != b.mid {
+        return a.mid < b.mid
+    }
+    a.lo < b.lo
+}
+
+/// Returns `true` when advice `a` ranks before `b`: `est_saving_gas` descending, then
+/// `address` ascending.
+priv fn advice_before(a: ContractAdvice, b: ContractAdvice) -> bool {
+    if a.est_saving_gas != b.est_saving_gas {
+        return a.est_saving_gas > b.est_saving_gas
+    }
+    address_before(a.address, b.address)
+}
+
+/// In-place insertion into an `est_saving_gas`-descending sorted vector (small N).
+priv fn insert_sorted_advice(mut v: Vec<ContractAdvice>, a: ContractAdvice) {
+    let n: u64 = v.len()
+    let pos: u64 = 0
+    while pos < n && !advice_before(a, v[pos]) {
+        pos += 1
+    }
+    v.push(a.clone())
+    let j: u64 = v.len() - 1
+    while j > pos {
+        v[j] = v[j - 1].clone()
+        j -= 1
+    }
+    v[pos] = a.clone()
+}
+
+priv fn advise_pages_impl(
+    spec: SpecId,
+    trace: [TraceStep],
+    gas_remaining_final: u64,
+    total_gas_used: u64,
+) -> Vec<ContractAdvice> {
+    let report: PageReport = analyze_pages_impl(spec, trace, gas_remaining_final, total_gas_used)
+
+    // Distinct (address, slot) pairs touched by SLOAD/SSTORE with a known slot.
+    let seen_slots: Map<SlotKey, u64> = Map.new<SlotKey, u64>()
+    let n: u64 = trace.len()
+    let i: u64 = 0
+    while i < n {
+        let op: u8 = trace[i].opcode
+        if op == 0x54u8 || op == 0x55u8 {
+            if trace[i].top is .Some(slot) {
+                let key: SlotKey = SlotKey { address: trace[i].address, slot: slot }
+                seen_slots.insert(key, 1u64)
+            }
+        }
+        i += 1
+    }
+    let slot_keys: [SlotKey] = seen_slots.keys_view()
+
+    // Distinct storage-context addresses in first-seen order.
+    let addrs: Vec<Address> = Vec.new<Address>()
+    for pi in 0..report.pages.len() {
+        let a: Address = report.pages[pi].address
+        let found: bool = false
+        for ai in 0..addrs.len() {
+            if addrs[ai] == a {
+                found = true
+            }
+        }
+        if !found {
+            addrs.push(a)
+        }
+    }
+
+    let load_gas: u64 = advice_page_load_gas(spec)
+    let out: Vec<ContractAdvice> = Vec.new<ContractAdvice>()
+    for ai in 0..addrs.len() {
+        let addr: Address = addrs[ai]
+        let distinct_pages: u64 = 0
+        let cold_loads: u64 = 0
+        let storage_gas: u64 = 0
+        for pi in 0..report.pages.len() {
+            if report.pages[pi].address == addr {
+                distinct_pages += 1
+                cold_loads += report.pages[pi].cold_loads
+                storage_gas += report.pages[pi].gas_spent
+            }
+        }
+        let distinct_slots: u64 = 0
+        for si in 0..slot_keys.len() {
+            if slot_keys[si].address == addr {
+                distinct_slots += 1
+            }
+        }
+        let min_pages: u64 = if distinct_slots == 0 { 0 } else { (distinct_slots + 127u64) / 128u64 }
+        let surplus_pages: u64 = if distinct_pages > min_pages { distinct_pages - min_pages } else { 0 }
+        // Prior to MIP-8, warming a slot did not warm any of its neighbors.
+        // Preserve the layout and gas totals without attributing page savings.
+        let wasted: u64 = if spec.has_monad() && !spec.has_mip8_pages() {
+            0
+        } else if surplus_pages < cold_loads { surplus_pages } else { cold_loads }
+        let adv: ContractAdvice = ContractAdvice {
+            address: addr,
+            distinct_slots,
+            distinct_pages,
+            min_pages,
+            cold_loads,
+            surplus_pages,
+            est_wasted_cold_loads: wasted,
+            est_saving_gas: wasted * load_gas,
+            storage_gas,
+        }
+        insert_sorted_advice(mut out, adv)
+    }
+    out
+}
+
+/// Computes per-contract page-packing advice from a traced execution.
+///
+/// Walks `trace` exactly like `analyze_pages`: SLOAD (0x54) / SSTORE (0x55) steps with
+/// `top == .Some(slot)` are attributed to `step.address`; distinct slots are counted per
+/// `(address, slot)`, while distinct pages, cold loads and storage gas are aggregated from
+/// the per-page analysis. Because this entry point does not receive the execution's final
+/// `gas_remaining`, a storage op that is the very last step of `trace` is attributed 0 gas
+/// (use `advise_pages_from_result` when exact final-step attribution matters).
+///
+/// `est_saving_gas` is an upper-bound heuristic: if all touched slots of a contract were
+/// co-located in `ceil(distinct_slots / 128)` pages, up to `surplus_pages` of the observed
+/// cold page loads (capped by `cold_loads`) would disappear — it is not a claim about the
+/// contract's current storage layout.
+///
+/// Result is sorted by `est_saving_gas` descending, ties by `address` ascending.
+pub fn advise_pages(spec: SpecId, trace: [TraceStep]) -> Vec<ContractAdvice> {
+    let n: u64 = trace.len()
+    let final_rem: u64 = if n == 0 { 0 } else { trace[n - 1].gas_remaining }
+    let total_gas_used: u64 = if n == 0 { 0 } else { saturating_delta(trace[0].gas_remaining, final_rem) }
+    advise_pages_impl(spec, trace, final_rem, total_gas_used)
+}
+
+/// Convenience wrapper over `advise_pages` for an `ExecutionResult`: uses `res.trace`,
+/// `res.gas_remaining` as the final gas remaining (so the last traced step is attributed
+/// its real delta), and `res.gas_used`. Same upper-bound heuristic caveat as
+/// `ContractAdvice.est_saving_gas`.
+pub fn advise_pages_from_result(spec: SpecId, res: ExecutionResult) -> Vec<ContractAdvice> {
+    let trace: [TraceStep] = res.trace.view_of()
+    advise_pages_impl(spec, trace, res.gas_remaining, res.gas_used)
+}

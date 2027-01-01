@@ -1,0 +1,47 @@
+Package {
+    name: "cyte"
+    version: "0.2.0"
+    entry: "cyte.main"
+    caps: [.Stdio, .Env, .Fs, .Process, .Net, .Scheduler, .Clock, .Random]
+    test_caps: [.Fs]
+    deps: [
+        Dep {
+            name: "monocyte"
+            source: .Path { path: ".." }
+            caps: []
+        }
+        Dep {
+            name: "blood_u256"
+            source: .Git {
+                url: "https://github.com/jackrdye/blood-u256"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "html"
+            source: .Blood
+            caps: []
+        }
+        Dep {
+            name: "schedule"
+            source: .Blood
+            caps: [.Clock]
+        }
+        Dep {
+            name: "tls"
+            source: .Blood
+            caps: [.Fs]
+        }
+        Dep {
+            name: "tls.io"
+            source: .Blood
+            caps: [.Fs, .Net]
+        }
+    ]
+}

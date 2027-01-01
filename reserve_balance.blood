@@ -1,0 +1,285 @@
+namespace monocyte
+
+// Monad reserve-balance enforcement (MONAD_TEN / MIP-4) and the `0x1001`
+// `dippedIntoReserve()` introspection precompile.
+
+/// Maximum protected reserve balance per account: 10 MON = 10^19 wei.
+pub const RESERVE_MAX_BALANCE: blood_u256.U256 = blood_u256.U256 {
+    w3: 0,
+    w2: 0,
+    w1: 0,
+    w0: 0x8ac7_2304_89e8_0000u64,
+};
+
+/// Monad staking precompile address (`0x1000`): never reserve-tracked.
+pub const STAKING_PRECOMPILE_ADDRESS: Address = Address { hi: 0u32, mid: 0, lo: 4096 };
+
+/// Reserve-balance introspection precompile address (`0x1001`).
+pub const RESERVE_PRECOMPILE_ADDRESS: Address = Address { hi: 0u32, mid: 0, lo: 4097 };
+
+/// `dippedIntoReserve()` selector.
+pub const DIPPED_INTO_RESERVE_SELECTOR: [u8; 4] = [0x3au8, 0x61u8, 0x58u8, 0x4eu8];
+
+/// Fixed gas cost of the `0x1001` precompile.
+pub const DIPPED_INTO_RESERVE_GAS: u64 = 100;
+
+@inline
+pub fn is_reserve_balance_precompile(addr: Address) -> bool {
+    addr.hi == 0u32 && addr.mid == 0 && addr.lo == 4097
+}
+
+/// Result of invoking the reserve-balance introspection precompile.
+pub enum ReservePrecompileOutcome {
+    Ok { gas_used: u64, output: Vec<u8> },
+    OutOfGas,
+    Revert { output: Vec<u8> },
+}
+
+/// Captures an account's balance as its pre-transaction original (first balance touch in a tx).
+pub fn capture_tx_original(mut state: WorldState, address: Address) {
+    if state.tx_original_balances.contains(address) {
+        return
+    }
+    let bal: blood_u256.U256 = if state.account_index.get_view(address) is .Some(idx) {
+        state.accounts[idx].balance
+    } else {
+        blood_u256.ZERO
+    }
+    state.tx_original_balances.insert(address, bal)
+}
+
+/// Whether `address` is a reserve-subject account: EOA/empty or delegated EOA (never contracts,
+/// never the staking precompile).
+pub fn reserve_is_subject(state: WorldState, address: Address) -> bool {
+    if address == STAKING_PRECOMPILE_ADDRESS {
+        return false
+    }
+    if state.account_index.get_view(address) is .Some(idx) {
+        let code: [u8] = state.accounts[idx].code.view_of()
+        if code.len() == 0 {
+            return true
+        }
+        if is_delegation_designator(code) {
+            return true
+        }
+        return false
+    }
+    true
+}
+
+/// Computes the account's violation threshold (lazily, once per tx).
+/// `None` means permanently failed (sender gas fees exceed its reserve).
+pub fn reserve_compute_threshold(state: WorldState, address: Address) -> Option<blood_u256.U256> {
+    if !reserve_is_subject(state, address) {
+        return .Some(blood_u256.ZERO)
+    }
+    let orig: blood_u256.U256 = blood_u256.ZERO
+    if state.tx_original_balances.get_view(address) is .Some(v) {
+        orig = blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+    }
+    let reserve: blood_u256.U256 = if blood_u256.gt(orig, RESERVE_MAX_BALANCE) {
+        RESERVE_MAX_BALANCE
+    } else {
+        orig
+    }
+    if address == state.reserve_sender {
+        if state.reserve_sender_can_dip {
+            return .Some(blood_u256.ZERO)
+        }
+        let sub: blood_u256.U256 = blood_u256.checked_sub(reserve, state.reserve_sender_gas_fees) ?? return .None
+        return .Some(sub)
+    }
+    .Some(reserve)
+}
+
+/// Recomputes (or lazily computes) the violation status of `address` from its current balance.
+pub fn reserve_update_account(mut state: WorldState, address: Address) {
+    if !state.reserve_active {
+        return
+    }
+    // MonadNine+ init-selfdestruct exemption (created and selfdestructed in this tx).
+    if state.reserve_allow_init_selfdestruct {
+        if state.account_index.get_view(address) is .Some(idx) {
+            if state.accounts[idx].created_in_tx && state.selfdestructs.contains(address) {
+                let _k = state.reserve_known.insert(address)
+                let _t = state.reserve_thresholds.insert(address, blood_u256.ZERO)
+                let _f = state.reserve_failed.remove(address)
+                return
+            }
+        }
+    }
+    let threshold_is_some: bool = false
+    let threshold_val: blood_u256.U256 = blood_u256.ZERO
+    if state.reserve_known.contains(address) {
+        if state.reserve_thresholds.get_view(address) is .Some(t) {
+            threshold_is_some = true
+            threshold_val = blood_u256.U256 { w0: t.w0, w1: t.w1, w2: t.w2, w3: t.w3 }
+        }
+    } else {
+        if reserve_compute_threshold(state, address) is .Some(t) {
+            threshold_is_some = true
+            threshold_val = t
+            let _k = state.reserve_known.insert(address)
+            let _t = state.reserve_thresholds.insert(address, t)
+        } else {
+            let _k = state.reserve_known.insert(address)
+            let _t = state.reserve_thresholds.remove(address)
+        }
+    }
+    if !threshold_is_some {
+        let _f = state.reserve_failed.insert(address)
+        return
+    }
+    if threshold_val.is_zero() {
+        let _f = state.reserve_failed.remove(address)
+        return
+    }
+    let bal: blood_u256.U256 = blood_u256.ZERO
+    if state.account_index.get_view(address) is .Some(idx) {
+        bal = state.accounts[idx].balance
+    }
+    if blood_u256.ge(bal, threshold_val) {
+        let _f = state.reserve_failed.remove(address)
+    } else {
+        let _f = state.reserve_failed.insert(address)
+    }
+}
+
+/// Initializes the per-transaction reserve tracker (after fees/nonce/authorizations).
+pub fn reserve_init(
+    mut state: WorldState,
+    sender: Address,
+    effective_gas_price: blood_u256.U256,
+    gas_limit: u64,
+    sender_can_dip: bool,
+) {
+    state.reserve_active = true
+    state.reserve_sender = sender
+    state.reserve_sender_gas_fees = blood_u256.wrapping_mul(
+        blood_u256.U256.from_u64(gas_limit),
+        effective_gas_price,
+    )
+    state.reserve_sender_can_dip = sender_can_dip
+    state.reserve_reverted_violation = false
+    state.reserve_known.clear()
+    state.reserve_thresholds.clear()
+    state.reserve_failed.clear()
+    reserve_update_account(mut state, sender)
+}
+
+pub fn reserve_on_debit(mut state: WorldState, address: Address) {
+    if state.reserve_active {
+        reserve_update_account(mut state, address)
+    }
+}
+
+pub fn reserve_on_credit(mut state: WorldState, address: Address) {
+    if state.reserve_active && state.reserve_failed.contains(address) {
+        reserve_update_account(mut state, address)
+    }
+}
+
+pub fn reserve_on_set_code(mut state: WorldState, address: Address, is_contract: bool) {
+    if !state.reserve_active {
+        return
+    }
+    if is_contract {
+        let _k = state.reserve_known.insert(address)
+        let _t = state.reserve_thresholds.insert(address, blood_u256.ZERO)
+        let _f = state.reserve_failed.remove(address)
+    } else {
+        let _k = state.reserve_known.remove(address)
+        let _t = state.reserve_thresholds.remove(address)
+        reserve_update_account(mut state, address)
+    }
+}
+
+pub fn reserve_on_revert_address(mut state: WorldState, address: Address) {
+    if !state.reserve_active {
+        return
+    }
+    let _k = state.reserve_known.remove(address)
+    let _t = state.reserve_thresholds.remove(address)
+    reserve_update_account(mut state, address)
+}
+
+/// Disables the tracker and drops its cached state after end-of-execution adjudication.
+pub fn reserve_finish(mut state: WorldState) {
+    state.reserve_active = false
+    state.reserve_reverted_violation = false
+    state.reserve_known.clear()
+    state.reserve_thresholds.clear()
+    state.reserve_failed.clear()
+}
+
+@inline
+pub fn WorldState.reserve_has_violation(state: WorldState) -> bool {
+    state.reserve_failed.items().len() != 0
+}
+
+/// Records a reserve violation observed before the root execution checkpoint is rolled back.
+pub fn WorldState.revert_execution(mut state: WorldState, cp: Checkpoint) {
+    if state.reserve_active && state.reserve_has_violation() {
+        state.reserve_reverted_violation = true
+    }
+    state.revert(cp)
+}
+
+priv fn ascii_bytes(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    out.push_bytes(raw)
+    out
+}
+
+/// Executes the `0x1001` `dippedIntoReserve()` precompile with full call context.
+priv fn reserve_precompile_call(
+    gas_limit: u64,
+    input: [u8],
+    value: blood_u256.U256,
+    is_static: bool,
+    is_call_scheme: bool,
+    is_delegated: bool,
+    has_violation: bool,
+) -> ReservePrecompileOutcome {
+    if !is_call_scheme || is_static || is_delegated {
+        return .Revert { output: Vec.new<u8>() }
+    }
+    if gas_limit < DIPPED_INTO_RESERVE_GAS {
+        return .OutOfGas
+    }
+    if input.len() < 4 || input[0] != DIPPED_INTO_RESERVE_SELECTOR[0]
+        || input[1] != DIPPED_INTO_RESERVE_SELECTOR[1]
+        || input[2] != DIPPED_INTO_RESERVE_SELECTOR[2]
+        || input[3] != DIPPED_INTO_RESERVE_SELECTOR[3] {
+        return .Revert { output: ascii_bytes("method not supported") }
+    }
+    if !value.is_zero() {
+        return .Revert { output: ascii_bytes("value is nonzero") }
+    }
+    if input.len() > 4 {
+        return .Revert { output: ascii_bytes("input is invalid") }
+    }
+    let out: Vec<u8> = Vec.filled<u8>(32, 0u8)
+    if has_violation {
+        out[31] = 1u8
+    }
+    .Ok { gas_used: DIPPED_INTO_RESERVE_GAS, output: out }
+}
+
+/// Stateless dispatch used by `execute_precompile` (no call-context/violation state available).
+pub fn precompile_reserve_balance(_spec: SpecId, input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    match move reserve_precompile_call(
+        gas_limit,
+        input,
+        blood_u256.ZERO,
+        false,
+        true,
+        false,
+        false,
+    ) {
+        .Ok { gas_used, output } => PrecompileOutcome.Ok { gas_used, output: move output },
+        .OutOfGas => PrecompileOutcome.OutOfGas,
+        .Revert { .. } => PrecompileOutcome.Error,
+    }
+}

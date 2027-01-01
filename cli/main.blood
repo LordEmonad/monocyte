@@ -1,0 +1,1174 @@
+namespace cyte
+
+const CLI_DEFAULT_GAS: u64 = 30_000_000
+const CLI_MAX_GAS: u64 = 100_000_000
+const MAX_VECTOR_DIR_DEPTH: u64 = 12
+const MAX_VECTOR_JSON_BYTES: u64 = 2_097_152
+const MAX_STATE_TEST_JSON_BYTES: u64 = 67_108_864
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1)
+    buf.push_str(s)
+    buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(buf)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cyte: stdout write failed")
+        }
+    }
+}
+
+priv fn parse_hex_u256_lenient(s: str) -> blood_u256.U256 {
+    if s == "" || s == "0x" || s == "0X" {
+        return blood_u256.ZERO
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        return blood_u256.U256.from_hex(s) ?? blood_u256.ZERO
+    }
+    blood_u256.U256.from_dec(s) ?? blood_u256.U256.from_hex(s) ?? blood_u256.ZERO
+}
+
+priv fn parse_hex_u64_lenient(s: str) -> u64 {
+    let v: blood_u256.U256 = parse_hex_u256_lenient(s)
+    monocyte.u256_to_u64_opt(v) ?? std.u64.MAX
+}
+
+priv fn parse_address_lenient(s: str) -> monocyte.Address {
+    let v: blood_u256.U256 = parse_hex_u256_lenient(s)
+    monocyte.Address.from_u256(v)
+}
+
+priv fn parse_hex_bytes_lenient(s: str) -> Vec<u8> {
+    if s == "" || s == "0x" || s == "0X" {
+        return Vec.new<u8>()
+    }
+    let bytes: [u8] = s
+    let start: u64 = if bytes.len() >= 2 && bytes[0] == '0' && (bytes[1] == 'x' || bytes[1] == 'X') {
+        2
+    } else {
+        0
+    }
+    let rem: u64 = bytes.len() - start
+    if (rem % 2) == 0 {
+        return monocyte.hex_decode(s) ?? Vec.new<u8>()
+    }
+    let padded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem + 1)
+    padded.push_byte('0')
+    padded.push_bytes(bytes[start..bytes.len()])
+    let ps: str = padded.to_str() ?? ""
+    monocyte.hex_decode(ps) ?? Vec.new<u8>()
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn json_field_u64(obj: std.json.Value, key: str) -> u64 {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return n
+        }
+        if v.as_str() is .Some(s) {
+            return parse_hex_u64_lenient(s)
+        }
+    }
+    0
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0 {
+        return true
+    }
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen
+    for i in 0..(limit + 1) {
+        let matched: bool = for j in 0..nlen {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_spec_strict(name: str) -> Option<monocyte.SpecId> {
+    if name == "frontier" {
+        return .Some(monocyte.SpecId.Frontier)
+    }
+    if name == "constantinople" {
+        return .Some(monocyte.SpecId.Constantinople)
+    }
+    if name == "cancun" {
+        return .Some(monocyte.SpecId.Cancun)
+    }
+    if name == "monad" || name == "monad-ten" || name == "monad_ten" || name == "monadten" {
+        return .Some(monocyte.SpecId.MonadTen)
+    }
+    .None
+}
+
+priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: cyte run <hex-bytecode> [--calldata HEX] [--gas N] [--spec cancun|constantinople|frontier|monad] [--trace]")
+        return 2u8
+    }
+    let code_hex: str = args[1]
+    if code_hex.starts_with("-") {
+        std.sys.Stdio.eprintln("cyte: expected hex bytecode as first argument, got flag '${code_hex}'")
+        return 2u8
+    }
+    let calldata_hex: str = ""
+    let gas_limit: u64 = CLI_DEFAULT_GAS
+    let spec: monocyte.SpecId = monocyte.SpecId.Cancun
+    let trace_on: bool = false
+
+    let i: u64 = 2
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--calldata" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --calldata")
+                return 2u8
+            }
+            calldata_hex = args[i + 1]
+            i += 2
+        } else if arg == "--gas" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --gas")
+                return 2u8
+            }
+            let parsed_gas: u64 = std.num.parse_u64(args[i + 1]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --gas value '${args[i + 1]}'")
+                    return 2u8
+                }
+            }
+            if parsed_gas == 0 || parsed_gas > CLI_MAX_GAS {
+                std.sys.Stdio.eprintln("cyte: --gas must be in 1..=${CLI_MAX_GAS}, got ${parsed_gas}")
+                return 2u8
+            }
+            gas_limit = parsed_gas
+            i += 2
+        } else if arg == "--spec" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --spec")
+                return 2u8
+            }
+            match parse_spec_strict(args[i + 1]) {
+                .Some(s) => { spec = s }
+                .None => {
+                    std.sys.Stdio.eprintln("cyte: invalid --spec '${args[i + 1]}' (expected cancun, constantinople, frontier, or monad)")
+                    return 2u8
+                }
+            }
+            i += 2
+        } else if arg == "--trace" {
+            trace_on = true
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("cyte: unknown flag '${arg}'")
+            return 2u8
+        }
+    }
+
+    let code: Vec<u8> = monocyte.hex_decode(code_hex) catch {
+        e => {
+            std.sys.Stdio.eprintln("cyte: invalid bytecode hex (${std.text.show(e)})")
+            return 2u8
+        }
+    }
+    let calldata: Vec<u8> = monocyte.hex_decode(calldata_hex) catch {
+        e => {
+            std.sys.Stdio.eprintln("cyte: invalid --calldata hex (${std.text.show(e)})")
+            return 2u8
+        }
+    }
+
+    let evm: monocyte.Evm = monocyte.Evm.new(spec)
+    evm.trace_enabled = trace_on
+    let caller: monocyte.Address = monocyte.Address.from_u64(1)
+    let target: monocyte.Address = monocyte.Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let jd: Vec<u8> = monocyte.analyze_jumpdests(code)
+    let frame: monocyte.CallFrame = monocyte.CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: move calldata,
+        code: move code,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<monocyte.B256>(),
+        gas_limit,
+        is_static: false,
+        depth: 0,
+    }
+    let res: monocyte.ExecutionResult = evm.execute_frame(move frame)
+
+    if trace_on {
+        for ti in 0..res.trace.len() {
+            let st = res.trace[ti]
+            let top_str: str = match st.top {
+                .Some(v) => v.to_hex()
+                .None => "-"
+            }
+            write_line("TRACE pc=${st.pc} op=0x${monocyte.hex_encode([st.opcode])} gas=${st.gas_remaining} depth=${st.depth} stack=${st.stack_depth} top=${top_str} mem=${st.mem_size}")
+        }
+    }
+
+    match res.outcome {
+        .Success { output, .. } => {
+            write_line("STATUS SUCCESS | gas_used=${res.gas_used} gas_remaining=${res.gas_remaining} logs=${res.logs.len()} out=${monocyte.hex_encode_prefixed(output)}")
+            0u8
+        }
+        .Revert { output } => {
+            write_line("STATUS REVERT | gas_used=${res.gas_used} gas_remaining=${res.gas_remaining} out=${monocyte.hex_encode_prefixed(output)}")
+            1u8
+        }
+        .Halt { reason } => {
+            write_line("STATUS HALT (${std.text.show(reason)}) | gas_used=${res.gas_used} gas_remaining=${res.gas_remaining}")
+            1u8
+        }
+    }
+}
+
+priv fn verify_single_vector_case(name: str, tc: std.json.Value) -> bool needs { std.sys.Stdio } {
+    let block: monocyte.BlockEnv = monocyte.BlockEnv.default()
+    if tc.get_view("env") is .Some(env_v) {
+        block.coinbase = parse_address_lenient(json_field_str(env_v, "currentCoinbase"))
+        block.prevrandao = parse_hex_u256_lenient(json_field_str(env_v, "currentDifficulty"))
+        block.gas_limit = parse_hex_u256_lenient(json_field_str(env_v, "currentGasLimit"))
+        block.number = parse_hex_u256_lenient(json_field_str(env_v, "currentNumber"))
+        block.timestamp = parse_hex_u256_lenient(json_field_str(env_v, "currentTimestamp"))
+    }
+
+    let state: monocyte.WorldState = monocyte.WorldState.new()
+    if tc.get_view("pre") is .Some(pre_v) {
+        match pre_v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let addr: monocyte.Address = parse_address_lenient(keys[i])
+                    let acc_v = values[i]
+                    let bal: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(acc_v, "balance"))
+                    let nonce: u64 = parse_hex_u64_lenient(json_field_str(acc_v, "nonce"))
+                    let code: Vec<u8> = parse_hex_bytes_lenient(json_field_str(acc_v, "code"))
+                    state.set_account(addr, bal, nonce, code)
+                    if acc_v.get_view("storage") is .Some(st_v) {
+                        match st_v {
+                            .Object { keys: skeys, values: svals } => {
+                                for si in 0..skeys.len() {
+                                    let slot: blood_u256.U256 = parse_hex_u256_lenient(skeys[si])
+                                    let val_str: str = svals[si].as_str() ?? "0x0"
+                                    let val: blood_u256.U256 = parse_hex_u256_lenient(val_str)
+                                    state.set_storage(addr, slot, val)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let exec_addr: monocyte.Address = monocyte.ZERO_ADDRESS
+    let exec_caller: monocyte.Address = monocyte.ZERO_ADDRESS
+    let exec_origin: monocyte.Address = monocyte.ZERO_ADDRESS
+    let exec_value: blood_u256.U256 = blood_u256.ZERO
+    let exec_gas: u64 = 0
+    let exec_gas_price: blood_u256.U256 = blood_u256.ZERO
+    let exec_code: Vec<u8> = Vec.new<u8>()
+    let exec_data: Vec<u8> = Vec.new<u8>()
+    if tc.get_view("exec") is .Some(ex_v) {
+        exec_addr = parse_address_lenient(json_field_str(ex_v, "address"))
+        exec_caller = parse_address_lenient(json_field_str(ex_v, "caller"))
+        exec_origin = parse_address_lenient(json_field_str(ex_v, "origin"))
+        exec_value = parse_hex_u256_lenient(json_field_str(ex_v, "value"))
+        exec_gas = parse_hex_u64_lenient(json_field_str(ex_v, "gas"))
+        exec_gas_price = parse_hex_u256_lenient(json_field_str(ex_v, "gasPrice"))
+        exec_code = parse_hex_bytes_lenient(json_field_str(ex_v, "code"))
+        exec_data = parse_hex_bytes_lenient(json_field_str(ex_v, "data"))
+    }
+
+    let evm: monocyte.Evm = monocyte.Evm.with_env(monocyte.SpecId.Frontier, move block, move state)
+    let jd: Vec<u8> = monocyte.analyze_jumpdests(exec_code)
+    let frame: monocyte.CallFrame = monocyte.CallFrame {
+        address: exec_addr,
+        caller: exec_caller,
+        code_address: exec_addr,
+        origin: exec_origin,
+        value: exec_value,
+        gas_price: exec_gas_price,
+        calldata: move exec_data,
+        code: move exec_code,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<monocyte.B256>(),
+        gas_limit: exec_gas,
+        is_static: false,
+        depth: 0,
+    }
+    let res: monocyte.ExecutionResult = evm.execute_frame(move frame)
+
+    let has_post: bool = tc.get_view("post").is_some()
+    if !has_post {
+        // VMTests omit `post` when execution is expected to fail (OOG / invalid jump / stack error).
+        match res.outcome {
+            .Success { .. } => {
+                write_line("FAIL ${name}: expected halt/OOG (no post), but succeeded with gas_rem=${res.gas_remaining}")
+                return false
+            }
+            _ => {
+                return true
+            }
+        }
+    }
+
+    // Must have succeeded!
+    let out_bytes: Vec<u8> = match res.outcome {
+        .Success { output, .. } => {
+            let copy: Vec<u8> = Vec.with_capacity<u8>(output.len())
+            copy.push_bytes(output)
+            copy
+        }
+        .Revert { .. } => {
+            write_line("FAIL ${name}: unexpected REVERT")
+            return false
+        }
+        .Halt { reason } => {
+            write_line("FAIL ${name}: unexpected HALT (${std.text.show(reason)})")
+            return false
+        }
+    }
+
+    // Check remaining gas
+    if tc.get_view("gas") is .Some(g_v) {
+        let want_gas: u64 = parse_hex_u64_lenient(g_v.as_str() ?? "0x0")
+        if res.gas_remaining != want_gas {
+            write_line("FAIL ${name}: gas_remaining got=${res.gas_remaining} want=${want_gas} (exec_gas=${exec_gas})")
+            return false
+        }
+    }
+
+    // Check output bytes
+    if tc.get_view("out") is .Some(o_v) {
+        let want_out: Vec<u8> = parse_hex_bytes_lenient(o_v.as_str() ?? "0x")
+        if out_bytes != want_out {
+            write_line("FAIL ${name}: output mismatch got=${monocyte.hex_encode_prefixed(out_bytes)} want=${monocyte.hex_encode_prefixed(want_out)}")
+            return false
+        }
+    }
+
+    // Check RLP-Keccak logs hash
+    if tc.get_view("logs") is .Some(l_v) {
+        let want_logs_hex: str = l_v.as_str() ?? ""
+        let got_logs_hash: [u8; 32] = monocyte.compute_logs_hash(res.logs)
+        let got_logs_hex: str = monocyte.hex_encode_prefixed(got_logs_hash)
+        if got_logs_hex != want_logs_hex {
+            write_line("FAIL ${name}: logs hash got=${got_logs_hex} want=${want_logs_hex}")
+            return false
+        }
+    }
+
+    // Check post balance, nonce, code, and storage for every account in `post`.
+    if tc.get_view("post") is .Some(post_v) {
+        match post_v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let addr: monocyte.Address = parse_address_lenient(keys[i])
+                    let acc_v = values[i]
+                    if acc_v.get_view("balance") is .Some(bv) {
+                        let want_bal: blood_u256.U256 = parse_hex_u256_lenient(bv.as_str() ?? "0x0")
+                        let got_bal: blood_u256.U256 = evm.state.balance_of(addr)
+                        if got_bal != want_bal {
+                            write_line("FAIL ${name}: balance[${addr.to_hex()}] got=${got_bal.to_hex()} want=${want_bal.to_hex()}")
+                            return false
+                        }
+                    }
+                    if acc_v.get_view("nonce") is .Some(nv) {
+                        let want_nonce: u64 = parse_hex_u64_lenient(nv.as_str() ?? "0x0")
+                        let got_nonce: u64 = evm.state.nonce_of(addr)
+                        if got_nonce != want_nonce {
+                            write_line("FAIL ${name}: nonce[${addr.to_hex()}] got=${got_nonce} want=${want_nonce}")
+                            return false
+                        }
+                    }
+                    if acc_v.get_view("code") is .Some(cv) {
+                        let want_code: Vec<u8> = parse_hex_bytes_lenient(cv.as_str() ?? "0x")
+                        let got_code: Vec<u8> = evm.state.copy_code(addr)
+                        if got_code != want_code {
+                            write_line("FAIL ${name}: code[${addr.to_hex()}] mismatch")
+                            return false
+                        }
+                    }
+                    let expected_slots: Map<blood_u256.U256, blood_u256.U256> = Map.new<blood_u256.U256, blood_u256.U256>()
+                    if acc_v.get_view("storage") is .Some(st_v) {
+                        match st_v {
+                            .Object { keys: skeys, values: svals } => {
+                                for si in 0..skeys.len() {
+                                    let slot: blood_u256.U256 = parse_hex_u256_lenient(skeys[si])
+                                    let want_val: blood_u256.U256 = parse_hex_u256_lenient(svals[si].as_str() ?? "0x0")
+                                    let got_val: blood_u256.U256 = evm.state.sload(addr, slot)
+                                    if got_val != want_val {
+                                        write_line("FAIL ${name}: storage[${slot.to_hex()}] got=${got_val.to_hex()} want=${want_val.to_hex()}")
+                                        return false
+                                    }
+                                    expected_slots.insert(slot, want_val)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Also check no unexpected non-zero slots were left behind for `addr`.
+                    let all_keys: [monocyte.StorageKey] = evm.state.storage.keys_view()
+                    for ki in 0..all_keys.len() {
+                        if all_keys[ki].address == addr {
+                            let s_val: blood_u256.U256 = evm.state.sload(addr, all_keys[ki].slot)
+                            if !s_val.is_zero() && !expected_slots.contains(all_keys[ki].slot) {
+                                write_line("FAIL ${name}: unexpected non-zero storage[${all_keys[ki].slot.to_hex()}]=${s_val.to_hex()}")
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    true
+}
+
+priv fn collect_json_files(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > MAX_VECTOR_DIR_DEPTH {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => { return }
+    }
+    let dir_names: Vec<str> = Vec.new<str>()
+    let file_names: Vec<str> = Vec.new<str>()
+    for i in 0..entries.len() {
+        let name: str = entries[i].name
+        if name.starts_with(".") {
+            continue
+        }
+        match entries[i].kind {
+            .Dir => { dir_names.push(name.clone()) }
+            .File => {
+                if name.ends_with(".json") {
+                    file_names.push(name.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    file_names.sort()
+    for i in 0..file_names.len() {
+        out.push(std.path.join(dir, file_names[i]))
+    }
+    dir_names.sort()
+    for i in 0..dir_names.len() {
+        collect_json_files(std.path.join(dir, dir_names[i]), depth + 1, mut out)
+    }
+}
+
+priv fn cmd_verify_vectors(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let files: Vec<str> = Vec.new<str>()
+    collect_json_files(dir, 0, mut files)
+    let passed: u64 = 0
+    let total: u64 = 0
+    for fi in 0..files.len() {
+        let path: str = files[fi]
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_line("FAIL stat ${path}")
+                total += 1
+                continue
+            }
+        }
+        if st.len > MAX_VECTOR_JSON_BYTES {
+            write_line("FAIL ${path}: size ${st.len} exceeds ${MAX_VECTOR_JSON_BYTES} byte limit")
+            total += 1
+            continue
+        }
+        let text: str = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                write_line("FAIL reading ${path}")
+                total += 1
+                continue
+            }
+        }
+        let doc: std.json.Value = try {
+            std.json.Value.parse(text)?
+        } catch {
+            std.json.Bad { .. } => {
+                write_line("FAIL parsing JSON ${path}")
+                total += 1
+                continue
+            }
+        }
+        match doc {
+            .Object { keys, values } => {
+                for ci in 0..keys.len() {
+                    total += 1
+                    if verify_single_vector_case(keys[ci], values[ci]) {
+                        passed += 1
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    write_line("${passed} / ${total} official Ethereum VMTests PASSED")
+    if total == 0 || passed != total {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn populate_state_from_pre(pre_v: std.json.Value) -> monocyte.WorldState {
+    let state: monocyte.WorldState = monocyte.WorldState.new()
+    match pre_v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let addr: monocyte.Address = parse_address_lenient(keys[i])
+                let acc_v = values[i]
+                let bal: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(acc_v, "balance"))
+                let nonce: u64 = parse_hex_u64_lenient(json_field_str(acc_v, "nonce"))
+                let code: Vec<u8> = parse_hex_bytes_lenient(json_field_str(acc_v, "code"))
+                state.set_account(addr, bal, nonce, code)
+                if acc_v.get_view("storage") is .Some(st_v) {
+                    match st_v {
+                        .Object { keys: skeys, values: svals } => {
+                            for si in 0..skeys.len() {
+                                let slot: blood_u256.U256 = parse_hex_u256_lenient(skeys[si])
+                                let val_str: str = svals[si].as_str() ?? "0x0"
+                                let val: blood_u256.U256 = parse_hex_u256_lenient(val_str)
+                                state.set_storage(addr, slot, val)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    state
+}
+
+priv fn parse_access_list_json(al_v: std.json.Value) -> Vec<monocyte.AccessListItem> {
+    let out: Vec<monocyte.AccessListItem> = Vec.new<monocyte.AccessListItem>()
+    match al_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let addr: monocyte.Address = parse_address_lenient(json_field_str(item, "address"))
+                let skeys: Vec<blood_u256.U256> = Vec.new<blood_u256.U256>()
+                if item.get_view("storageKeys") is .Some(sk_v) {
+                    match sk_v {
+                        .List { items: k_arr } => {
+                            for ki in 0..k_arr.len() {
+                                let ks: str = k_arr[ki].as_str() ?? "0x0"
+                                skeys.push(parse_hex_u256_lenient(ks))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(monocyte.AccessListItem {
+                    address: addr,
+                    storage_keys: move skeys,
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn json_array_str_at(obj: std.json.Value, key: str, idx: u64) -> str {
+    if obj.get_view(key) is .Some(arr_v) {
+        match arr_v {
+            .List { items } => {
+                if idx < items.len() {
+                    return items[idx].as_str() ?? ""
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+priv fn verify_state_test_case(
+    name: str,
+    tc: std.json.Value,
+    max_failures: u64,
+    mut passed: u64,
+    mut failed: u64,
+    mut total: u64,
+) needs { std.sys.Stdio } {
+    let post_v = match tc.get_view("post") {
+        .Some(v) => v
+        .None => { return }
+    }
+    let cancun_v = match post_v.get_view("Cancun") {
+        .Some(v) => v
+        .None => { return }
+    }
+    let env_v = match tc.get_view("env") {
+        .Some(v) => v
+        .None => { return }
+    }
+    let pre_v = match tc.get_view("pre") {
+        .Some(v) => v
+        .None => { return }
+    }
+    let tx_v = match tc.get_view("transaction") {
+        .Some(v) => v
+        .None => { return }
+    }
+
+    // Parse BlockEnv fields once per test case.
+    let coinbase: monocyte.Address = parse_address_lenient(json_field_str(env_v, "currentCoinbase"))
+    let block_gas_limit: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(env_v, "currentGasLimit"))
+    let block_number: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(env_v, "currentNumber"))
+    let block_timestamp: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(env_v, "currentTimestamp"))
+    let rand_str: str = json_field_str(env_v, "currentRandom")
+    let prevrandao: blood_u256.U256 = if rand_str != "" {
+        parse_hex_u256_lenient(rand_str)
+    } else {
+        parse_hex_u256_lenient(json_field_str(env_v, "currentDifficulty"))
+    }
+    let basefee: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(env_v, "currentBaseFee"))
+    let excess_blob_gas: u64 = parse_hex_u64_lenient(json_field_str(env_v, "currentExcessBlobGas"))
+    let blob_basefee: blood_u256.U256 = monocyte.calc_blob_base_fee(excess_blob_gas)
+
+    // Parse shared transaction fields once per test case.
+    let sender: monocyte.Address = parse_address_lenient(json_field_str(tx_v, "sender"))
+    let nonce: u64 = parse_hex_u64_lenient(json_field_str(tx_v, "nonce"))
+    let to_str: str = json_field_str(tx_v, "to")
+    let to_opt: Option<monocyte.Address> = if to_str == "" {
+        .None
+    } else {
+        .Some(parse_address_lenient(to_str))
+    }
+    let is_type4_tx: bool = tx_v.get_view("authorizationList").is_some()
+
+    let gas_price: blood_u256.U256 = blood_u256.ZERO
+    let max_priority_fee_per_gas: Option<blood_u256.U256> = .None
+    if tx_v.get_view("maxFeePerGas") is .Some(mf_v) {
+        gas_price = parse_hex_u256_lenient(mf_v.as_str() ?? "0x0")
+        let mp_str: str = json_field_str(tx_v, "maxPriorityFeePerGas")
+        max_priority_fee_per_gas = .Some(parse_hex_u256_lenient(mp_str))
+    } else {
+        gas_price = parse_hex_u256_lenient(json_field_str(tx_v, "gasPrice"))
+    }
+
+    let max_fee_per_blob_gas: Option<blood_u256.U256> = if tx_v.get_view("maxFeePerBlobGas") is .Some(mb_v) {
+        .Some(parse_hex_u256_lenient(mb_v.as_str() ?? "0x0"))
+    } else {
+        .None
+    }
+    let shared_blob_hashes: Vec<monocyte.B256> = Vec.new<monocyte.B256>()
+    if tx_v.get_view("blobVersionedHashes") is .Some(bh_v) {
+        match bh_v {
+            .List { items: bh_arr } => {
+                for bi in 0..bh_arr.len() {
+                    let bs: str = bh_arr[bi].as_str() ?? "0x0"
+                    shared_blob_hashes.push(monocyte.B256.from_u256(parse_hex_u256_lenient(bs)))
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match cancun_v {
+        .List { items: entries } => {
+            for ei in 0..entries.len() {
+                total += 1
+                let entry = entries[ei]
+                let idx_data: u64 = 0
+                let idx_gas: u64 = 0
+                let idx_value: u64 = 0
+                if entry.get_view("indexes") is .Some(idx_v) {
+                    idx_data = json_field_u64(idx_v, "data")
+                    idx_gas = json_field_u64(idx_v, "gas")
+                    idx_value = json_field_u64(idx_v, "value")
+                }
+
+                let block: monocyte.BlockEnv = monocyte.BlockEnv.default()
+                block.coinbase = coinbase
+                block.gas_limit = block_gas_limit
+                block.number = block_number
+                block.timestamp = block_timestamp
+                block.prevrandao = prevrandao
+                block.basefee = basefee
+                block.blob_basefee = blob_basefee
+                block.chain_id = blood_u256.ONE
+                block.synthetic_block_hashes = true
+
+                let state: monocyte.WorldState = populate_state_from_pre(pre_v)
+                let evm: monocyte.Evm = monocyte.Evm.with_env(monocyte.SpecId.Cancun, move block, move state)
+
+                let data_bytes: Vec<u8> = parse_hex_bytes_lenient(json_array_str_at(tx_v, "data", idx_data))
+                let gas_limit: u64 = parse_hex_u64_lenient(json_array_str_at(tx_v, "gasLimit", idx_gas))
+                let value: blood_u256.U256 = parse_hex_u256_lenient(json_array_str_at(tx_v, "value", idx_value))
+
+                let access_list: Vec<monocyte.AccessListItem> = Vec.new<monocyte.AccessListItem>()
+                if tx_v.get_view("accessLists") is .Some(als_v) {
+                    match als_v {
+                        .List { items: al_arr } => {
+                            if idx_data < al_arr.len() {
+                                access_list = parse_access_list_json(al_arr[idx_data])
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let blob_hashes: Vec<monocyte.B256> = Vec.with_capacity<monocyte.B256>(shared_blob_hashes.len())
+                for bi in 0..shared_blob_hashes.len() {
+                    blob_hashes.push(shared_blob_hashes[bi])
+                }
+
+                let tx: monocyte.TxEnv = monocyte.TxEnv {
+                    origin: sender,
+                    caller: sender,
+                    to: to_opt,
+                    value,
+                    data: move data_bytes,
+                    gas_limit,
+                    gas_price,
+                    max_priority_fee_per_gas,
+                    max_fee_per_blob_gas,
+                    is_type4_tx,
+                    nonce,
+                    access_list: move access_list,
+                    blob_hashes: move blob_hashes,
+                    auth_list: Vec.new<monocyte.Authorization>(),
+                }
+
+                let res: monocyte.ExecutionResult = evm.transact(move tx)
+                let expect_exc: str = json_field_str(entry, "expectException")
+                let want_hash: str = json_field_str(entry, "hash")
+                let want_logs: str = json_field_str(entry, "logs")
+                if expect_exc != "" {
+                    if !res.tx_invalid {
+                        failed += 1
+                        if failed <= max_failures {
+                            write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: expected exception '${expect_exc}', but tx executed (gas_used=${res.gas_used})")
+                        }
+                    } else {
+                        let got_hash: str = monocyte.world_state_root(evm.state).to_hex()
+                        let got_logs_arr: [u8; 32] = monocyte.compute_logs_hash(res.logs)
+                        let got_logs: str = monocyte.hex_encode_prefixed(got_logs_arr)
+                        if got_hash == want_hash && got_logs == want_logs {
+                            passed += 1
+                        } else {
+                            failed += 1
+                            if failed <= max_failures {
+                                write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: rejected tx root/logs mismatch got_hash=${got_hash} want_hash=${want_hash}")
+                            }
+                        }
+                    }
+                } else {
+                    if res.tx_invalid {
+                        failed += 1
+                        if failed <= max_failures {
+                            let rsn: str = match res.outcome {
+                                .Halt { reason } => std.text.show(reason)
+                                _ => "unknown"
+                            }
+                            write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: unexpected tx rejection (${rsn})")
+                        }
+                    } else {
+                        let got_hash: str = monocyte.world_state_root(evm.state).to_hex()
+                        let got_logs_arr: [u8; 32] = monocyte.compute_logs_hash(res.logs)
+                        let got_logs: str = monocyte.hex_encode_prefixed(got_logs_arr)
+                        if got_hash == want_hash && got_logs == want_logs {
+                            passed += 1
+                        } else {
+                            failed += 1
+                            if failed <= max_failures {
+                                if got_hash != want_hash {
+                                    write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: state_root got=${got_hash} want=${want_hash} gas_used=${res.gas_used}")
+                                } else {
+                                    write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: logs_hash got=${got_logs} want=${want_logs}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn cmd_verify_state_tests(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: cyte verify-state-tests <path> [--filter SUBSTR] [--max-failures N]")
+        return 2u8
+    }
+    let target_path: str = args[1]
+    let filter: str = ""
+    let max_failures: u64 = 30
+    let i: u64 = 2
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--filter" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --filter")
+                return 2u8
+            }
+            filter = args[i + 1]
+            i += 2
+        } else if arg == "--max-failures" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --max-failures")
+                return 2u8
+            }
+            max_failures = std.num.parse_u64(args[i + 1]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --max-failures '${args[i + 1]}'")
+                    return 2u8
+                }
+            }
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("cyte: unknown flag '${arg}'")
+            return 2u8
+        }
+    }
+
+    let files: Vec<str> = Vec.new<str>()
+    let root_st: std.sys.Stat = try {
+        std.sys.Fs.stat(target_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cyte: cannot stat '${target_path}'")
+            return 2u8
+        }
+    }
+    match root_st.kind {
+        .Dir => { collect_json_files(target_path, 0, mut files) }
+        .File => { files.push(target_path.clone()) }
+        _ => {
+            std.sys.Stdio.eprintln("cyte: '${target_path}' is not a file or directory")
+            return 2u8
+        }
+    }
+
+    let t0: u64 = std.perf.now_ns()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let total: u64 = 0
+    let files_processed: u64 = 0
+
+    for fi in 0..files.len() {
+        let path: str = files[fi]
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                failed += 1
+                total += 1
+                write_line("FAIL stat ${path}")
+                continue
+            }
+        }
+        if st.len > MAX_STATE_TEST_JSON_BYTES {
+            failed += 1
+            total += 1
+            write_line("FAIL ${path}: size ${st.len} exceeds ${MAX_STATE_TEST_JSON_BYTES} byte limit")
+            continue
+        }
+        let text: str = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                failed += 1
+                total += 1
+                write_line("FAIL reading ${path}")
+                continue
+            }
+        }
+        let doc: std.json.Value = try {
+            std.json.Value.parse(text)?
+        } catch {
+            std.json.Bad { .. } => {
+                failed += 1
+                total += 1
+                write_line("FAIL parsing JSON ${path}")
+                continue
+            }
+        }
+        files_processed += 1
+        match doc {
+            .Object { keys, values } => {
+                for ci in 0..keys.len() {
+                    let tname: str = keys[ci]
+                    if filter != "" && !str_contains(path, filter) && !str_contains(tname, filter) {
+                        continue
+                    }
+                    verify_state_test_case(tname, values[ci], max_failures, mut passed, mut failed, mut total)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    write_line("${passed} / ${total} official Ethereum Cancun GeneralStateTests PASSED (${failed} failed, ${files_processed} files, ${elapsed_ms} ms)")
+    if total == 0 || failed != 0 {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_one_bench(
+    name: str,
+    code_hex: str,
+    callee_opt: Option<(monocyte.Address, str)>,
+    iters: u64,
+) needs { std.sys.Stdio } {
+    let code: Vec<u8> = parse_hex_bytes_lenient(code_hex)
+    let callee_bytes: Vec<u8> = match callee_opt {
+        .Some((_, ch)) => parse_hex_bytes_lenient(ch)
+        .None => Vec.new<u8>()
+    }
+    let caller: monocyte.Address = monocyte.Address.from_u64(1)
+    let target: monocyte.Address = monocyte.Address.from_u64(0x42)
+
+    // Pre-load accounts + pre-analyze JUMPDESTs ONCE outside the timed loop
+    // (symmetric to `revm`'s hoisted `Evm::builder().with_spec_id(CANCUN).with_db(db).build()` + `evm.transact()`).
+    let evm: monocyte.Evm = monocyte.Evm.new(monocyte.SpecId.Cancun)
+    evm.state.set_account(caller, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    if callee_opt is .Some((caddr, _)) {
+        evm.state.set_account(caddr, blood_u256.ZERO, 0, callee_bytes)
+    }
+
+    let last_tx_gas: u64 = 0
+    let last_out: Vec<u8> = Vec.new<u8>()
+
+    // Warmup
+    let warmup: u64 = if iters < 100 { 2 } else { 10 }
+    for _ in 0..warmup {
+        let tx: monocyte.TxEnv = monocyte.TxEnv {
+            origin: caller,
+            caller,
+            to: .Some(target),
+            value: blood_u256.ZERO,
+            data: Vec.new<u8>(),
+            gas_limit: 30_000_000,
+            gas_price: blood_u256.ZERO,
+            max_priority_fee_per_gas: .None,
+            max_fee_per_blob_gas: .None,
+            is_type4_tx: false,
+            nonce: 0,
+            access_list: Vec.new<monocyte.AccessListItem>(),
+            blob_hashes: Vec.new<monocyte.B256>(),
+            auth_list: Vec.new<monocyte.Authorization>(),
+        }
+        let res: monocyte.ExecutionResult = evm.transact_readonly(move tx)
+        last_tx_gas = res.gas_used
+        match res.outcome {
+            .Success { output, .. } => {
+                last_out = Vec.with_capacity<u8>(output.len())
+                last_out.push_bytes(output)
+            }
+            _ => {}
+        }
+    }
+
+    let samples: Vec<u64> = Vec.with_capacity<u64>(9)
+    let sink: u64 = 0
+    for _ in 0..9 {
+        let t0: u64 = std.perf.now_ns()
+        for _ in 0..iters {
+            let tx: monocyte.TxEnv = monocyte.TxEnv {
+                origin: caller,
+                caller,
+                to: .Some(target),
+                value: blood_u256.ZERO,
+                data: Vec.new<u8>(),
+                gas_limit: 30_000_000,
+                gas_price: blood_u256.ZERO,
+                max_priority_fee_per_gas: .None,
+                max_fee_per_blob_gas: .None,
+                is_type4_tx: false,
+                nonce: 0,
+                access_list: Vec.new<monocyte.AccessListItem>(),
+                blob_hashes: Vec.new<monocyte.B256>(),
+                auth_list: Vec.new<monocyte.Authorization>(),
+            }
+            let res: monocyte.ExecutionResult = evm.transact_readonly(move tx)
+            sink = sink.wrapping_add(res.gas_used)
+        }
+        let elapsed: u64 = std.perf.now_ns() - t0
+        samples.push(elapsed / iters)
+    }
+    let _bb = sink.black_box()
+    samples.sort()
+    let med: u64 = samples[samples.len() / 2]
+    let exec_gas: u64 = if last_tx_gas >= 21000 { last_tx_gas - 21000 } else { last_tx_gas }
+    write_line("BENCH ${name} ${med} ns | tx_gas=${last_tx_gas} exec_gas=${exec_gas} out=${monocyte.hex_encode_prefixed(last_out)}")
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio } {
+    run_one_bench(
+        "fib_100",
+        "6000600160645b80156018576001900391810190916006565b505060005260206000f3",
+        .None,
+        2000,
+    )
+    run_one_bench(
+        "mulmod_64",
+        "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff436f123456789abcdef123456789abcdef13600760405b8015605257600190039083838209905083600182089050906036565b5060005260206000f3",
+        .None,
+        2000,
+    )
+    run_one_bench(
+        "keccak_32x64b",
+        "602a600052609960205260205b8015602757600190036040600020806000528118602052600c565b5060206000f3",
+        .None,
+        1000,
+    )
+    run_one_bench(
+        "cancun_storage_mcopy",
+        "60185b8015602c5760019003806003168054815c01820160010180825580825d5f5260205f60205e506002565b5060206020f3",
+        .None,
+        1000,
+    )
+    run_one_bench(
+        "nested_call_16x",
+        "60105b8015602157805f526020602060205f5f609961c350f150600190036002565b5060206020f3",
+        .Some((monocyte.Address.from_u64(0x99), "5f355f5401805f555f5260ee60205fa160205ff3")),
+        1000,
+    )
+    run_one_bench(
+        "fib_50000",
+        "6000600161c3505b80156019576001900391810190916007565b505060005260206000f3",
+        .None,
+        50,
+    )
+    run_one_bench(
+        "bn254_ecpairing_2p",
+        "610180601b5f3960206101806101805f60085afa506020610180f300000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002203e205db4f19b37b60121b83a7333706db86431c6d835849957ed8c3928ad7927dc7234fd11d3e8c36c59277c3e6f149d5cd3cfa9a62aee49f8130962b4b3b9195e8aa5b7827463722b8c153931579d3505566b4edf48d498e185f0509de15204bb53b8977e5f92a0bc372742c4830944a59b4fe6b1c0466e2a6dad122b5d2e030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd31a76dae6d3272396d0cbe61fced2bc532edac647851e3ac53ce1cc9c7e645a83198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa",
+        .None,
+        20,
+    )
+    run_one_bench(
+        "kzg_point_eval",
+        "60c060175f39604060c060c05f600a5afa50604060c0f301e798154708fe7789429634053cbf9f99b619f9f084048927333fce637f549b73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff000000001522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e98f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c",
+        .None,
+        10,
+    )
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 1 {
+        write_line("cyte 0.3.0 — Monocyte - Monad execution rules in pure Blood")
+        write_line("commands:")
+        write_line("  cyte version")
+        write_line("  cyte run <hex-bytecode> [--calldata HEX] [--gas N] [--spec cancun|constantinople|frontier|monad] [--trace]")
+        write_line("  cyte trace <txhash> [--rpc URL] [--json] [--opcodes] [--limit N]")
+        write_line("  cyte block <block-number|latest|hash> [--rpc URL] [--json] [--max N] [--no-parallel] [--verbose]")
+        write_line("  cyte pages <txhash> [--rpc URL] [--json] [--top N] [--pages] [--advice]")
+        write_line("  cyte bloodwork <hex-bytecode|@file> [--json] [--spec SPEC] | --tx <txhash> [--rpc URL] | --address <0x…> [--rpc URL]")
+        write_line("  cyte serve [--port N] [--no-open] [--dir PATH] [--live] [--live-dir PATH]")
+        write_line("  cyte live [--rpc URL] [--interval MS] [--out DIR] [--deep-every K] [--max-blocks N] [--once] [--json] [--quiet]")
+        write_line("  cyte audit [<block> | <start>..<end> | --latest N] [--rpc URL] [--json] [--report FILE] [--verbose]")
+        write_line("  cyte par <block> [--workers N] [--max N] [--rpc URL] [--runs R] [--json]")
+        write_line("  cyte par --synth N [--workers W] [--max N] [--synth-iters K] [--runs R] [--json]")
+        write_line("  cyte verify-vectors <vectors-dir>")
+        write_line("  cyte verify-state-tests <path> [--filter SUBSTR] [--max-failures N]")
+        write_line("  cyte bench")
+        return 0u8
+    }
+    let cmd: str = args[0]
+    if cmd == "version" {
+        write_line("cyte 0.3.0 (MONAD_TEN/Cancun/Constantinople/Frontier specs, core caps: [])")
+        return 0u8
+    }
+    if cmd == "run" {
+        return cmd_run(args)
+    }
+    if cmd == "trace" {
+        return cmd_trace(args)
+    }
+    if cmd == "block" {
+        return cmd_block(args)
+    }
+    if cmd == "pages" {
+        return cmd_pages(args)
+    }
+    if cmd == "bloodwork" {
+        return cmd_bloodwork(args)
+    }
+    if cmd == "serve" {
+        return cmd_serve(args)
+    }
+    if cmd == "live" {
+        return cmd_live(args)
+    }
+    if cmd == "audit" {
+        return cmd_audit(args)
+    }
+    if cmd == "par" {
+        provide { std.tasks.PoolTasks } {
+            return cmd_par(args)
+        }
+    }
+    if cmd == "verify-vectors" {
+        if args.len() > 2 {
+            std.sys.Stdio.eprintln("usage: cyte verify-vectors [vectors-dir]")
+            return 2u8
+        }
+        let dir: str = if args.len() == 2 { args[1] } else { "vectors" }
+        return cmd_verify_vectors(dir)
+    }
+    if cmd == "verify-state-tests" {
+        return cmd_verify_state_tests(args)
+    }
+    if cmd == "bench" {
+        if args.len() > 1 {
+            std.sys.Stdio.eprintln("usage: cyte bench")
+            return 2u8
+        }
+        return cmd_bench()
+    }
+    std.sys.Stdio.eprintln("cyte: unknown command '${cmd}'")
+    2u8
+}

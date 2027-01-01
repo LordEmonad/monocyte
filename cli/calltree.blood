@@ -1,0 +1,780 @@
+namespace cyte
+
+// =============================================================================
+// Call-frame tree reconstruction + human decoders for `cyte trace`.
+//
+// Pure Blood (no capabilities):
+// - `build_call_tree`: flattens a Monocyte `TraceStep` sequence into a
+//   parent-indexed list of call frames using depth transitions.
+// - `decode_log`: common event logs (ERC-20/721/1155, WETH, Uniswap V2/V3,
+//   OpenZeppelin Ownable/AccessControl/Pausable, EIP-3009).
+// - `decode_revert_reason`: `Error(string)` / `Panic(uint256)` / raw hex.
+// - `lookup_selector`: 4-byte function selector -> common signature name.
+// =============================================================================
+
+pub const CALL_TREE_PRINT_CAP: u64 = 120
+
+pub struct CallFrameNode {
+    pub index: u64
+    pub depth: u64
+    pub parent: Option<u64>
+    pub address: monocyte.Address
+    pub kind: str
+    pub entry_step: u64
+    pub exit_step: u64
+    pub steps: u64
+    pub gas_in: u64
+    pub gas_out: u64
+    pub outcome: str
+}
+
+/// Frame kind for the CALL-like opcode byte recorded as the caller's last step.
+pub fn call_kind_for_opcode(op: u8) -> str {
+    if op == 0xf0u8 { return "create" }
+    if op == 0xf1u8 { return "call" }
+    if op == 0xf2u8 { return "callcode" }
+    if op == 0xf4u8 { return "delegatecall" }
+    if op == 0xf5u8 { return "create2" }
+    if op == 0xfau8 { return "staticcall" }
+    "call"
+}
+
+pub fn call_kind_label(kind: str) -> str {
+    if kind == "root" { return "ROOT" }
+    if kind == "call" { return "CALL" }
+    if kind == "callcode" { return "CALLCODE" }
+    if kind == "delegatecall" { return "DELEGATECALL" }
+    if kind == "staticcall" { return "STATICCALL" }
+    if kind == "create" { return "CREATE" }
+    if kind == "create2" { return "CREATE2" }
+    "CALL"
+}
+
+/// Frame outcome from its final recorded opcode: REVERT -> revert;
+/// STOP/RETURN/SELFDESTRUCT -> ok; anything else (INVALID, exceptional halt,
+/// out-of-gas, stack error) -> halt.
+pub fn frame_outcome_for_opcode(op: u8) -> str {
+    if op == 0xfdu8 { return "revert" }
+    if op == 0x00u8 || op == 0xf3u8 || op == 0xffu8 { return "ok" }
+    "halt"
+}
+
+/// Flattens a TraceStep sequence into a parent-indexed call-frame tree.
+/// Frame outcomes are derived from each frame's final recorded opcode.
+pub fn build_call_tree(trace: [monocyte.TraceStep]) -> Vec<CallFrameNode> {
+    let frames: Vec<CallFrameNode> = Vec.new<CallFrameNode>()
+    let n: u64 = trace.len()
+    if n == 0 {
+        return frames
+    }
+    let open: Vec<u64> = Vec.new<u64>()
+    let sp: u64 = 0
+    let first: monocyte.TraceStep = trace[0]
+    frames.push(CallFrameNode {
+        index: 0,
+        depth: first.depth,
+        parent: .None,
+        address: first.address,
+        kind: "root",
+        entry_step: 0,
+        exit_step: 0,
+        steps: 0,
+        gas_in: first.gas_remaining,
+        gas_out: first.gas_remaining,
+        outcome: "ok",
+    })
+    open.push(0)
+    sp = 1
+    let i: u64 = 0
+    while i < n {
+        let st: monocyte.TraceStep = trace[i]
+        let top_idx: u64 = open[sp - 1]
+        let top_depth: u64 = frames[top_idx].depth
+        if st.depth > top_depth {
+            // A CALL/CREATE-like opcode at the parent depth spawned this frame;
+            // the callee's first step has the callee storage-context address.
+            let prev_op: u8 = if i > 0 { trace[i - 1].opcode } else { 0u8 }
+            let kind: str = call_kind_for_opcode(prev_op)
+            let new_idx: u64 = frames.len()
+            frames.push(CallFrameNode {
+                index: new_idx,
+                depth: st.depth,
+                parent: .Some(top_idx),
+                address: st.address,
+                kind: kind,
+                entry_step: i,
+                exit_step: i,
+                steps: 0,
+                gas_in: st.gas_remaining,
+                gas_out: st.gas_remaining,
+                outcome: "ok",
+            })
+            if sp < open.len() {
+                open[sp] = new_idx
+            } else {
+                open.push(new_idx)
+            }
+            sp += 1
+            frames[new_idx].steps = 1
+        } else if st.depth < top_depth {
+            // Child frame(s) ended; drop back to the matching open frame.
+            while sp > 1 && frames[open[sp - 1]].depth > st.depth {
+                sp -= 1
+            }
+            let cur_idx: u64 = open[sp - 1]
+            if frames[cur_idx].depth == st.depth {
+                frames[cur_idx].steps += 1
+                frames[cur_idx].exit_step = i
+                frames[cur_idx].gas_out = st.gas_remaining
+            } else if frames[cur_idx].depth < st.depth {
+                // Depth jumped without a preceding open frame (defensive).
+                let prev_op: u8 = if i > 0 { trace[i - 1].opcode } else { 0u8 }
+                let kind: str = call_kind_for_opcode(prev_op)
+                let new_idx: u64 = frames.len()
+                frames.push(CallFrameNode {
+                    index: new_idx,
+                    depth: st.depth,
+                    parent: .Some(cur_idx),
+                    address: st.address,
+                    kind: kind,
+                    entry_step: i,
+                    exit_step: i,
+                    steps: 1,
+                    gas_in: st.gas_remaining,
+                    gas_out: st.gas_remaining,
+                    outcome: "ok",
+                })
+                if sp < open.len() {
+                    open[sp] = new_idx
+                } else {
+                    open.push(new_idx)
+                }
+                sp += 1
+            }
+        } else {
+            frames[top_idx].steps += 1
+            frames[top_idx].exit_step = i
+            frames[top_idx].gas_out = st.gas_remaining
+        }
+        i += 1
+    }
+    // Every frame's outcome is derived from its last recorded step.
+    for fi in 0..frames.len() {
+        frames[fi].outcome = frame_outcome_for_opcode(trace[frames[fi].exit_step].opcode)
+    }
+    frames
+}
+
+/// Calls `build_call_tree`, then when `root_outcome` is non-empty (e.g. "ok",
+/// "revert", "halt") overrides the root frame's derived outcome so the tree
+/// always agrees with the top-level ExecutionResult.
+pub fn build_call_tree_with_root(trace: [monocyte.TraceStep], root_outcome: str) -> Vec<CallFrameNode> {
+    let frames: Vec<CallFrameNode> = build_call_tree(trace)
+    if root_outcome != "" && frames.len() > 0 {
+        frames[0].outcome = root_outcome.clone()
+    }
+    frames
+}
+
+// =============================================================================
+// Call-tree formatting
+// =============================================================================
+
+pub fn format_u64_commas(n: u64) -> str {
+    let raw: str = "${n}"
+    let rb: [u8] = raw
+    let len: u64 = rb.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + len / 3 + 1)
+    for i in 0..len {
+        out.push_byte(rb[i])
+        let rem: u64 = len - 1 - i
+        if rem > 0 && (rem % 3) == 0 {
+            out.push_byte(',')
+        }
+    }
+    out.to_str() ?? raw
+}
+
+/// `0xd32e…9fff58`: first 6 chars + ellipsis + last 6 chars of the hex address.
+pub fn short_address(a: monocyte.Address) -> str {
+    let full: str = a.to_hex()
+    let raw: [u8] = full
+    let n: u64 = raw.len()
+    if n < 12 {
+        return full
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    out.push_bytes(raw[0 .. 6])
+    out.push_byte(0xE2u8)
+    out.push_byte(0x80u8)
+    out.push_byte(0xA6u8)
+    out.push_bytes(raw[n - 6 .. n])
+    out.to_str() ?? full
+}
+
+priv fn is_last_child(frames: [CallFrameNode], i: u64) -> bool {
+    let d: u64 = frames[i].depth
+    let n: u64 = frames.len()
+    let j: u64 = i + 1
+    while j < n {
+        let dj: u64 = frames[j].depth
+        if dj <= d {
+            return dj < d
+        }
+        j += 1
+    }
+    true
+}
+
+priv fn tree_prefix(frames: [CallFrameNode], i: u64) -> str {
+    let buf: str = ""
+    let chain: Vec<u64> = Vec.new<u64>()
+    let cur: Option<u64> = frames[i].parent
+    let more: bool = true
+    while more {
+        if cur is .Some(pid) {
+            chain.push(pid)
+            cur = frames[pid].parent
+        } else {
+            more = false
+        }
+    }
+    let k: u64 = chain.len()
+    while k > 0 {
+        k -= 1
+        let anc: u64 = chain[k]
+        if is_last_child(frames, anc) {
+            buf.push("   ")
+        } else {
+            buf.push("│  ")
+        }
+    }
+    if is_last_child(frames, i) {
+        buf.push("└─ ")
+    } else {
+        buf.push("├─ ")
+    }
+    buf
+}
+
+/// Human-readable call-tree lines (header + one line per frame, capped).
+pub fn format_call_tree_lines(frames: [CallFrameNode], max_frames: u64) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    let total: u64 = frames.len()
+    if total == 0 {
+        lines.push("CALL TREE (0 frames)")
+        return lines
+    }
+    lines.push("CALL TREE (${total} frames)")
+    let cap: u64 = if max_frames == 0 || max_frames > total { total } else { max_frames }
+    for i in 0..cap {
+        let f: CallFrameNode = frames[i]
+        let line: str = tree_prefix(frames, i)
+        let addr_s: str = short_address(f.address)
+        line.push("[${f.index}] ${addr_s}")
+        if f.kind != "root" {
+            let lbl: str = call_kind_label(f.kind)
+            line.push(" (${lbl})")
+        }
+        let steps_s: str = format_u64_commas(f.steps)
+        let gin_s: str = format_u64_commas(f.gas_in)
+        let gout_s: str = format_u64_commas(f.gas_out)
+        line.push(" · ${steps_s} steps · gas ${gin_s} → ${gout_s}")
+        if f.outcome == "revert" {
+            line.push(" · REVERT")
+        } else if f.outcome == "halt" {
+            line.push(" · HALT")
+        }
+        lines.push(line)
+    }
+    if cap < total {
+        let rest: u64 = total - cap
+        lines.push("  … ${rest} more frames")
+    }
+    lines
+}
+
+/// Flat JSON array of call frames (parent as index or null).
+pub fn call_tree_json(frames: [CallFrameNode]) -> str {
+    let j: str = "["
+    for i in 0..frames.len() {
+        if i > 0 {
+            j.push(",")
+        }
+        let f: CallFrameNode = frames[i]
+        let addr_s: str = f.address.to_hex()
+        j.push("{\"index\":${f.index},\"depth\":${f.depth},\"parent\":")
+        if f.parent is .Some(p) {
+            j.push("${p}")
+        } else {
+            j.push("null")
+        }
+        j.push(",\"address\":\"${addr_s}\",\"kind\":\"${f.kind}\",\"entry_step\":${f.entry_step},\"exit_step\":${f.exit_step},\"steps\":${f.steps},\"gas_in\":${f.gas_in},\"gas_out\":${f.gas_out},\"outcome\":\"${f.outcome}\"}")
+    }
+    j.push("]")
+    j
+}
+
+// =============================================================================
+// Event-log decoders
+// =============================================================================
+
+pub struct LogDecode {
+    pub index: u64
+    pub kind: str
+    pub text: str
+}
+
+priv fn topic0_matches(l: monocyte.Log, sig: str) -> bool {
+    if l.topics.len() == 0 {
+        return false
+    }
+    let sig_bytes: [u8] = sig
+    let h: [u8; 32] = monocyte.keccak256(sig_bytes)
+    let want: monocyte.B256 = monocyte.B256.from_bytes32(h)
+    l.topics[0] == want
+}
+
+priv fn topic_addr(l: monocyte.Log, idx: u64) -> str {
+    if idx < l.topics.len() {
+        return monocyte.Address.from_u256(l.topics[idx].value).to_hex()
+    }
+    "0x0000000000000000000000000000000000000000"
+}
+
+priv fn topic_hex(l: monocyte.Log, idx: u64) -> str {
+    if idx < l.topics.len() {
+        return l.topics[idx].to_hex()
+    }
+    "0x0"
+}
+
+priv fn data_word_at(data: [u8], off: u64) -> Option<blood_u256.U256> {
+    if off + 32 > data.len() {
+        return .None
+    }
+    let v: blood_u256.U256 = blood_u256.U256.from_be_bytes(data[off .. off + 32]) ?? return .None
+    .Some(v)
+}
+
+priv fn data_word(data: [u8], idx: u64) -> Option<blood_u256.U256> {
+    data_word_at(data, idx * 32)
+}
+
+priv fn data_dec(data: [u8], idx: u64) -> str {
+    match data_word(data, idx) {
+        .Some(v) => v.to_dec()
+        .None => "?"
+    }
+}
+
+priv fn data_signed_dec(data: [u8], idx: u64) -> str {
+    match data_word(data, idx) {
+        .Some(v) => {
+            if v.is_negative_i256() {
+                let mag: blood_u256.U256 = blood_u256.wrapping_add(blood_u256.bitnot(v), blood_u256.ONE)
+                let s: str = "-"
+                s.push(mag.to_dec())
+                s
+            } else {
+                v.to_dec()
+            }
+        }
+        .None => "?"
+    }
+}
+
+priv fn data_addr(data: [u8], idx: u64) -> str {
+    match data_word(data, idx) {
+        .Some(v) => monocyte.Address.from_u256(v).to_hex()
+        .None => "0x0000000000000000000000000000000000000000"
+    }
+}
+
+priv fn data_bool(data: [u8], idx: u64) -> str {
+    match data_word(data, idx) {
+        .Some(v) => if v.is_zero() { "false" } else { "true" }
+        .None => "?"
+    }
+}
+
+priv fn decode_u256_array(data: [u8], offset_word_idx: u64) -> str {
+    let off_w: blood_u256.U256 = data_word(data, offset_word_idx) ?? return "?"
+    let off: u64 = monocyte.u256_to_u64_opt(off_w) ?? return "?"
+    let cnt_w: blood_u256.U256 = data_word_at(data, off) ?? return "?"
+    let cnt: u64 = monocyte.u256_to_u64_opt(cnt_w) ?? return "?"
+    if cnt > 64 {
+        return "?"
+    }
+    let out: str = "["
+    for k in 0..cnt {
+        if k > 0 {
+            out.push(", ")
+        }
+        let ev: blood_u256.U256 = data_word_at(data, off + 32 + k * 32) ?? return "?"
+        out.push(ev.to_dec())
+    }
+    out.push("]")
+    out
+}
+
+/// Decodes a single log. Returns `.None` for unknown topic0 (keep raw line only).
+pub fn decode_log(index: u64, l: monocyte.Log) -> Option<LogDecode> {
+    let data: [u8] = l.data.view_of()
+    let tn: u64 = l.topics.len()
+
+    if topic0_matches(l, "Transfer(address,address,uint256)") {
+        if tn < 3 { return .None }
+        let from_a: str = topic_addr(l, 1)
+        let to_a: str = topic_addr(l, 2)
+        let val: str = data_dec(data, 0)
+        return .Some(LogDecode { index: index, kind: "Transfer", text: "Transfer(from ${from_a}, to ${to_a}, value ${val})" })
+    }
+    if topic0_matches(l, "Approval(address,address,uint256)") {
+        if tn < 3 { return .None }
+        let owner: str = topic_addr(l, 1)
+        let spender: str = topic_addr(l, 2)
+        let val: str = data_dec(data, 0)
+        return .Some(LogDecode { index: index, kind: "Approval", text: "Approval(owner ${owner}, spender ${spender}, value ${val})" })
+    }
+    if topic0_matches(l, "TransferSingle(address,address,address,uint256,uint256)") {
+        if tn < 4 { return .None }
+        let op: str = topic_addr(l, 1)
+        let from_a: str = topic_addr(l, 2)
+        let to_a: str = topic_addr(l, 3)
+        let id: str = data_dec(data, 0)
+        let val: str = data_dec(data, 1)
+        return .Some(LogDecode { index: index, kind: "TransferSingle", text: "TransferSingle(operator ${op}, from ${from_a}, to ${to_a}, id ${id}, value ${val})" })
+    }
+    if topic0_matches(l, "TransferBatch(address,address,address,uint256[],uint256[])") {
+        if tn < 4 { return .None }
+        let op: str = topic_addr(l, 1)
+        let from_a: str = topic_addr(l, 2)
+        let to_a: str = topic_addr(l, 3)
+        let ids: str = decode_u256_array(data, 0)
+        let vals: str = decode_u256_array(data, 1)
+        return .Some(LogDecode { index: index, kind: "TransferBatch", text: "TransferBatch(operator ${op}, from ${from_a}, to ${to_a}, ids ${ids}, values ${vals})" })
+    }
+    if topic0_matches(l, "ApprovalForAll(address,address,bool)") {
+        if tn < 3 { return .None }
+        let owner: str = topic_addr(l, 1)
+        let op: str = topic_addr(l, 2)
+        let approved: str = data_bool(data, 0)
+        return .Some(LogDecode { index: index, kind: "ApprovalForAll", text: "ApprovalForAll(owner ${owner}, operator ${op}, approved ${approved})" })
+    }
+    if topic0_matches(l, "Deposit(address,uint256)") {
+        if tn < 2 { return .None }
+        let dst: str = topic_addr(l, 1)
+        let wad: str = data_dec(data, 0)
+        return .Some(LogDecode { index: index, kind: "Deposit", text: "Deposit(dst ${dst}, wad ${wad})" })
+    }
+    if topic0_matches(l, "Withdrawal(address,uint256)") {
+        if tn < 2 { return .None }
+        let src: str = topic_addr(l, 1)
+        let wad: str = data_dec(data, 0)
+        return .Some(LogDecode { index: index, kind: "Withdrawal", text: "Withdrawal(src ${src}, wad ${wad})" })
+    }
+    if topic0_matches(l, "Sync(uint112,uint112)") {
+        let r0: str = data_dec(data, 0)
+        let r1: str = data_dec(data, 1)
+        return .Some(LogDecode { index: index, kind: "Sync", text: "Sync(reserve0 ${r0}, reserve1 ${r1})" })
+    }
+    if topic0_matches(l, "Swap(address,uint256,uint256,uint256,uint256,address)") {
+        if tn < 3 { return .None }
+        let sender: str = topic_addr(l, 1)
+        let to_a: str = topic_addr(l, 2)
+        let a0i: str = data_dec(data, 0)
+        let a1i: str = data_dec(data, 1)
+        let a0o: str = data_dec(data, 2)
+        let a1o: str = data_dec(data, 3)
+        return .Some(LogDecode { index: index, kind: "SwapV2", text: "Swap(sender ${sender}, to ${to_a}, amount0In ${a0i}, amount1In ${a1i}, amount0Out ${a0o}, amount1Out ${a1o})" })
+    }
+    if topic0_matches(l, "Swap(address,address,int256,int256,uint160,uint128,int24)") {
+        if tn < 3 { return .None }
+        let sender: str = topic_addr(l, 1)
+        let recipient: str = topic_addr(l, 2)
+        let a0: str = data_signed_dec(data, 0)
+        let a1: str = data_signed_dec(data, 1)
+        let sqrt_p: str = data_dec(data, 2)
+        let liq: str = data_dec(data, 3)
+        let tick: str = data_signed_dec(data, 4)
+        return .Some(LogDecode { index: index, kind: "SwapV3", text: "Swap(sender ${sender}, recipient ${recipient}, amount0 ${a0}, amount1 ${a1}, sqrtPriceX96 ${sqrt_p}, liquidity ${liq}, tick ${tick})" })
+    }
+    if topic0_matches(l, "OwnershipTransferred(address,address)") {
+        if tn < 3 { return .None }
+        let prev_o: str = topic_addr(l, 1)
+        let new_o: str = topic_addr(l, 2)
+        return .Some(LogDecode { index: index, kind: "OwnershipTransferred", text: "OwnershipTransferred(previousOwner ${prev_o}, newOwner ${new_o})" })
+    }
+    if topic0_matches(l, "RoleGranted(bytes32,address,address)") {
+        if tn < 4 { return .None }
+        let role: str = topic_hex(l, 1)
+        let account: str = topic_addr(l, 2)
+        let sender: str = topic_addr(l, 3)
+        return .Some(LogDecode { index: index, kind: "RoleGranted", text: "RoleGranted(role ${role}, account ${account}, sender ${sender})" })
+    }
+    if topic0_matches(l, "RoleRevoked(bytes32,address,address)") {
+        if tn < 4 { return .None }
+        let role: str = topic_hex(l, 1)
+        let account: str = topic_addr(l, 2)
+        let sender: str = topic_addr(l, 3)
+        return .Some(LogDecode { index: index, kind: "RoleRevoked", text: "RoleRevoked(role ${role}, account ${account}, sender ${sender})" })
+    }
+    if topic0_matches(l, "RoleAdminChanged(bytes32,bytes32,bytes32)") {
+        if tn < 4 { return .None }
+        let role: str = topic_hex(l, 1)
+        let prev_a: str = topic_hex(l, 2)
+        let new_a: str = topic_hex(l, 3)
+        return .Some(LogDecode { index: index, kind: "RoleAdminChanged", text: "RoleAdminChanged(role ${role}, previousAdminRole ${prev_a}, newAdminRole ${new_a})" })
+    }
+    if topic0_matches(l, "AuthorizationUsed(address,bytes32)") {
+        if tn < 3 { return .None }
+        let authorizer: str = topic_addr(l, 1)
+        let nonce: str = topic_hex(l, 2)
+        return .Some(LogDecode { index: index, kind: "AuthorizationUsed", text: "AuthorizationUsed(authorizer ${authorizer}, nonce ${nonce})" })
+    }
+    if topic0_matches(l, "AuthorizationCanceled(address,bytes32)") {
+        if tn < 3 { return .None }
+        let authorizer: str = topic_addr(l, 1)
+        let nonce: str = topic_hex(l, 2)
+        return .Some(LogDecode { index: index, kind: "AuthorizationCanceled", text: "AuthorizationCanceled(authorizer ${authorizer}, nonce ${nonce})" })
+    }
+    if topic0_matches(l, "TransferWithAuthorization(address,address,uint256,uint256,uint256,bytes32)") {
+        if tn < 4 { return .None }
+        let from_a: str = topic_addr(l, 1)
+        let to_a: str = topic_addr(l, 2)
+        let nonce: str = topic_hex(l, 3)
+        let val: str = data_dec(data, 0)
+        let valid_after: str = data_dec(data, 1)
+        let valid_before: str = data_dec(data, 2)
+        return .Some(LogDecode { index: index, kind: "TransferWithAuthorization", text: "TransferWithAuthorization(from ${from_a}, to ${to_a}, value ${val}, validAfter ${valid_after}, validBefore ${valid_before}, nonce ${nonce})" })
+    }
+    if topic0_matches(l, "Paused(address)") {
+        let account: str = if tn >= 2 { topic_addr(l, 1) } else { data_addr(data, 0) }
+        return .Some(LogDecode { index: index, kind: "Paused", text: "Paused(account ${account})" })
+    }
+    if topic0_matches(l, "Unpaused(address)") {
+        let account: str = if tn >= 2 { topic_addr(l, 1) } else { data_addr(data, 0) }
+        return .Some(LogDecode { index: index, kind: "Unpaused", text: "Unpaused(account ${account})" })
+    }
+    .None
+}
+
+/// Normalized event kind for the live feed (`cyte live`). Reuses `decode_log`:
+/// both Uniswap V2/V3 swap events collapse to "Swap"; unknown topic0 -> "".
+pub fn log_event_kind(l: monocyte.Log) -> str {
+    match decode_log(0, l) {
+        .Some(d) => {
+            if d.kind == "SwapV2" || d.kind == "SwapV3" {
+                return "Swap"
+            }
+            d.kind
+        }
+        .None => "",
+    }
+}
+
+/// Structured ERC-20 `Transfer(address,address,uint256)` fields (topic0 match,
+/// 3 topics, 32-byte value word). `None` for any other / malformed log.
+pub struct TransferFields {
+    pub token: str
+    pub from: str
+    pub to: str
+    pub value: str
+}
+
+pub fn log_erc20_transfer(l: monocyte.Log) -> Option<TransferFields> {
+    if l.topics.len() < 3 {
+        return .None
+    }
+    if !topic0_matches(l, "Transfer(address,address,uint256)") {
+        return .None
+    }
+    let data: [u8] = l.data.view_of()
+    let val: blood_u256.U256 = match data_word(data, 0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(TransferFields {
+        token: l.address.to_hex(),
+        from: topic_addr(l, 1),
+        to: topic_addr(l, 2),
+        value: val.to_dec(),
+    })
+}
+
+// =============================================================================
+// Revert reason decoder
+// =============================================================================
+
+pub struct RevertDecode {
+    pub kind: str
+    pub text: str
+}
+
+priv fn panic_label(code: u64) -> str {
+    if code == 0x00 { return "generic compiler panic" }
+    if code == 0x01 { return "assert failed" }
+    if code == 0x11 { return "arithmetic overflow or underflow" }
+    if code == 0x12 { return "division or modulo by zero" }
+    if code == 0x21 { return "enum conversion out of range" }
+    if code == 0x22 { return "incorrectly encoded storage byte array" }
+    if code == 0x31 { return "pop on empty array" }
+    if code == 0x32 { return "array index out of bounds" }
+    if code == 0x41 { return "out of memory" }
+    if code == 0x51 { return "zero-initialized function pointer" }
+    ""
+}
+
+priv fn raw_revert_decode(output: [u8]) -> RevertDecode {
+    let n: u64 = output.len()
+    let take: u64 = if n > 68 { 68 } else { n }
+    let head: Vec<u8> = Vec.with_capacity<u8>(take)
+    if take > 0 {
+        head.push_bytes(output[0 .. take])
+    }
+    let hx: str = monocyte.hex_encode_prefixed(head)
+    if n > 68 {
+        return RevertDecode { kind: "raw", text: "${hx}… (${n} bytes)" }
+    }
+    RevertDecode { kind: "raw", text: hx }
+}
+
+/// Decodes revert output bytes: `Error(string)`, `Panic(uint256)`, or raw hex.
+pub fn decode_revert_reason(output: [u8]) -> RevertDecode {
+    let n: u64 = output.len()
+    if n == 0 {
+        return RevertDecode { kind: "empty", text: "" }
+    }
+    if n >= 4 && output[0] == 0x08u8 && output[1] == 0xc3u8 && output[2] == 0x79u8 && output[3] == 0xa0u8 {
+        let off_w: blood_u256.U256 = data_word_at(output, 4) ?? return raw_revert_decode(output)
+        let off: u64 = monocyte.u256_to_u64_opt(off_w) ?? return raw_revert_decode(output)
+        let len_off: u64 = 4 + off
+        let len_w: blood_u256.U256 = data_word_at(output, len_off) ?? return raw_revert_decode(output)
+        let slen: u64 = monocyte.u256_to_u64_opt(len_w) ?? return raw_revert_decode(output)
+        let start: u64 = len_off + 32
+        if slen > 4096 || start + slen > n {
+            return raw_revert_decode(output)
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slen)
+        if slen > 0 {
+            buf.push_bytes(output[start .. start + slen])
+        }
+        let msg: str = buf.to_str() ?? return raw_revert_decode(output)
+        return RevertDecode { kind: "error", text: "Error(\"${msg}\")" }
+    }
+    if n >= 4 && output[0] == 0x4eu8 && output[1] == 0x48u8 && output[2] == 0x7bu8 && output[3] == 0x71u8 {
+        let code_w: blood_u256.U256 = data_word_at(output, 4) ?? return raw_revert_decode(output)
+        let code: u64 = monocyte.u256_to_u64_opt(code_w) ?? 0
+        let label: str = panic_label(code)
+        if label == "" {
+            let hex_code: str = code_w.to_hex()
+            return RevertDecode { kind: "panic", text: "Panic(${hex_code})" }
+        }
+        let hex_code: str = code_w.to_hex()
+        return RevertDecode { kind: "panic", text: "Panic(${hex_code}: ${label})" }
+    }
+    raw_revert_decode(output)
+}
+
+// =============================================================================
+// Function selector table
+// =============================================================================
+
+pub struct SelectorInfo {
+    pub selector: str
+    pub name: str
+    pub signature: str
+}
+
+priv fn signature_name(sig: str) -> str {
+    let raw: [u8] = sig
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    for i in 0..raw.len() {
+        if raw[i] == '(' {
+            return out.to_str() ?? ""
+        }
+        out.push_byte(raw[i])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn selector_hex(data: [u8]) -> str {
+    if data.len() < 4 {
+        return ""
+    }
+    let b: Vec<u8> = Vec.with_capacity<u8>(4)
+    b.push(data[0])
+    b.push(data[1])
+    b.push(data[2])
+    b.push(data[3])
+    monocyte.hex_encode_prefixed(b)
+}
+
+priv fn selector_signature_matches(data: [u8], sig: str) -> bool {
+    let sig_bytes: [u8] = sig
+    let h: [u8; 32] = monocyte.keccak256(sig_bytes)
+    h[0] == data[0] && h[1] == data[1] && h[2] == data[2] && h[3] == data[3]
+}
+
+priv fn selector_signatures() -> Vec<str> {
+    let sigs: Vec<str> = Vec.new<str>()
+    // ERC-20 / EIP-3009 / EIP-2612
+    sigs.push("transfer(address,uint256)")
+    sigs.push("transferFrom(address,address,uint256)")
+    sigs.push("approve(address,uint256)")
+    sigs.push("allowance(address,address)")
+    sigs.push("balanceOf(address)")
+    sigs.push("totalSupply()")
+    sigs.push("decimals()")
+    sigs.push("name()")
+    sigs.push("symbol()")
+    sigs.push("transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,uint8,bytes32,bytes32)")
+    sigs.push("receiveWithAuthorization(address,address,uint256,uint256,uint256,bytes32,uint8,bytes32,bytes32)")
+    sigs.push("cancelAuthorization(address,bytes32)")
+    sigs.push("permit(address,address,uint256,uint256,uint8,bytes32,bytes32)")
+    // ERC-721 / ERC-1155
+    sigs.push("setApprovalForAll(address,bool)")
+    sigs.push("safeTransferFrom(address,address,uint256)")
+    sigs.push("safeTransferFrom(address,address,uint256,bytes)")
+    sigs.push("ownerOf(uint256)")
+    // WETH
+    sigs.push("deposit()")
+    sigs.push("withdraw(uint256)")
+    // Uniswap V2 router / pair
+    sigs.push("swapExactTokensForTokens(uint256,uint256,address[],address,uint256)")
+    sigs.push("swapTokensForExactTokens(uint256,uint256,address[],address,uint256)")
+    sigs.push("swapExactETHForTokens(uint256,address[],address,uint256)")
+    sigs.push("swapExactTokensForETH(uint256,uint256,address[],address,uint256)")
+    sigs.push("swapTokensForExactETH(uint256,uint256,address[],address,uint256)")
+    sigs.push("swapExactETHForTokensSupportingFeeOnTransferTokens(uint256,address[],address,uint256)")
+    sigs.push("swapExactTokensForETHSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)")
+    sigs.push("swap(uint256,uint256,address,bytes)")
+    // Uniswap V3 pool / router
+    sigs.push("swap(address,bool,int256,uint160,bytes)")
+    sigs.push("exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))")
+    sigs.push("exactInput((bytes,address,uint256,uint256,uint256))")
+    sigs.push("exactOutputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))")
+    sigs.push("multicall(bytes[])")
+    sigs.push("multicall(uint256,bytes[])")
+    sigs
+}
+
+pub fn lookup_selector(data: [u8]) -> Option<SelectorInfo> {
+    if data.len() < 4 {
+        return .None
+    }
+    let sigs: Vec<str> = selector_signatures()
+    for i in 0..sigs.len() {
+        let sig: str = sigs[i].clone()
+        if selector_signature_matches(data, sig) {
+            let sig_name: str = signature_name(sig)
+            return .Some(SelectorInfo {
+                selector: selector_hex(data),
+                name: sig_name,
+                signature: sig.clone(),
+            })
+        }
+    }
+    .None
+}

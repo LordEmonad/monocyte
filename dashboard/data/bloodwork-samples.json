@@ -1,0 +1,395 @@
+{
+ "schema": 1,
+ "tool": "bloodwork-samples",
+ "note": "Real /api/bloodwork outputs from the final Blood cyte build; used by the BLOODWORK tab presets tests and offline fetch shims.",
+ "samples": {
+  "eoa": {
+   "label": "EOA checks + ORIGIN",
+   "mode": "code",
+   "spec": "monad",
+   "code": "0x3260013b506000545060c8545000",
+   "report": {
+    "schema": 1,
+    "tool": "bloodwork",
+    "spec": "monad",
+    "summary": "0 bleed, 3 warn, 0 info; score 85/100 (monad)",
+    "score": 85,
+    "counts": {
+     "bleed": 0,
+     "warn": 3,
+     "info": 0
+    },
+    "findings": [
+     {
+      "id": "extcodesize-eoa-check",
+      "severity": "warn",
+      "title": "EOA check via EXTCODESIZE/EXTCODEHASH misclassifies EIP-7702 delegated EOAs",
+      "detail": "An EIP-7702-delegated EOA carries 23-byte code 0xef0100||addr, and EXTCODESIZE/EXTCODEHASH do not resolve delegation: they see that designator (size 23, non-empty hash; monad-evm-rules F.1, DOCS eip-7702.md:153-163). An extcodesize(addr) == 0 EOA check therefore treats delegated EOAs as contracts (and extcodesize > 0 guards see them as code-bearing). Monad also reprices cold EXTCODESIZE/EXTCODEHASH at 10,100 vs Ethereum 2,600 (DOCS opcode-pricing.md:57-66). Heuristic: flags any use of these opcodes.",
+      "fix": "Treat an account as an EOA only when its code is empty OR is a 23-byte 0xef0100 delegation designator (extcodesize == 23 plus an EXTCODECOPY prefix check); never rely on extcodesize == 0 to prove no code will run, and budget 10,100 gas for cold EXTCODESIZE/EXTCODEHASH.",
+      "evidence": "EXTCODESIZE x1 at pc 3; EXTCODEHASH x0"
+     },
+     {
+      "id": "origin-auth",
+      "severity": "warn",
+      "title": "tx.origin authentication (ORIGIN)",
+      "detail": "ORIGIN (0x32) is read. tx.origin authentication is phishing-prone: any contract the EOA calls inherits its origin. On Monad EIP-7702 delegation is live and tx.origin stays the EOA while CALLER inside delegated code is whoever called the EOA (monad-evm-rules F.5), so origin-based owner checks also misjudge delegated accounts. Heuristic: ORIGIN has benign uses (logging, rejecting contract callers).",
+      "fix": "Authenticate with msg.sender (CALLER) against an explicit owner/role check; if you must reject contract callers, remember delegated EOAs carry 23-byte 0xef0100 code and callers may be smart accounts.",
+      "evidence": "ORIGIN x1 at pc 0"
+     },
+     {
+      "id": "page-hostile-static-storage",
+      "severity": "warn",
+      "title": "Page-hostile static storage layout (MIP-8)",
+      "detail": "Constant SLOAD/SSTORE operands touch 2 distinct static slots across 2 MIP-8 pages (slot >> 7), but only 1 page(s) are needed: up to 1 avoidable cold page load(s), ~8100 gas per cold execution. On Monad the first SLOAD/SSTORE touching a 128-slot page costs 8,100, then 100 per slot (DOCS opcode-pricing.md:75-129; monad-evm-rules B.3). Heuristic: upper bound; only constant slot operands tracked through a straight-line abstract stack are counted (runtime storage keys such as mappings, arrays and keccak-derived slots are not), assumes every page is cold and that the layout can change.",
+      "fix": "Pack hot slots touched together into the same 128-slot page (slot >> 7): reorder state variables/struct fields, avoid widely spaced unstructured-storage slots, and on upgradeable contracts only pack new storage. Upper bound: confirm with a trace (cyte pages --advice).",
+      "evidence": "slots=2 pages=2 min_pages=1 surplus_pages=1 est_saving_gas=8100 const_slot_ops=2 slot_pages=0x0:0x0,0xc8:0x1"
+     }
+    ],
+    "stats": {
+     "bytes": 14,
+     "metadata_bytes": 0,
+     "opcodes": 11,
+     "push0": 0,
+     "jumpdests": 0,
+     "invalid_opcodes": 0,
+     "truncated_push": false,
+     "static_slots": 2,
+     "static_pages": 2,
+     "static_min_pages": 1,
+     "static_surplus_pages": 1,
+     "static_est_saving_gas": 8100
+    }
+   }
+  },
+  "bleed": {
+   "label": "3-page static storage",
+   "mode": "code",
+   "spec": "monad",
+   "code": "0x60005450608054506101005450",
+   "report": {
+    "schema": 1,
+    "tool": "bloodwork",
+    "spec": "monad",
+    "summary": "1 bleed, 0 warn, 0 info; score 85/100 (monad)",
+    "score": 85,
+    "counts": {
+     "bleed": 1,
+     "warn": 0,
+     "info": 0
+    },
+    "findings": [
+     {
+      "id": "page-hostile-static-storage",
+      "severity": "bleed",
+      "title": "Page-hostile static storage layout (MIP-8)",
+      "detail": "Constant SLOAD/SSTORE operands touch 3 distinct static slots across 3 MIP-8 pages (slot >> 7), but only 1 page(s) are needed: up to 2 avoidable cold page load(s), ~16200 gas per cold execution. On Monad the first SLOAD/SSTORE touching a 128-slot page costs 8,100, then 100 per slot (DOCS opcode-pricing.md:75-129; monad-evm-rules B.3). Heuristic: upper bound; only constant slot operands tracked through a straight-line abstract stack are counted (runtime storage keys such as mappings, arrays and keccak-derived slots are not), assumes every page is cold and that the layout can change.",
+      "fix": "Pack hot slots touched together into the same 128-slot page (slot >> 7): reorder state variables/struct fields, avoid widely spaced unstructured-storage slots, and on upgradeable contracts only pack new storage. Upper bound: confirm with a trace (cyte pages --advice).",
+      "evidence": "slots=3 pages=3 min_pages=1 surplus_pages=2 est_saving_gas=16200 const_slot_ops=3 slot_pages=0x0:0x0,0x80:0x1,0x100:0x2"
+     }
+    ],
+    "stats": {
+     "bytes": 13,
+     "metadata_bytes": 0,
+     "opcodes": 9,
+     "push0": 0,
+     "jumpdests": 0,
+     "invalid_opcodes": 0,
+     "truncated_push": false,
+     "static_slots": 3,
+     "static_pages": 3,
+     "static_min_pages": 1,
+     "static_surplus_pages": 2,
+     "static_est_saving_gas": 16200
+    }
+   }
+  },
+  "clz_cancun": {
+   "label": "CLZ, Monad-only",
+   "mode": "code",
+   "spec": "cancun",
+   "code": "0x60011e00",
+   "report": {
+    "schema": 1,
+    "tool": "bloodwork",
+    "spec": "cancun",
+    "summary": "0 bleed, 0 warn, 2 info; score 98/100 (cancun)",
+    "score": 98,
+    "counts": {
+     "bleed": 0,
+     "warn": 0,
+     "info": 2
+    },
+    "findings": [
+     {
+      "id": "clz-non-portable",
+      "severity": "info",
+      "title": "CLZ (0x1e) works on Monad, not portable to Cancun/older EVM",
+      "detail": "CLZ (0x1e) is an invalid opcode on this spec; it works on Monad MONAD_TEN (MonadNine+, EIP-7939, 5 gas, CLZ(0)=256; monad-evm-rules A.2/B.2).",
+      "fix": "Fine on Monad MONAD_TEN; avoid CLZ (or gate it behind a chain check) if the same bytecode must run on Cancun or older EVM chains.",
+      "evidence": "CLZ x1 at pc 2"
+     },
+     {
+      "id": "invalid-opcode",
+      "severity": "info",
+      "title": "Invalid opcode bytes on the target spec",
+      "detail": "Instruction(s) decode to opcodes that are not valid on the target spec (cancun). Reaching one halts the frame with InvalidOpcode (Amsterdam DUPN/SWAPN/EXCHANGE 0xe6-0xe8 and MIP-7 EXTENSION 0xae are not active on MONAD_TEN; monad-evm-rules A.2). If execution reaches it the frame consumes all its gas, and Monad still charges the full gas limit. Heuristic: trailing CBOR metadata is trimmed, but unused data or dead code may still decode as invalid opcodes.",
+      "fix": "Remove or jump over invalid bytes; never execute data. If this is metadata or unreachable data, ignore.",
+      "evidence": "invalid x1: 0x1e at pc 2"
+     }
+    ],
+    "stats": {
+     "bytes": 4,
+     "metadata_bytes": 0,
+     "opcodes": 3,
+     "push0": 0,
+     "jumpdests": 0,
+     "invalid_opcodes": 1,
+     "truncated_push": false,
+     "static_slots": 0,
+     "static_pages": 0,
+     "static_min_pages": 0,
+     "static_surplus_pages": 0,
+     "static_est_saving_gas": 0
+    }
+   }
+  },
+  "clz_monad": {
+   "label": "CLZ on monad",
+   "mode": "code",
+   "spec": "monad",
+   "code": "0x60011e00",
+   "report": {
+    "schema": 1,
+    "tool": "bloodwork",
+    "spec": "monad",
+    "summary": "0 bleed, 0 warn, 1 info; score 99/100 (monad)",
+    "score": 99,
+    "counts": {
+     "bleed": 0,
+     "warn": 0,
+     "info": 1
+    },
+    "findings": [
+     {
+      "id": "clz-non-portable",
+      "severity": "info",
+      "title": "CLZ (0x1e) works on Monad, not portable to Cancun/older EVM",
+      "detail": "CLZ (0x1e) is active on Monad (MonadNine+/MONAD_TEN, EIP-7939, 5 gas, CLZ(0)=256) but is an invalid opcode on Cancun/older EVM targets (monad-evm-rules A.2/B.2). Ethereum's Fusaka fork also includes EIP-7939; the portability risk is Cancun-class chains and tooling.",
+      "fix": "Fine on Monad MONAD_TEN; avoid CLZ (or gate it behind a chain check) if the same bytecode must run on Cancun or older EVM chains.",
+      "evidence": "CLZ x1 at pc 2"
+     }
+    ],
+    "stats": {
+     "bytes": 4,
+     "metadata_bytes": 0,
+     "opcodes": 3,
+     "push0": 0,
+     "jumpdests": 0,
+     "invalid_opcodes": 0,
+     "truncated_push": false,
+     "static_slots": 0,
+     "static_pages": 0,
+     "static_min_pages": 0,
+     "static_surplus_pages": 0,
+     "static_est_saving_gas": 0
+    }
+   }
+  },
+  "empty": {
+   "label": "Empty runtime",
+   "mode": "code",
+   "spec": "monad",
+   "code": "0x",
+   "report": {
+    "schema": 1,
+    "tool": "bloodwork",
+    "spec": "monad",
+    "summary": "0 bleed, 0 warn, 0 info; score 100/100 (monad)",
+    "score": 100,
+    "counts": {
+     "bleed": 0,
+     "warn": 0,
+     "info": 0
+    },
+    "findings": [],
+    "stats": {
+     "bytes": 0,
+     "metadata_bytes": 0,
+     "opcodes": 0,
+     "push0": 0,
+     "jumpdests": 0,
+     "invalid_opcodes": 0,
+     "truncated_push": false,
+     "static_slots": 0,
+     "static_pages": 0,
+     "static_min_pages": 0,
+     "static_surplus_pages": 0,
+     "static_est_saving_gas": 0
+    }
+   }
+  },
+  "usdc_tx": {
+   "label": "USDC tx",
+   "mode": "tx",
+   "spec": "monad",
+   "tx": "0xc69f0b7f0537140ba19944a169b115634f9b52cd3ba29d28c7095b3663bc781a",
+   "report": {
+    "schema": 1,
+    "tool": "bloodwork",
+    "spec": "monad",
+    "summary": "1 bleed, 4 warn, 0 info; score 65/100 (monad)",
+    "score": 65,
+    "counts": {
+     "bleed": 1,
+     "warn": 4,
+     "info": 0
+    },
+    "findings": [
+     {
+      "id": "page-hostile-traced-storage",
+      "severity": "bleed",
+      "title": "Page-hostile storage layout (traced execution)",
+      "detail": "Traced execution touched 7 distinct slots across 6 MIP-8 pages (minimum 1 for 7 slots; 6 cold page loads, 5 avoidable). Co-locating the slots into 1 page(s) would save up to ~40500 gas (53% of the 75100 storage gas attributed to this contract). First touch of each 128-slot page costs 8,100, then 100 per slot (DOCS opcode-pricing.md:75-129; monad-evm-rules B.3). Upper-bound heuristic from advise_pages_from_result.",
+      "fix": "Pack storage touched together into the same 128-slot page (slot >> 7): reorder state variables/struct fields, avoid widely spaced unstructured-storage slots, and on upgradeable contracts only pack new storage; confirm with cyte pages --advice.",
+      "evidence": "address=0x754704bc059f8c67012fed69bc8a327a5aafb603 slots=7 pages=6 min_pages=1 cold_loads=6 surplus_pages=5 wasted_cold_loads=5 saving_gas=40500 storage_gas=75100"
+     },
+     {
+      "id": "block-number-time",
+      "severity": "warn",
+      "title": "Block-number time math",
+      "detail": "NUMBER (0x43) is read without nearby arithmetic. Monad blocks are 300 ms vs Ethereum's 12 s (40x faster) and consecutive 300 ms blocks often share a 1-second TIMESTAMP, so block-count durations are ~40x off (DOCS differences.md:88-93). Heuristic: a plain read/store of block.number is only a hazard if it feeds time math.",
+      "fix": "Measure elapsed time with block.timestamp (1 s granularity) instead of block.number; if block counts are unavoidable, re-derive constants for 300 ms blocks (~2,628,000 blocks/year on Ethereum -> ~105,120,000 on Monad) and keep them per-chain.",
+      "evidence": "NUMBER x1 at pc 1582"
+     },
+     {
+      "id": "extcodesize-eoa-check",
+      "severity": "warn",
+      "title": "EOA check via EXTCODESIZE/EXTCODEHASH misclassifies EIP-7702 delegated EOAs",
+      "detail": "An EIP-7702-delegated EOA carries 23-byte code 0xef0100||addr, and EXTCODESIZE/EXTCODEHASH do not resolve delegation: they see that designator (size 23, non-empty hash; monad-evm-rules F.1, DOCS eip-7702.md:153-163). An extcodesize(addr) == 0 EOA check therefore treats delegated EOAs as contracts (and extcodesize > 0 guards see them as code-bearing). Monad also reprices cold EXTCODESIZE/EXTCODEHASH at 10,100 vs Ethereum 2,600 (DOCS opcode-pricing.md:57-66). Heuristic: flags any use of these opcodes.",
+      "fix": "Treat an account as an EOA only when its code is empty OR is a 23-byte 0xef0100 delegation designator (extcodesize == 23 plus an EXTCODECOPY prefix check); never rely on extcodesize == 0 to prove no code will run, and budget 10,100 gas for cold EXTCODESIZE/EXTCODEHASH.",
+      "evidence": "EXTCODESIZE x1 at pc 1067; EXTCODEHASH x0"
+     },
+     {
+      "id": "gas-opcode-assumptions",
+      "severity": "warn",
+      "title": "GAS (gasleft) assumptions calibrated for Ethereum",
+      "detail": "GAS (0x5a) is read. Monad charges on the gas limit, reprices cold account access at 10,100 and cold storage pages at 8,100, prices memory linearly and reprices precompiles (monad-evm-rules B.2/B.7; DOCS opcode-pricing.md). Hardcoded gasleft() thresholds (ERC-4337 validation/paymaster checks, keeper limits, 'enough gas for a transfer') and 63/64 gas-griefing math calibrated for Ethereum behave differently; the SSTORE sentry (gasleft <= 2300 -> OOG) is still enforced (monad-evm-rules B.3.2). Heuristic: GAS is legitimate for forwarding gas.",
+      "fix": "Avoid hardcoded gasleft thresholds; forward explicit gas or use try/catch. Re-derive thresholds from Monad's table (cold SLOAD page 8,100, cold account 10,100) and remember the full gas limit is charged.",
+      "evidence": "GAS x2 at pc 690,1270"
+     },
+     {
+      "id": "page-hostile-static-storage",
+      "severity": "warn",
+      "title": "Page-hostile static storage layout (MIP-8)",
+      "detail": "Constant SLOAD/SSTORE operands touch 2 distinct static slots across 2 MIP-8 pages (slot >> 7), but only 1 page(s) are needed: up to 1 avoidable cold page load(s), ~8100 gas per cold execution. On Monad the first SLOAD/SSTORE touching a 128-slot page costs 8,100, then 100 per slot (DOCS opcode-pricing.md:75-129; monad-evm-rules B.3). Heuristic: upper bound; only constant slot operands tracked through a straight-line abstract stack are counted (runtime storage keys such as mappings, arrays and keccak-derived slots are not), assumes every page is cold and that the layout can change.",
+      "fix": "Pack hot slots touched together into the same 128-slot page (slot >> 7): reorder state variables/struct fields, avoid widely spaced unstructured-storage slots, and on upgradeable contracts only pack new storage. Upper bound: confirm with a trace (cyte pages --advice).",
+      "evidence": "slots=2 pages=2 min_pages=1 surplus_pages=1 est_saving_gas=8100 const_slot_ops=4 slot_pages=0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b:0x21ad4a948ea9910d3ad10d6bebaff7f4b68a4446fd4b8c1a23789cf43ff272,0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3:0xe0a193c1e994ed38d37a751dee81786f269f1c5806dcb4e47fb1dc091da7f1"
+     }
+    ],
+    "stats": {
+     "bytes": 1798,
+     "metadata_bytes": 53,
+     "opcodes": 722,
+     "push0": 0,
+     "jumpdests": 57,
+     "invalid_opcodes": 0,
+     "truncated_push": true,
+     "static_slots": 2,
+     "static_pages": 2,
+     "static_min_pages": 1,
+     "static_surplus_pages": 1,
+     "static_est_saving_gas": 8100
+    },
+    "_meta": {
+     "command": "cyte bloodwork",
+     "elapsed_ms": 814,
+     "exit_code": 1,
+     "binary": "cyte (captured build)",
+     "source": "live",
+     "fetched_at": "2027-01-01T00:38:08.8761047Z",
+     "mode": "tx",
+     "replay_match": true,
+     "gas_used": 144985,
+     "receipt_gas_used": 147303
+    }
+   }
+  },
+  "usdc_addr": {
+   "label": "USDC contract",
+   "mode": "address",
+   "spec": "monad",
+   "address": "0x754704bc059f8c67012fed69bc8a327a5aafb603",
+   "report": {
+    "schema": 1,
+    "tool": "bloodwork",
+    "spec": "monad",
+    "summary": "0 bleed, 4 warn, 0 info; score 80/100 (monad)",
+    "score": 80,
+    "counts": {
+     "bleed": 0,
+     "warn": 4,
+     "info": 0
+    },
+    "findings": [
+     {
+      "id": "block-number-time",
+      "severity": "warn",
+      "title": "Block-number time math",
+      "detail": "NUMBER (0x43) is read without nearby arithmetic. Monad blocks are 300 ms vs Ethereum's 12 s (40x faster) and consecutive 300 ms blocks often share a 1-second TIMESTAMP, so block-count durations are ~40x off (DOCS differences.md:88-93). Heuristic: a plain read/store of block.number is only a hazard if it feeds time math.",
+      "fix": "Measure elapsed time with block.timestamp (1 s granularity) instead of block.number; if block counts are unavoidable, re-derive constants for 300 ms blocks (~2,628,000 blocks/year on Ethereum -> ~105,120,000 on Monad) and keep them per-chain.",
+      "evidence": "NUMBER x1 at pc 1582"
+     },
+     {
+      "id": "extcodesize-eoa-check",
+      "severity": "warn",
+      "title": "EOA check via EXTCODESIZE/EXTCODEHASH misclassifies EIP-7702 delegated EOAs",
+      "detail": "An EIP-7702-delegated EOA carries 23-byte code 0xef0100||addr, and EXTCODESIZE/EXTCODEHASH do not resolve delegation: they see that designator (size 23, non-empty hash; monad-evm-rules F.1, DOCS eip-7702.md:153-163). An extcodesize(addr) == 0 EOA check therefore treats delegated EOAs as contracts (and extcodesize > 0 guards see them as code-bearing). Monad also reprices cold EXTCODESIZE/EXTCODEHASH at 10,100 vs Ethereum 2,600 (DOCS opcode-pricing.md:57-66). Heuristic: flags any use of these opcodes.",
+      "fix": "Treat an account as an EOA only when its code is empty OR is a 23-byte 0xef0100 delegation designator (extcodesize == 23 plus an EXTCODECOPY prefix check); never rely on extcodesize == 0 to prove no code will run, and budget 10,100 gas for cold EXTCODESIZE/EXTCODEHASH.",
+      "evidence": "EXTCODESIZE x1 at pc 1067; EXTCODEHASH x0"
+     },
+     {
+      "id": "gas-opcode-assumptions",
+      "severity": "warn",
+      "title": "GAS (gasleft) assumptions calibrated for Ethereum",
+      "detail": "GAS (0x5a) is read. Monad charges on the gas limit, reprices cold account access at 10,100 and cold storage pages at 8,100, prices memory linearly and reprices precompiles (monad-evm-rules B.2/B.7; DOCS opcode-pricing.md). Hardcoded gasleft() thresholds (ERC-4337 validation/paymaster checks, keeper limits, 'enough gas for a transfer') and 63/64 gas-griefing math calibrated for Ethereum behave differently; the SSTORE sentry (gasleft <= 2300 -> OOG) is still enforced (monad-evm-rules B.3.2). Heuristic: GAS is legitimate for forwarding gas.",
+      "fix": "Avoid hardcoded gasleft thresholds; forward explicit gas or use try/catch. Re-derive thresholds from Monad's table (cold SLOAD page 8,100, cold account 10,100) and remember the full gas limit is charged.",
+      "evidence": "GAS x2 at pc 690,1270"
+     },
+     {
+      "id": "page-hostile-static-storage",
+      "severity": "warn",
+      "title": "Page-hostile static storage layout (MIP-8)",
+      "detail": "Constant SLOAD/SSTORE operands touch 2 distinct static slots across 2 MIP-8 pages (slot >> 7), but only 1 page(s) are needed: up to 1 avoidable cold page load(s), ~8100 gas per cold execution. On Monad the first SLOAD/SSTORE touching a 128-slot page costs 8,100, then 100 per slot (DOCS opcode-pricing.md:75-129; monad-evm-rules B.3). Heuristic: upper bound; only constant slot operands tracked through a straight-line abstract stack are counted (runtime storage keys such as mappings, arrays and keccak-derived slots are not), assumes every page is cold and that the layout can change.",
+      "fix": "Pack hot slots touched together into the same 128-slot page (slot >> 7): reorder state variables/struct fields, avoid widely spaced unstructured-storage slots, and on upgradeable contracts only pack new storage. Upper bound: confirm with a trace (cyte pages --advice).",
+      "evidence": "slots=2 pages=2 min_pages=1 surplus_pages=1 est_saving_gas=8100 const_slot_ops=4 slot_pages=0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b:0x21ad4a948ea9910d3ad10d6bebaff7f4b68a4446fd4b8c1a23789cf43ff272,0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3:0xe0a193c1e994ed38d37a751dee81786f269f1c5806dcb4e47fb1dc091da7f1"
+     }
+    ],
+    "stats": {
+     "bytes": 1798,
+     "metadata_bytes": 53,
+     "opcodes": 722,
+     "push0": 0,
+     "jumpdests": 57,
+     "invalid_opcodes": 0,
+     "truncated_push": true,
+     "static_slots": 2,
+     "static_pages": 2,
+     "static_min_pages": 1,
+     "static_surplus_pages": 1,
+     "static_est_saving_gas": 8100
+    },
+    "_meta": {
+     "command": "cyte bloodwork",
+     "elapsed_ms": 200,
+     "exit_code": 0,
+     "binary": "cyte (captured build)",
+     "source": "live",
+     "fetched_at": "2027-01-01T00:38:09.0781366Z",
+     "mode": "address",
+     "address": "0x754704bc059f8c67012fed69bc8a327a5aafb603",
+     "code_bytes": 1798
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,137 @@
+namespace monocyte
+
+// Regression tests for the Monad transaction-validity balance check found by `cyte audit`
+// (research/audit-report.md section 1; mainnet repro: block 37735611 tx index 31,
+// 0x327b8b48...):
+//
+//   Monad (monad-revm handler.rs `validate_monad_against_state_and_deduct_caller`,
+//   monad-execution-specs lib/execution.ml section 2.3):
+//       gas_fee = gas_limit * effective_gas_price
+//       reject as InvalidTransaction only when balance < gas_fee
+//   tx.value and the max_fee_per_gas ceiling are NOT part of tx validity. A sender that can pay
+//   the fee but not the value gets a valid transaction whose value transfer fails during
+//   execution. Ethereum specs keep the stricter `value + gas_limit * max_fee_per_gas` check.
+
+priv fn bc_tx(sender: Address, target: Address, gas_limit: u64) -> TxEnv {
+    TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+        auth_list: Vec.new<Authorization>(),
+    }
+}
+
+priv fn bc_is_success(res: ExecutionResult) -> bool {
+    match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+}
+
+test "balance_check_monad_value_excluded_from_validity" {
+    // Mirrors block 37735611 tx 31, scaled from gwei to wei so all values fit u64:
+    // basefee 100, max_priority_fee 2, max_fee_per_gas 122 -> effective 102.
+    // fee = 21,000 * 102 = 2,142,000; value = 777; balance = value + fee = 2,142,777.
+    // The old check demanded value + 21,000 * 122 = 2,562,777 > balance and wrongly rejected.
+    let sender: Address = Address.from_u64(0x1001)
+    let target: Address = Address.from_u64(0x2002)
+    let coinbase: Address = Address.from_u64(0x3003)
+    let evm: Evm = Evm.new(SpecId.MonadTen)
+    evm.block.basefee = blood_u256.U256.from_u64(100)
+    evm.block.coinbase = coinbase
+    evm.state.set_account(sender, blood_u256.U256.from_u64(2_142_777), 0, [])
+    let tx: TxEnv = bc_tx(sender, target, 21_000)
+    tx.value = blood_u256.U256.from_u64(777)
+    tx.gas_price = blood_u256.U256.from_u64(122)
+    tx.max_priority_fee_per_gas = .Some(blood_u256.U256.from_u64(2))
+    let res: ExecutionResult = evm.transact(move tx)
+    assert !res.tx_invalid
+    assert bc_is_success(res)
+    assert res.gas_used == 21_000
+    assert res.gas_remaining == 0
+    // Sender paid value + fee exactly, nonce advanced, coinbase got tip (2) * gas_limit.
+    assert evm.state.balance_of(sender).is_zero()
+    assert evm.state.balance_of(target) == blood_u256.U256.from_u64(777)
+    assert evm.state.nonce_of(sender) == 1
+    assert evm.state.balance_of(coinbase) == blood_u256.U256.from_u64(42_000)
+}
+
+test "balance_check_monad_fee_shortfall_still_invalid" {
+    // One wei short of gas_limit * effective_gas_price -> InvalidTransaction, no state change.
+    let sender: Address = Address.from_u64(0x1001)
+    let target: Address = Address.from_u64(0x2002)
+    let evm: Evm = Evm.new(SpecId.MonadTen)
+    evm.block.basefee = blood_u256.U256.from_u64(100)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(2_141_999), 0, [])
+    let tx: TxEnv = bc_tx(sender, target, 21_000)
+    tx.gas_price = blood_u256.U256.from_u64(122)
+    tx.max_priority_fee_per_gas = .Some(blood_u256.U256.from_u64(2))
+    let res: ExecutionResult = evm.transact(move tx)
+    assert res.tx_invalid
+    assert !bc_is_success(res)
+    assert evm.state.balance_of(sender) == blood_u256.U256.from_u64(2_141_999)
+    assert evm.state.nonce_of(sender) == 0
+}
+
+test "balance_check_monad_unaffordable_value_fails_execution_not_validity" {
+    // balance = fee + 10: valid tx (fees covered), but value 777 cannot be transferred.
+    // The failure happens during execution: tx_invalid stays false, fee is kept, nonce bumps.
+    let sender: Address = Address.from_u64(0x1001)
+    let target: Address = Address.from_u64(0x2002)
+    let evm: Evm = Evm.new(SpecId.MonadTen)
+    evm.block.basefee = blood_u256.U256.from_u64(100)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(2_142_010), 0, [])
+    let tx: TxEnv = bc_tx(sender, target, 21_000)
+    tx.value = blood_u256.U256.from_u64(777)
+    tx.gas_price = blood_u256.U256.from_u64(122)
+    tx.max_priority_fee_per_gas = .Some(blood_u256.U256.from_u64(2))
+    let res: ExecutionResult = evm.transact(move tx)
+    assert !res.tx_invalid
+    assert !bc_is_success(res)
+    assert res.gas_used == 21_000
+    assert evm.state.balance_of(sender) == blood_u256.U256.from_u64(10)
+    assert evm.state.balance_of(target).is_zero()
+    assert evm.state.nonce_of(sender) == 1
+}
+
+test "balance_check_cancun_ethereum_rule_unchanged" {
+    // Ethereum validity keeps value + gas_limit * max_fee_per_gas: on Cancun a 1559 tx with
+    // max_fee 122 / effective 102 is rejected when the sender can only cover effective gas + value.
+    let sender: Address = Address.from_u64(0x1001)
+    let target: Address = Address.from_u64(0x2002)
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.block.basefee = blood_u256.U256.from_u64(100)
+    // 777 + 21,000 * 102 = 2,142,777 (covers effective fee + value, not max_fee).
+    evm.state.set_account(sender, blood_u256.U256.from_u64(2_142_777), 0, [])
+    let tx: TxEnv = bc_tx(sender, target, 21_000)
+    tx.value = blood_u256.U256.from_u64(777)
+    tx.gas_price = blood_u256.U256.from_u64(122)
+    tx.max_priority_fee_per_gas = .Some(blood_u256.U256.from_u64(2))
+    let res: ExecutionResult = evm.transact(move tx)
+    assert res.tx_invalid
+    assert evm.state.nonce_of(sender) == 0
+
+    // With the full value + 21,000 * 122 = 2,562,777 the same tx succeeds.
+    let evm2: Evm = Evm.new(SpecId.Cancun)
+    evm2.block.basefee = blood_u256.U256.from_u64(100)
+    evm2.state.set_account(sender, blood_u256.U256.from_u64(2_562_777), 0, [])
+    let tx2: TxEnv = bc_tx(sender, target, 21_000)
+    tx2.value = blood_u256.U256.from_u64(777)
+    tx2.gas_price = blood_u256.U256.from_u64(122)
+    tx2.max_priority_fee_per_gas = .Some(blood_u256.U256.from_u64(2))
+    let res2: ExecutionResult = evm2.transact(move tx2)
+    assert !res2.tx_invalid
+    assert bc_is_success(res2)
+    assert res2.gas_used == 21_000
+    assert evm2.state.balance_of(target) == blood_u256.U256.from_u64(777)
+}

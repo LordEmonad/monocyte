@@ -1,0 +1,651 @@
+namespace cyte
+
+// =============================================================================
+// `cyte bloodwork <hex-bytecode | @file> [--json] [--spec SPEC]`
+// `cyte bloodwork --tx <txhash> [--rpc URL] [--json] [--spec SPEC]`
+// `cyte bloodwork --address <0x…> [--rpc URL] [--json] [--spec SPEC]`
+//
+// Monocyte Bloodwork on the CLI: static Monad-compatibility scan of EVM bytecode
+// (monocyte.analyze_bytecode → BloodworkReport, schema-1 JSON via bloodwork_json)
+// plus, for --tx, a historical replay of a mainnet transaction
+// (cli/rpc.blood fetch_tx_replay_checked, same plumbing as `cyte trace`/`cyte pages`)
+// whose traced storage-page advice is merged in as dynamic findings
+// (advise_pages_from_result → bloodwork_pages_findings → bloodwork_with_findings).
+//
+// --address fetches the deployed runtime code with `eth_getCode` through the
+// generic cli/rpc.blood JSON-RPC helper (`rpc_call`) and static-scans it.
+//
+// Exit codes:
+//   0  no Bleed findings (and, for --tx, the replay matches the on-chain receipt)
+//   1  at least one Bleed finding, or (--tx) replay mismatch, RPC fetch error, or no deployed code
+//   2  usage error / bad hex / unreadable @file / invalid --address
+// (mirrors `cyte trace`: fetch errors exit 1; usage errors exit 2.)
+// `--json` prints only bloodwork_json(report) on stdout; errors go to stderr.
+// =============================================================================
+
+const BW_TEXT_WIDTH: u64 = 100
+const BW_FINDING_INDENT: u64 = 6
+
+priv fn bw_write_line(s: str) needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1)
+    buf.push_str(s)
+    buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(buf)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cyte: stdout write failed")
+        }
+    }
+}
+
+priv fn bw_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: cyte bloodwork <hex-bytecode | @file> [--json] [--spec SPEC]")
+    std.sys.Stdio.eprintln("       cyte bloodwork --tx <txhash> [--rpc URL] [--json] [--spec SPEC]")
+    std.sys.Stdio.eprintln("       cyte bloodwork --address <0x…> [--rpc URL] [--json] [--spec SPEC]")
+    std.sys.Stdio.eprintln("  <hex-bytecode>   deployed runtime bytecode (hex, with or without 0x)")
+    std.sys.Stdio.eprintln("  @file            read hex bytecode from a text file")
+    std.sys.Stdio.eprintln("  --tx HASH        fetch tx + prestate + receipt, replay under historical rules and merge the")
+    std.sys.Stdio.eprintln("                   static scan of the target's code with dynamic page findings")
+    std.sys.Stdio.eprintln("  --address ADDR   fetch deployed runtime code via eth_getCode and static-scan it")
+    std.sys.Stdio.eprintln("  --spec SPEC      static target spec: monad (default) | cancun | constantinople | frontier")
+    std.sys.Stdio.eprintln("  --rpc URL        pin one RPC endpoint (for --tx / --address)")
+    std.sys.Stdio.eprintln("  --json           print the Bloodwork JSON document (schema 1, tool \"bloodwork\")")
+    std.sys.Stdio.eprintln("exit: 0 no Bleed (and replay match for --tx), 1 Bleed / replay mismatch / fetch error, 2 usage")
+}
+
+// =============================================================================
+// Pure helpers (network-free; covered by cli/bloodwork_cmd_tests.blood)
+// =============================================================================
+
+/// Parses a `--spec` value: `monad` (default; aliases `monad-ten`/`monad_ten`/`monadten`),
+/// `cancun`, `constantinople`, `frontier`.
+pub fn bloodwork_parse_spec(name: str) -> Option<monocyte.SpecId> {
+    let t: str = name.trim()
+    if t == "monad" || t == "monad-ten" || t == "monad_ten" || t == "monadten" {
+        return .Some(monocyte.SpecId.MonadTen)
+    }
+    if t == "cancun" {
+        return .Some(monocyte.SpecId.Cancun)
+    }
+    if t == "constantinople" {
+        return .Some(monocyte.SpecId.Constantinople)
+    }
+    if t == "frontier" {
+        return .Some(monocyte.SpecId.Frontier)
+    }
+    .None
+}
+
+/// Display label for a spec (`"monad"`, `"cancun"`, `"constantinople"`, `"frontier"`).
+pub fn bloodwork_spec_label(spec: monocyte.SpecId) -> str {
+    match spec {
+        .Cancun => "cancun"
+        .Constantinople => "constantinople"
+        .Frontier => "frontier"
+        _ => "monad"
+    }
+}
+
+/// Uppercase severity label used in the text report (`BLEED` / `WARN` / `INFO`).
+pub fn bloodwork_severity_upper(sev: monocyte.BloodworkSeverity) -> str {
+    match sev {
+        .Bleed => "BLEED"
+        .Warn => "WARN"
+        .Info => "INFO"
+    }
+}
+
+/// Decodes a CLI bytecode argument (or `@file` content): trims whitespace, accepts hex with
+/// or without `0x`/`0X`, rejects odd length or non-hex digits (`.None`). `"0x"` / `""` → empty.
+pub fn bloodwork_decode_hex_arg(s: str) -> Option<Vec<u8>> {
+    let t: str = s.trim()
+    let code: Vec<u8> = monocyte.hex_decode(t) ?? return .None
+    .Some(move code)
+}
+
+/// True for `0x`/`0X` followed by exactly 40 hex digits (after trimming whitespace).
+pub fn bloodwork_is_address(s: str) -> bool {
+    let t: str = s.trim()
+    let b: [u8] = t
+    if b.len() != 42u64 {
+        return false
+    }
+    if !(b[0] == '0' && (b[1] == 'x' || b[1] == 'X')) {
+        return false
+    }
+    for i in 2..42u64 {
+        let c: u8 = b[i]
+        let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Word-wraps `text` to lines of at most `width` bytes (whitespace runs collapse; a word longer
+/// than `width` is hard-broken). Empty text yields an empty vector.
+pub fn bloodwork_wrap(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let w: u64 = if width == 0u64 { 1u64 } else { width }
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let line: str = ""
+    let line_len: u64 = 0u64
+    while i < n {
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\n' && bytes[i] != '\r' {
+            i += 1u64
+        }
+        let word: str = text[start..i]
+        let wlen: u64 = i - start
+        if line_len > 0u64 && line_len + 1u64 + wlen > w {
+            out.push(line.clone())
+            line = ""
+            line_len = 0u64
+        }
+        if line_len > 0u64 {
+            line.push(" ")
+            line.push(word)
+            line_len += 1u64 + wlen
+        } else {
+            let wpos: u64 = 0u64
+            let wrem: u64 = wlen
+            while wrem > 0u64 {
+                let take: u64 = if wrem <= w { wrem } else { w }
+                line.push(word[wpos..wpos + take])
+                line_len = take
+                wpos += take
+                wrem -= take
+                if wrem > 0u64 {
+                    out.push(line.clone())
+                    line = ""
+                    line_len = 0u64
+                }
+            }
+        }
+    }
+    if line_len > 0u64 {
+        out.push(line)
+    }
+    out
+}
+
+priv fn bw_push_wrapped(mut out: std.bytes.Bytes, text: str, indent: u64) {
+    let width: u64 = if BW_TEXT_WIDTH > indent { BW_TEXT_WIDTH - indent } else { 1u64 }
+    let lines: Vec<str> = bloodwork_wrap(text, width)
+    for i in 0..lines.len() {
+        let k: u64 = 0u64
+        while k < indent {
+            out.push_byte(' ')
+            k += 1u64
+        }
+        out.push_str(lines[i].clone())
+        out.push_byte('\n')
+    }
+}
+
+/// Renders the human-readable terminal report (no trailing newline):
+/// header line `BLOODWORK · <spec> · score S/100 · B bleed · W warn · I info`, the `summary`,
+/// findings grouped `BLEED` / `WARN` / `INFO` (`  [SEVERITY] id — title`, wrapped detail,
+/// `fix: …`, `evidence: …`), then the stats lines.
+pub fn bloodwork_render_text(rep: monocyte.BloodworkReport) -> str {
+    let (bleed, warn, info) = monocyte.bloodwork_count_findings(rep.findings.view_of())
+    let score: u64 = monocyte.bloodwork_score(bleed, warn, info)
+    let spec_label: str = bloodwork_spec_label(rep.spec)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("BLOODWORK · ${spec_label} · score ${score}/100 · ${bleed} bleed · ${warn} warn · ${info} info")
+    out.push_byte('\n')
+    out.push_str("summary: ")
+    out.push_str(rep.summary)
+    out.push_byte('\n')
+    if rep.findings.len() == 0u64 {
+        out.push_str("findings: none — clean bill of health")
+        out.push_byte('\n')
+    } else {
+        for gi in 0..3u64 {
+            let sev: monocyte.BloodworkSeverity = if gi == 0u64 {
+                monocyte.BloodworkSeverity.Bleed
+            } else if gi == 1u64 {
+                monocyte.BloodworkSeverity.Warn
+            } else {
+                monocyte.BloodworkSeverity.Info
+            }
+            let count: u64 = if gi == 0u64 { bleed } else if gi == 1u64 { warn } else { info }
+            if count > 0u64 {
+                let tag: str = bloodwork_severity_upper(sev)
+                out.push_str("${tag} (${count})")
+                out.push_byte('\n')
+                for fi in 0..rep.findings.len() {
+                    if rep.findings[fi].severity == sev {
+                        let fid: str = rep.findings[fi].id.clone()
+                        let ftitle: str = rep.findings[fi].title.clone()
+                        let fdetail: str = rep.findings[fi].detail.clone()
+                        let ffix: str = rep.findings[fi].fix.clone()
+                        let fev: str = rep.findings[fi].evidence.clone()
+                        bw_push_wrapped(mut out, "[${tag}] ${fid} — ${ftitle}", 2u64)
+                        bw_push_wrapped(mut out, fdetail, BW_FINDING_INDENT)
+                        bw_push_wrapped(mut out, "fix: ${ffix}", BW_FINDING_INDENT)
+                        bw_push_wrapped(mut out, "evidence: ${fev}", BW_FINDING_INDENT)
+                    }
+                }
+            }
+        }
+    }
+    out.push_str("stats: bytes=${rep.bytecode_len} metadata=${rep.metadata_len} opcodes=${rep.opcode_count} push0=${rep.push0_count} jumpdests=${rep.jumpdest_count} invalid_opcodes=${rep.invalid_opcode_count} truncated_push=${if rep.truncated_push { "true" } else { "false" }}")
+    out.push_byte('\n')
+    out.push_str("static storage: slots=${rep.static_slot_count} pages=${rep.static_pages} min_pages=${rep.static_min_pages} surplus_pages=${rep.static_surplus_pages} est_saving_gas=${rep.static_est_saving_gas}")
+    out.to_str() ?? ""
+}
+
+/// CLI exit code: `1` when the report has any Bleed finding or `replay_ok` is false, else `0`.
+pub fn bloodwork_exit_code(rep: monocyte.BloodworkReport, replay_ok: bool) -> u8 {
+    let (bleed, _warn, _info) = monocyte.bloodwork_count_findings(rep.findings.view_of())
+    if !replay_ok || bleed > 0u64 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+/// Emits a report: with `json_out` prints only `bloodwork_json(rep)` on stdout; otherwise prints
+/// optional context lines followed by the terminal report.
+priv fn bw_emit_report(rep: monocyte.BloodworkReport, json_out: bool, context_lines: [str]) needs { std.sys.Stdio } {
+    if json_out {
+        bw_write_line(monocyte.bloodwork_json(rep))
+        return
+    }
+    for i in 0..context_lines.len() {
+        bw_write_line(context_lines[i])
+    }
+    bw_write_line(bloodwork_render_text(rep))
+}
+
+/// Fetches deployed runtime bytecode via `eth_getCode` using the generic public JSON-RPC helper
+/// from cli/rpc.blood (`rpc_call` + `RpcContext`), with the same endpoint fallback as --tx.
+pub fn bloodwork_fetch_code(
+    address: str,
+    rpc_url: str,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RpcError } {
+    let ctx: RpcContext = RpcContext.new(rpc_url)
+    let params: str = "[\"${rpc_json_escape(address)}\",\"latest\"]"
+    let att: RpcAttempt = rpc_call(ctx, "eth_getCode", params)
+    if !att.ok {
+        fail RpcError { message: rpc_fail_message("eth_getCode", att) }
+    }
+    let hex: str = match att.result.as_str() {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    if hex == "" {
+        fail RpcError { message: "eth_getCode returned a non-string result via ${att.endpoint}" }
+    }
+    match bloodwork_decode_hex_arg(hex) {
+        .Some(bytes) => move bytes,
+        .None => fail RpcError { message: "eth_getCode returned invalid hex via ${att.endpoint}" },
+    }
+}
+
+// =============================================================================
+// Modes
+// =============================================================================
+
+priv fn bw_run_static(code: Vec<u8>, spec: monocyte.SpecId, json_out: bool) -> u8 needs { std.sys.Stdio } {
+    let rep: monocyte.BloodworkReport = monocyte.analyze_bytecode(spec, code.view_of())
+    let ctx: Vec<str> = Vec.new<str>()
+    bw_emit_report(rep, json_out, ctx.view_of())
+    bloodwork_exit_code(rep, true)
+}
+
+priv fn bw_run_address(
+    address: str,
+    rpc_url: str,
+    spec: monocyte.SpecId,
+    json_out: bool,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let code: Vec<u8> = bloodwork_fetch_code(address, rpc_url) catch {
+        RpcError { message } => {
+            std.sys.Stdio.eprintln("cyte: ${message}")
+            return 1u8
+        }
+    }
+    // An explicit empty bytecode sample is valid. An address lookup needs a deployed target.
+    if code.len() == 0u64 {
+        std.sys.Stdio.eprintln("cyte: No deployed code at ${address}")
+        return 1u8
+    }
+    let rep: monocyte.BloodworkReport = monocyte.analyze_bytecode(spec, code.view_of())
+    let ctx: Vec<str> = Vec.new<str>()
+    ctx.push("address: ${address}  code: ${code.len()} bytes  via eth_getCode")
+    bw_emit_report(rep, json_out, ctx.view_of())
+    bloodwork_exit_code(rep, true)
+}
+
+/// Result of `--tx` analysis: merged static + dynamic Bloodwork report plus the replay/match
+/// facts used for the text header and the exit code.
+pub struct BloodworkTxReport {
+    pub replay_spec: monocyte.SpecId
+    pub report: monocyte.BloodworkReport
+    pub hash: str
+    pub tx_type: u8
+    pub block_number: blood_u256.U256
+    pub to_hex: str
+    pub static_kind: str
+    pub target_code_bytes: u64
+    pub replayed_ok: bool
+    pub outcome_detail: str
+    pub tx_invalid: bool
+    pub status_match: bool
+    pub logs_match: bool
+    pub gas_used: u64
+    pub receipt_status_ok: bool
+    pub receipt_gas_used: u64
+    pub steps: u64
+    pub logs_replayed: u64
+    pub logs_expected: u64
+    pub prestate_accounts: u64
+    pub prestate_slots: u64
+}
+
+/// Pure `--tx` core (no network): static-scans the target's prestate code under `spec`, replays
+/// the tx under historical rules with opcode tracing (same copies as `cyte pages`/`cyte trace`), converts
+/// the traced page-packing advice into findings (`bloodwork_pages_findings`) and merges them
+/// into the static report (`bloodwork_with_findings`). Covered offline by
+/// cli/bloodwork_cmd_tests.blood (synthetic tx + USDC fixture).
+pub fn bloodwork_analyze_tx(spec: monocyte.SpecId, data: ReplayTxData) -> BloodworkTxReport {
+    let hash: str = data.hash.clone()
+    let tx_type: u8 = data.tx_type
+    let target_opt: Option<monocyte.Address> = data.tx.to
+    let block_number: blood_u256.U256 = data.block.number
+    let prestate_accounts: u64 = data.prestate_accounts
+    let prestate_slots: u64 = data.prestate_slots
+    let receipt_status_ok: bool = data.receipt_status_ok
+    let receipt_gas_used: u64 = data.receipt_gas_used
+
+    // --- replay copies (same as cyte pages/trace); the owned state copy also feeds the
+    //     prestate code lookup (copy_code takes a mutable WorldState) ---
+    let blk_copy: monocyte.BlockEnv = block_copy_block(data.block)
+    let st_copy: monocyte.WorldState = data.state.deep_copy()
+
+    // --- static scan source: target code from the prestateTracer snapshot ---
+    let target_code: Vec<u8> = Vec.new<u8>()
+    let target_hex: str = "(create)"
+    let static_kind: str = "create"
+    if target_opt is .Some(taddr) {
+        target_hex = taddr.to_hex()
+        static_kind = "contract"
+        if st_copy.is_delegated_account(taddr) {
+            match st_copy.delegated_target_of(taddr) {
+                .Some(delegate) => {
+                    target_code = st_copy.copy_code(delegate)
+                    static_kind = "delegate"
+                }
+                .None => {
+                    target_code = st_copy.copy_code(taddr)
+                }
+            }
+        } else {
+            target_code = st_copy.copy_code(taddr)
+            if target_code.len() == 0u64 {
+                static_kind = "eoa"
+            }
+        }
+    }
+    let static_rep: monocyte.BloodworkReport = monocyte.analyze_bytecode(spec, target_code.view_of())
+    let target_code_bytes: u64 = target_code.len()
+
+    // Keep the static scan target independent of the historical replay.
+    let replay_spec: monocyte.SpecId = replay_spec_for_header(data.block.timestamp)
+    let evm: monocyte.Evm = monocyte.Evm.with_env(replay_spec, move blk_copy, move st_copy)
+    evm.trace_enabled = true
+    let res: monocyte.ExecutionResult = evm.transact(block_copy_tx(data.tx))
+
+    // --- dynamic findings from the trace's page-packing advice ---
+    let advice: Vec<monocyte.ContractAdvice> = monocyte.advise_pages_from_result(replay_spec, res)
+    let dyn_findings: Vec<monocyte.BloodworkFinding> = monocyte.bloodwork_pages_findings(advice.view_of())
+    let merged: monocyte.BloodworkReport = monocyte.bloodwork_with_findings(static_rep, dyn_findings.view_of())
+
+    let replayed_ok: bool = false
+    let outcome_detail: str = ""
+    match res.outcome {
+        .Success { reason, output: _out } => {
+            replayed_ok = true
+            outcome_detail = "SUCCESS (${std.text.show(reason)})"
+        }
+        .Revert { output: _out } => {
+            outcome_detail = "REVERT"
+        }
+        .Halt { reason } => {
+            outcome_detail = "HALT (${std.text.show(reason)})"
+        }
+    }
+    let tx_invalid: bool = res.tx_invalid
+    let status_match: bool = replayed_ok == receipt_status_ok && !tx_invalid
+    let logs_match: bool = logs_equal(res.logs, data.receipt_logs)
+    BloodworkTxReport {
+        replay_spec,
+        report: merged,
+        hash,
+        tx_type,
+        block_number,
+        to_hex: target_hex,
+        static_kind,
+        target_code_bytes,
+        replayed_ok,
+        outcome_detail,
+        tx_invalid,
+        status_match,
+        logs_match,
+        gas_used: res.gas_used,
+        receipt_status_ok,
+        receipt_gas_used,
+        steps: res.trace.len(),
+        logs_replayed: res.logs.len(),
+        logs_expected: data.receipt_logs.len(),
+        prestate_accounts,
+        prestate_slots,
+    }
+}
+
+/// Context lines for the `--tx` terminal report (no trailing newlines).
+pub fn bloodwork_tx_context_lines(tr: BloodworkTxReport, spec: monocyte.SpecId) -> Vec<str> {
+    let ctx: Vec<str> = Vec.new<str>()
+    let block_num: u64 = monocyte.u256_to_u64_opt(tr.block_number) ?? 0u64
+    let replay_ok: bool = tr.status_match && tr.logs_match
+    let receipt_str: str = if tr.receipt_status_ok { "1 (ok)" } else { "0 (failed)" }
+    ctx.push("tx: ${tr.hash}  type: ${tr.tx_type}  block: ${block_num} (${tr.block_number.to_hex()})  to: ${tr.to_hex}")
+    ctx.push("replay: ${tr.outcome_detail}  spec=${audit_spec_name(tr.replay_spec)}  gas_used=${tr.gas_used}  receipt_gas_used=${tr.receipt_gas_used}  steps=${tr.steps}  prestate=${tr.prestate_accounts} accounts/${tr.prestate_slots} slots  |  static scan: ${tr.static_kind} (${tr.target_code_bytes} bytes, ${bloodwork_spec_label(spec)})")
+    if tr.static_kind == "create" {
+        ctx.push("note: create transaction — runtime code is not in the prestate; static scan skipped, dynamic trace findings only")
+    } else if tr.static_kind == "delegate" {
+        ctx.push("note: target ${tr.to_hex} is an EIP-7702 delegated account; static scan covers the delegate's code")
+    } else if tr.static_kind == "eoa" {
+        ctx.push("note: target ${tr.to_hex} has no code in the prestate (EOA or precompile)")
+    }
+    if tr.status_match {
+        ctx.push("match: status=OK (replayed ${tr.outcome_detail} vs receipt ${receipt_str})  logs=${if tr.logs_match { "OK" } else { "MISMATCH" }} (expected=${tr.logs_expected} replayed=${tr.logs_replayed})")
+    } else {
+        ctx.push("match: status=MISMATCH (replayed ${tr.outcome_detail}${if tr.tx_invalid { ", tx_invalid" } else { "" }} vs receipt ${receipt_str})  logs=${if tr.logs_match { "OK" } else { "MISMATCH" }} (expected=${tr.logs_expected} replayed=${tr.logs_replayed})")
+    }
+    if !replay_ok {
+        ctx.push("note: replay did not match the on-chain receipt; report still shown, exit code forced to 1")
+    }
+    ctx
+}
+
+priv fn bw_run_tx(
+    tx_hash: str,
+    rpc_url: str,
+    spec: monocyte.SpecId,
+    json_out: bool,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let data: ReplayTxData = fetch_tx_replay_checked(tx_hash, rpc_url) catch {
+        RpcError { message } => {
+            std.sys.Stdio.eprintln("cyte: ${message}")
+            return 1u8
+        }
+    }
+    let tr: BloodworkTxReport = bloodwork_analyze_tx(spec, data)
+    let replay_ok: bool = tr.status_match && tr.logs_match
+    if json_out {
+        let meta: str = "{\"replay_spec\":\"${audit_spec_name(tr.replay_spec)}\",\"replay_match\":${block_json_bool(replay_ok)},\"gas_used\":${tr.gas_used},\"receipt_gas_used\":${tr.receipt_gas_used}}"
+        bw_write_line(serve_bloodwork_with_meta(monocyte.bloodwork_json(tr.report), meta))
+        if !replay_ok {
+            std.sys.Stdio.eprintln("cyte: replay did not match the on-chain receipt (status=${if tr.status_match { "OK" } else { "MISMATCH" }}, logs=${if tr.logs_match { "OK" } else { "MISMATCH" }}); exit 1")
+        }
+        return bloodwork_exit_code(tr.report, replay_ok)
+    }
+    let ctx: Vec<str> = bloodwork_tx_context_lines(tr, spec)
+    bw_emit_report(tr.report, false, ctx.view_of())
+    bloodwork_exit_code(tr.report, replay_ok)
+}
+
+// =============================================================================
+// Entry point
+// =============================================================================
+
+pub fn cmd_bloodwork(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let code_arg: str = ""
+    let has_code_arg: bool = false
+    let tx_hash: str = ""
+    let has_tx: bool = false
+    let address: str = ""
+    let has_address: bool = false
+    let rpc_url: str = ""
+    let json_out: bool = false
+    let spec: monocyte.SpecId = monocyte.SpecId.MonadTen
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--rpc" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --rpc")
+                return 2u8
+            }
+            rpc_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--json" {
+            json_out = true
+            i += 1u64
+        } else if arg == "--spec" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --spec")
+                return 2u8
+            }
+            match bloodwork_parse_spec(args[i + 1u64].clone()) {
+                .Some(s) => {
+                    spec = s
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("cyte: invalid --spec '${args[i + 1u64]}' (expected monad|cancun|constantinople|frontier)")
+                    bw_usage()
+                    return 2u8
+                }
+            }
+            i += 2u64
+        } else if arg == "--tx" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --tx")
+                return 2u8
+            }
+            tx_hash = args[i + 1u64].clone()
+            has_tx = true
+            i += 2u64
+        } else if arg == "--address" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --address")
+                return 2u8
+            }
+            address = args[i + 1u64].clone()
+            has_address = true
+            i += 2u64
+        } else if arg == "--help" || arg == "-h" {
+            bw_usage()
+            return 0u8
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("cyte: unknown flag '${arg}'")
+            bw_usage()
+            return 2u8
+        } else if !has_code_arg {
+            code_arg = arg.clone()
+            has_code_arg = true
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("cyte: unexpected argument '${arg}'")
+            bw_usage()
+            return 2u8
+        }
+    }
+
+    let modes: u64 = 0u64
+    if has_code_arg {
+        modes += 1u64
+    }
+    if has_tx {
+        modes += 1u64
+    }
+    if has_address {
+        modes += 1u64
+    }
+    if modes == 0u64 {
+        bw_usage()
+        return 2u8
+    }
+    if modes > 1u64 {
+        std.sys.Stdio.eprintln("cyte: specify only one of <hex-bytecode | @file>, --tx or --address")
+        bw_usage()
+        return 2u8
+    }
+
+    if has_tx {
+        return bw_run_tx(tx_hash, rpc_url, spec, json_out)
+    }
+    if has_address {
+        if !bloodwork_is_address(address) {
+            std.sys.Stdio.eprintln("cyte: invalid --address '${address}' (expected 0x followed by 40 hex digits)")
+            bw_usage()
+            return 2u8
+        }
+        return bw_run_address(address, rpc_url, spec, json_out)
+    }
+
+    if code_arg.starts_with("@") {
+        let n: u64 = code_arg.len()
+        let path: str = code_arg[1u64..n].clone()
+        let raw: str = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("cyte: cannot read bytecode file '${path}'")
+                return 2u8
+            }
+        }
+        match bloodwork_decode_hex_arg(raw) {
+            .Some(code) => {
+                return bw_run_static(code, spec, json_out)
+            }
+            .None => {
+                std.sys.Stdio.eprintln("cyte: invalid hex bytecode in '${path}'")
+                return 2u8
+            }
+        }
+    }
+    match bloodwork_decode_hex_arg(code_arg) {
+        .Some(code) => {
+            bw_run_static(code, spec, json_out)
+        }
+        .None => {
+            std.sys.Stdio.eprintln("cyte: invalid hex bytecode (expected even-length hex, with or without 0x)")
+            return 2u8
+        }
+    }
+}

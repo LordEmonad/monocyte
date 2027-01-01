@@ -1,0 +1,1203 @@
+namespace monocyte
+
+// =============================================================================
+// Monocyte — Bloodwork: static Monad-compatibility scanner + report model
+//
+// Monocyte is the cell; Bloodwork is its blood test / analysis. Severities:
+// BLEED > WARN > INFO.
+//
+// Scans EVM bytecode for places where Ethereum habits silently bleed gas or
+// break on Monad (`MONAD_TEN` / MIP-8). Pure disassembly (PUSH1..PUSH32
+// immediates skipped, trailing Solidity CBOR metadata trimmed heuristically)
+// plus a tiny straight-line abstract stack; no execution, no network, no
+// floats, `caps: []`.
+//
+// Every rule is grounded in research/monad-evm-rules.md (MONAD_TEN rule sheet),
+// research/monad-docs/developer-essentials__differences.md and
+// research/rpc-capabilities.md. The full rule table, JSON schema and caveats
+// live in research/bloodwork.md.
+//
+// Later wiring: CLI `cyte bloodwork`, `cyte serve` `/api/bloodwork` + dashboard
+// BLOODWORK tab, wasm export `monad_bloodwork_json`.
+//
+// Score: `max(0, 100 - 15*bleed - 5*warn - 1*info)` (see `bloodwork_score`).
+// =============================================================================
+
+/// Schema version emitted by `bloodwork_json`.
+pub const BLOODWORK_SCHEMA: u64 = 1
+
+/// CALL/CALLCODE constant gas at or below this value is flagged as a "tiny gas" call
+/// (covers Solidity `.transfer()`/`.send()`'s `PUSH2 0x08FC` = 2,300 stipend and 0-gas calls).
+pub const BLOODWORK_TINY_CALL_GAS: u64 = 10_000
+
+/// Lookahead window (instructions after `NUMBER`) searched for arithmetic/comparison opcodes;
+/// only PUSH/DUP/SWAP may sit between `NUMBER` and the arithmetic opcode.
+pub const BLOODWORK_NUMBER_WINDOW: u64 = 8
+
+/// Severity of a Bloodwork finding, worst first: `Bleed` > `Warn` > `Info`.
+@derive(Copy, Eq, Hash, Show)
+pub enum BloodworkSeverity {
+    /// Silent gas bleed or a path that reverts/breaks on Monad.
+    Bleed,
+    /// Likely Monad hazard or portability caveat; review.
+    Warn,
+    /// Context / portability note, not a defect.
+    Info,
+}
+
+/// Sort rank: `Bleed` = 0, `Warn` = 1, `Info` = 2.
+pub fn BloodworkSeverity.rank(s: BloodworkSeverity) -> u64 {
+    match s {
+        .Bleed => 0u64
+        .Warn => 1u64
+        .Info => 2u64
+    }
+}
+
+/// JSON / display label: `"bleed"`, `"warn"`, `"info"`.
+pub fn BloodworkSeverity.label(s: BloodworkSeverity) -> str {
+    match s {
+        .Bleed => "bleed"
+        .Warn => "warn"
+        .Info => "info"
+    }
+}
+
+/// Score penalty per finding: `Bleed` 15, `Warn` 5, `Info` 1.
+pub fn BloodworkSeverity.penalty(s: BloodworkSeverity) -> u64 {
+    match s {
+        .Bleed => 15u64
+        .Warn => 5u64
+        .Info => 1u64
+    }
+}
+
+/// One Bloodwork finding. `evidence` is a bounded string (bytecode pc, opcodes, counts).
+///
+/// Heuristic detections say so in `detail`; `fix` is the concrete remediation.
+@derive(Eq, Show)
+pub struct BloodworkFinding {
+    pub id: str
+    pub severity: BloodworkSeverity
+    pub title: str
+    pub detail: str
+    pub fix: str
+    pub evidence: str
+}
+
+/// Result of the static bytecode scan (`analyze_bytecode`) plus the stats that later
+/// consumers (CLI `cyte bloodwork`, `/api/bloodwork`, wasm `monad_bloodwork_json`,
+/// dashboard BLOODWORK tab) report.
+///
+/// `findings` is sorted by severity (`Bleed` → `Warn` → `Info`), then `id` ascending.
+/// One finding per rule id (counts and first pcs are folded into `evidence`).
+@derive(Eq, Show)
+pub struct BloodworkReport {
+    /// Target revision the bytecode was analyzed for (`MonadTen` = Monad mainnet `MONAD_TEN`).
+    pub spec: SpecId
+    /// Sorted findings: severity rank ascending, then `id` ascending.
+    pub findings: Vec<BloodworkFinding>
+    pub bleed_count: u64
+    pub warn_count: u64
+    pub info_count: u64
+    /// Readiness score `0..=100`: `max(0, 100 - 15*bleed - 5*warn - 1*info)`.
+    pub score: u64
+    /// One-line summary: `"<b> bleed, <w> warn, <i> info; score <s>/100 (<spec label>)"`.
+    pub summary: str
+    /// Full bytecode length in bytes (including trimmed trailing metadata).
+    pub bytecode_len: u64
+    /// Trailing Solidity-style CBOR metadata bytes excluded from the instruction stream (heuristic).
+    pub metadata_len: u64
+    /// Instructions decoded (PUSH1..PUSH32 immediates skipped).
+    pub opcode_count: u64
+    /// `PUSH0` (0x5F) instructions.
+    pub push0_count: u64
+    /// `JUMPDEST` (0x5B) instructions (not counting 0x5B inside PUSH data).
+    pub jumpdest_count: u64
+    /// Distinct constant-storage slots fed to SLOAD/SSTORE (top-of-stack constant).
+    pub static_slot_count: u64
+    /// Distinct MIP-8 pages (`slot >> 7`) among `static_slot_count`.
+    pub static_pages: u64
+    /// `ceil(static_slot_count / 128)` — minimum pages needed for those slots.
+    pub static_min_pages: u64
+    /// `max(0, static_pages - static_min_pages)` — avoidable cold page loads (upper bound).
+    pub static_surplus_pages: u64
+    /// Upper-bound gas saving if those slots shared `static_min_pages` pages:
+    /// `static_surplus_pages * 8,100` (`MONAD_GAS_PAGE_LOAD`).
+    pub static_est_saving_gas: u64
+    /// Instructions whose opcode is not valid on `spec` (includes CLZ on non-Monad specs).
+    pub invalid_opcode_count: u64
+    /// `true` when the executable stream ended inside a PUSH1..PUSH32 immediate (missing bytes are zero).
+    pub truncated_push: bool
+}
+
+// =============================================================================
+// Small private types
+// =============================================================================
+
+/// `U256` map key wrapper (slots and pages).
+@derive(Copy, Eq, Hash)
+priv struct U256Key {
+    value: blood_u256.U256
+}
+
+/// Decoded instruction (disassembly always skips PUSH1..PUSH32 immediate bytes).
+@derive(Copy, Eq)
+priv struct Ins {
+    pc: u64
+    op: u8
+    /// 1..=32 for PUSH1..PUSH32, else 0 (`PUSH0` has `imm_len == 0`).
+    imm_len: u8
+    /// Immediate bytes actually present before the end of the code region (truncated PUSH safe).
+    avail: u8
+}
+
+/// Abstract stack value: a known constant or anything else.
+@derive(Copy, Eq)
+priv enum StackVal {
+    Const(blood_u256.U256),
+    Unknown,
+}
+
+/// Stack effect of an opcode for the linear abstract stack.
+@derive(Copy, Eq)
+priv struct StackEffect {
+    pops: u64
+    pushes: u64
+    resets: bool
+    known: bool
+}
+
+/// First arithmetic/comparison opcode following a `NUMBER`.
+@derive(Copy, Eq)
+priv struct ArithHit {
+    pc: u64
+    op: u8
+}
+
+// =============================================================================
+// Formatting helpers
+// =============================================================================
+
+priv fn bw_spec_label(spec: SpecId) -> str {
+    match spec {
+        .MonadTen => "monad"
+        .MonadNine => "monad-nine"
+        .MonadEight => "monad-eight"
+        .Cancun => "cancun"
+        .Constantinople => "constantinople"
+        .Frontier => "frontier"
+    }
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let arr: [u8; 1] = [b]
+    hex_encode_prefixed(arr)
+}
+
+/// Appends `s` as a JSON string literal (quoted, control characters escaped).
+priv fn bw_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    b.push_byte('"')
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c == '"' {
+            b.push_byte('\\')
+            b.push_byte('"')
+        } else if c == '\\' {
+            b.push_byte('\\')
+            b.push_byte('\\')
+        } else if c == '\n' {
+            b.push_byte('\\')
+            b.push_byte('n')
+        } else if c == '\r' {
+            b.push_byte('\\')
+            b.push_byte('r')
+        } else if c == '\t' {
+            b.push_byte('\\')
+            b.push_byte('t')
+        } else if c < 0x20u8 {
+            b.push_str("\\u00")
+            b.push_byte(hex_nibble(c >> 4u8))
+            b.push_byte(hex_nibble(c & 0x0Fu8))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 {
+        '0' + v
+    } else {
+        'a' + (v - 10u8)
+    }
+}
+
+/// Appends `"<label> x<count> at pc <first up to 4 pcs>"` for opcode `op`.
+priv fn push_op_hits(mut b: std.bytes.Bytes, label: str, counts: [u64], first: [u64], op: u8) {
+    let oi: u64 = op.to_u64()
+    let n: u64 = counts[oi]
+    b.push_str(label)
+    b.push_str(" x")
+    b.push_u64(n)
+    if n > 0u64 {
+        b.push_str(" at pc ")
+        let limit: u64 = if n < 4u64 { n } else { 4u64 }
+        for i in 0..limit {
+            if i > 0u64 {
+                b.push_byte(',')
+            }
+            b.push_u64(first[oi * 4u64 + i])
+        }
+        if n > 4u64 {
+            b.push_str(",...")
+        }
+    }
+}
+
+priv fn op_hits_str(label: str, counts: [u64], first: [u64], op: u8) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_op_hits(mut b, label, counts, first, op)
+    b.to_str() ?? ""
+}
+
+priv fn op_hits_pair(l1: str, o1: u8, l2: str, o2: u8, counts: [u64], first: [u64]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    push_op_hits(mut b, l1, counts, first, o1)
+    b.push_str("; ")
+    push_op_hits(mut b, l2, counts, first, o2)
+    b.to_str() ?? ""
+}
+
+priv fn op_hits_triple(
+    l1: str,
+    o1: u8,
+    l2: str,
+    o2: u8,
+    l3: str,
+    o3: u8,
+    counts: [u64],
+    first: [u64],
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    push_op_hits(mut b, l1, counts, first, o1)
+    b.push_str("; ")
+    push_op_hits(mut b, l2, counts, first, o2)
+    b.push_str("; ")
+    push_op_hits(mut b, l3, counts, first, o3)
+    b.to_str() ?? ""
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    for i in 0..items.len() {
+        if i > 0u64 {
+            b.push_str(sep)
+        }
+        b.push_str(items[i])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn invalid_item_ev(op: u8, pc: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str(hex_byte(op))
+    b.push_str(" at pc ")
+    b.push_u64(pc)
+    b.to_str() ?? ""
+}
+
+priv fn tiny_call_ev(op: u8, pc: u64, gas: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    if op == 0xF1u8 {
+        b.push_str("CALL")
+    } else {
+        b.push_str("CALLCODE")
+    }
+    b.push_str(" pc=")
+    b.push_u64(pc)
+    b.push_str(" gas=")
+    b.push_u64(gas)
+    b.to_str() ?? ""
+}
+
+/// Mnemonic for the opcodes Bloodwork names in evidence (other opcodes render as `0xNN`).
+priv fn bw_op_name(op: u8) -> str {
+    if op == 0x01u8 { return "ADD" }
+    if op == 0x02u8 { return "MUL" }
+    if op == 0x03u8 { return "SUB" }
+    if op == 0x04u8 { return "DIV" }
+    if op == 0x05u8 { return "SDIV" }
+    if op == 0x06u8 { return "MOD" }
+    if op == 0x07u8 { return "SMOD" }
+    if op == 0x08u8 { return "ADDMOD" }
+    if op == 0x09u8 { return "MULMOD" }
+    if op == 0x0Au8 { return "EXP" }
+    if op == 0x0Bu8 { return "SIGNEXTEND" }
+    if op == 0x10u8 { return "LT" }
+    if op == 0x11u8 { return "GT" }
+    if op == 0x12u8 { return "SLT" }
+    if op == 0x13u8 { return "SGT" }
+    if op == 0x14u8 { return "EQ" }
+    if op == 0x15u8 { return "ISZERO" }
+    if op == 0x1Eu8 { return "CLZ" }
+    if op == 0x32u8 { return "ORIGIN" }
+    if op == 0x3Au8 { return "GASPRICE" }
+    if op == 0x3Bu8 { return "EXTCODESIZE" }
+    if op == 0x3Fu8 { return "EXTCODEHASH" }
+    if op == 0x40u8 { return "BLOCKHASH" }
+    if op == 0x41u8 { return "COINBASE" }
+    if op == 0x43u8 { return "NUMBER" }
+    if op == 0x44u8 { return "PREVRANDAO" }
+    if op == 0x48u8 { return "BASEFEE" }
+    if op == 0x49u8 { return "BLOBHASH" }
+    if op == 0x4Au8 { return "BLOBBASEFEE" }
+    if op == 0x54u8 { return "SLOAD" }
+    if op == 0x55u8 { return "SSTORE" }
+    if op == 0x5Au8 { return "GAS" }
+    if op == 0xF0u8 { return "CREATE" }
+    if op == 0xF1u8 { return "CALL" }
+    if op == 0xF2u8 { return "CALLCODE" }
+    if op == 0xF5u8 { return "CREATE2" }
+    if op == 0xFFu8 { return "SELFDESTRUCT" }
+    hex_byte(op)
+}
+
+// =============================================================================
+// Disassembly helpers
+// =============================================================================
+
+/// Heuristic trailing Solidity/Vyper CBOR metadata trim: `<cbor map 0xa1..0xa7> ... <2-byte BE len>`.
+/// Returns `len + 2` when the tail looks like metadata, else 0.
+priv fn detect_metadata_len(code: [u8]) -> u64 {
+    let n: u64 = code.len()
+    if n < 4u64 {
+        return 0u64
+    }
+    let declared: u64 = (code[n - 2u64].to_u64() << 8u64) | code[n - 1u64].to_u64()
+    if declared < 1u64 || declared + 2u64 >= n {
+        return 0u64
+    }
+    let start: u64 = n - 2u64 - declared
+    let head: u8 = code[start]
+    if head >= 0xA1u8 && head <= 0xA7u8 {
+        return declared + 2u64
+    }
+    0u64
+}
+
+/// PUSH immediate value as a right-aligned big-endian `U256`. Missing bytes (truncated PUSH,
+/// or `avail == 0` for `PUSH0`) read as zero, matching EVM semantics.
+priv fn push_const(code: [u8], imm_start: u64, imm_len: u64, avail: u64) -> blood_u256.U256 {
+    let bytes: [u8; 32] = [0u8; 32]
+    let base: u64 = 32u64 - imm_len
+    let i: u64 = 0
+    while i < avail {
+        bytes[base + i] = code[imm_start + i]
+        i += 1u64
+    }
+    blood_u256.U256.from_be_bytes(bytes) ?? blood_u256.ZERO
+}
+
+/// True when `op` is an opcode byte valid on `spec` (`MONAD_TEN` = Fusaka-era: CLZ active;
+/// Amsterdam 0xe6-0xe8 and MIP-7 0xae are not active).
+priv fn is_valid_opcode(spec: SpecId, op: u8) -> bool {
+    let valid: bool = op <= 0x0Bu8
+        || (op >= 0x10u8 && op <= 0x1Eu8)
+        || op == 0x20u8
+        || (op >= 0x30u8 && op <= 0x4Au8)
+        || (op >= 0x50u8 && op <= 0x9Fu8)
+        || (op >= 0xA0u8 && op <= 0xA4u8)
+        || (op >= 0xF0u8 && op <= 0xF5u8)
+        || op == 0xFAu8
+        || op == 0xFDu8
+        || op == 0xFEu8
+        || op == 0xFFu8
+    if !valid {
+        return false
+    }
+    if op == 0x1Eu8 && !spec.has_monad() {
+        return false
+    }
+    true
+}
+
+priv fn is_arith_op(op: u8) -> bool {
+    (op >= 0x01u8 && op <= 0x0Au8) || (op >= 0x10u8 && op <= 0x14u8)
+}
+
+/// First arithmetic/comparison opcode after `ins[num_idx]` (a NUMBER), allowing only
+/// PUSH0..PUSH32 / DUP / SWAP in between, within `BLOODWORK_NUMBER_WINDOW` instructions.
+priv fn number_arith_near(ins: [Ins], num_idx: u64) -> Option<ArithHit> {
+    let j: u64 = num_idx + 1u64
+    let last: u64 = num_idx + BLOODWORK_NUMBER_WINDOW
+    while j < ins.len() && j <= last {
+        let op: u8 = ins[j].op
+        if is_arith_op(op) {
+            return .Some(ArithHit { pc: ins[j].pc, op })
+        }
+        let neutral: bool = op == 0x5Fu8 || (op >= 0x60u8 && op <= 0x7Fu8) || (op >= 0x80u8 && op <= 0x9Fu8)
+        if !neutral {
+            return .None
+        }
+        j += 1u64
+    }
+    .None
+}
+
+// =============================================================================
+// Tiny abstract stack (straight-line; cleared at jumps/JUMPDEST/invalid opcodes)
+// =============================================================================
+
+@inline
+priv fn u256_le_u64(v: blood_u256.U256, max: u64) -> bool {
+    if (v.w1 | v.w2 | v.w3) != 0u64 {
+        return false
+    }
+    v.w0 <= max
+}
+
+priv fn se(pops: u64, pushes: u64) -> StackEffect {
+    StackEffect { pops, pushes, resets: false, known: true }
+}
+
+priv fn se_reset(pops: u64, pushes: u64) -> StackEffect {
+    StackEffect { pops, pushes, resets: true, known: true }
+}
+
+/// Pops/pushes/reset for non-PUSH/DUP/SWAP opcodes. Unknown opcodes are `known: false`.
+priv fn stack_effect(op: u8) -> StackEffect {
+    if op == 0x00u8 { return se_reset(0u64, 0u64) }
+    if op >= 0x01u8 && op <= 0x07u8 { return se(2u64, 1u64) }
+    if op == 0x08u8 || op == 0x09u8 { return se(3u64, 1u64) }
+    if op == 0x0Au8 || op == 0x0Bu8 { return se(2u64, 1u64) }
+    if op >= 0x10u8 && op <= 0x14u8 { return se(2u64, 1u64) }
+    if op == 0x15u8 { return se(1u64, 1u64) }
+    if op >= 0x16u8 && op <= 0x18u8 { return se(2u64, 1u64) }
+    if op == 0x19u8 { return se(1u64, 1u64) }
+    if op >= 0x1Au8 && op <= 0x1Du8 { return se(2u64, 1u64) }
+    if op == 0x1Eu8 { return se(1u64, 1u64) }
+    if op == 0x20u8 { return se(2u64, 1u64) }
+    if op == 0x30u8 { return se(0u64, 1u64) }
+    if op == 0x31u8 { return se(1u64, 1u64) }
+    if op >= 0x32u8 && op <= 0x34u8 { return se(0u64, 1u64) }
+    if op == 0x35u8 { return se(1u64, 1u64) }
+    if op == 0x36u8 { return se(0u64, 1u64) }
+    if op == 0x37u8 { return se(3u64, 0u64) }
+    if op == 0x38u8 { return se(0u64, 1u64) }
+    if op == 0x39u8 { return se(3u64, 0u64) }
+    if op == 0x3Au8 { return se(0u64, 1u64) }
+    if op == 0x3Bu8 { return se(1u64, 1u64) }
+    if op == 0x3Cu8 { return se(4u64, 0u64) }
+    if op == 0x3Du8 { return se(0u64, 1u64) }
+    if op == 0x3Eu8 { return se(3u64, 0u64) }
+    if op == 0x3Fu8 { return se(1u64, 1u64) }
+    if op == 0x40u8 { return se(1u64, 1u64) }
+    if op >= 0x41u8 && op <= 0x48u8 { return se(0u64, 1u64) }
+    if op == 0x49u8 { return se(1u64, 1u64) }
+    if op == 0x4Au8 { return se(0u64, 1u64) }
+    if op == 0x50u8 { return se(1u64, 0u64) }
+    if op == 0x51u8 { return se(1u64, 1u64) }
+    if op == 0x52u8 || op == 0x53u8 { return se(2u64, 0u64) }
+    if op == 0x54u8 { return se(1u64, 1u64) }
+    if op == 0x55u8 { return se(2u64, 0u64) }
+    if op == 0x56u8 { return se_reset(1u64, 0u64) }
+    if op == 0x57u8 { return se_reset(2u64, 0u64) }
+    if op == 0x58u8 || op == 0x59u8 || op == 0x5Au8 { return se(0u64, 1u64) }
+    if op == 0x5Bu8 { return se_reset(0u64, 0u64) }
+    if op == 0x5Cu8 { return se(1u64, 1u64) }
+    if op == 0x5Du8 { return se(2u64, 0u64) }
+    if op == 0x5Eu8 { return se(3u64, 0u64) }
+    if op >= 0xA0u8 && op <= 0xA4u8 { return se((op - 0xA0u8).to_u64() + 2u64, 0u64) }
+    if op == 0xF0u8 { return se(3u64, 1u64) }
+    if op == 0xF1u8 || op == 0xF2u8 { return se(7u64, 1u64) }
+    if op == 0xF3u8 { return se_reset(2u64, 0u64) }
+    if op == 0xF4u8 { return se(6u64, 1u64) }
+    if op == 0xF5u8 { return se(4u64, 1u64) }
+    if op == 0xFAu8 { return se(6u64, 1u64) }
+    if op == 0xFDu8 { return se_reset(2u64, 0u64) }
+    if op == 0xFEu8 { return se_reset(0u64, 0u64) }
+    if op == 0xFFu8 { return se_reset(1u64, 0u64) }
+    StackEffect { pops: 0u64, pushes: 0u64, resets: true, known: false }
+}
+
+priv fn stack_apply(mut stack: Vec<StackVal>, op: u8, pushed: StackVal) {
+    if op == 0x5Fu8 || (op >= 0x60u8 && op <= 0x7Fu8) {
+        if stack.len() >= 1024u64 {
+            stack.clear()
+            return
+        }
+        stack.push(pushed)
+        return
+    }
+    if op >= 0x80u8 && op <= 0x8Fu8 {
+        let n: u64 = (op - 0x7Fu8).to_u64()
+        if stack.len() < n || stack.len() >= 1024u64 {
+            stack.clear()
+            return
+        }
+        let v: StackVal = stack[stack.len() - n]
+        stack.push(v)
+        return
+    }
+    if op >= 0x90u8 && op <= 0x9Fu8 {
+        let n: u64 = (op - 0x8Fu8).to_u64()
+        if stack.len() < n + 1u64 {
+            stack.clear()
+            return
+        }
+        let ti: u64 = stack.len() - 1u64
+        let oi: u64 = ti - n
+        let tmp: StackVal = stack[ti]
+        stack[ti] = stack[oi]
+        stack[oi] = tmp
+        return
+    }
+    let eff: StackEffect = stack_effect(op)
+    if !eff.known {
+        stack.clear()
+        return
+    }
+    if stack.len() < eff.pops {
+        stack.clear()
+        return
+    }
+    let keep: u64 = stack.len() - eff.pops
+    stack.truncate(keep)
+    let k: u64 = 0
+    while k < eff.pushes {
+        stack.push(StackVal.Unknown)
+        k += 1u64
+    }
+    if eff.resets {
+        stack.clear()
+    }
+}
+
+/// Inserts `x` into an ascending `U256` vector (small N).
+priv fn insert_sorted_u256(mut v: Vec<blood_u256.U256>, x: blood_u256.U256) {
+    let n: u64 = v.len()
+    let pos: u64 = 0
+    while pos < n && !blood_u256.lt(x, v[pos]) {
+        pos += 1u64
+    }
+    v.push(x)
+    let j: u64 = v.len() - 1u64
+    while j > pos {
+        v[j] = v[j - 1u64]
+        j -= 1u64
+    }
+    v[pos] = x
+}
+
+// =============================================================================
+// Finding ordering, counts, score, summary
+// =============================================================================
+
+priv fn str_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i += 1u64
+    }
+    ab.len() < bb.len()
+}
+
+/// Finding order: severity rank ascending (`Bleed` first), then `id` ascending.
+priv fn finding_before(a: BloodworkFinding, b: BloodworkFinding) -> bool {
+    let ra: u64 = a.severity.rank()
+    let rb: u64 = b.severity.rank()
+    if ra != rb {
+        return ra < rb
+    }
+    str_less(a.id, b.id)
+}
+
+/// In-place insertion into a sorted finding vector (small N).
+priv fn insert_sorted_finding(mut v: Vec<BloodworkFinding>, f: BloodworkFinding) {
+    let n: u64 = v.len()
+    let pos: u64 = 0
+    while pos < n && !finding_before(f, v[pos]) {
+        pos += 1u64
+    }
+    v.push(f.clone())
+    let j: u64 = v.len() - 1u64
+    while j > pos {
+        v[j] = v[j - 1u64].clone()
+        j -= 1u64
+    }
+    v[pos] = f.clone()
+}
+
+/// Returns `findings` sorted by severity (`Bleed` → `Warn` → `Info`), then `id` ascending.
+pub fn bloodwork_sorted_findings(findings: [BloodworkFinding]) -> Vec<BloodworkFinding> {
+    let out: Vec<BloodworkFinding> = Vec.with_capacity<BloodworkFinding>(findings.len())
+    for i in 0..findings.len() {
+        insert_sorted_finding(mut out, findings[i].clone())
+    }
+    out
+}
+
+/// Counts `(bleed, warn, info)` across `findings`.
+pub fn bloodwork_count_findings(findings: [BloodworkFinding]) -> (u64, u64, u64) {
+    let bleed: u64 = 0
+    let warn: u64 = 0
+    let info: u64 = 0
+    for i in 0..findings.len() {
+        let sev: BloodworkSeverity = findings[i].severity
+        if sev == BloodworkSeverity.Bleed {
+            bleed += 1u64
+        } else if sev == BloodworkSeverity.Warn {
+            warn += 1u64
+        } else {
+            info += 1u64
+        }
+    }
+    (bleed, warn, info)
+}
+
+/// Readiness score in `0..=100`: `max(0, 100 - 15*bleed - 5*warn - 1*info)`.
+///
+/// 100 = no findings; each `Bleed` costs 15, each `Warn` 5, each `Info` 1; floors at 0.
+pub fn bloodwork_score(bleed: u64, warn: u64, info: u64) -> u64 {
+    let penalty: u64 = bleed * 15u64 + warn * 5u64 + info
+    if penalty >= 100u64 {
+        0u64
+    } else {
+        100u64 - penalty
+    }
+}
+
+priv fn bw_summary(spec: SpecId, bleed: u64, warn: u64, info: u64) -> str {
+    let score: u64 = bloodwork_score(bleed, warn, info)
+    "${bleed} bleed, ${warn} warn, ${info} info; score ${score}/100 (${bw_spec_label(spec)})"
+}
+
+/// Named text fields for `mk_finding` (keeps call sites readable and order-safe).
+priv struct FindingCopy {
+    title: str
+    detail: str
+    fix: str
+    evidence: str
+}
+
+priv fn mk_finding(id: str, severity: BloodworkSeverity, c: FindingCopy) -> BloodworkFinding {
+    BloodworkFinding {
+        id: id.clone(),
+        severity,
+        title: c.title.clone(),
+        detail: c.detail.clone(),
+        fix: c.fix.clone(),
+        evidence: c.evidence.clone(),
+    }
+}
+
+// =============================================================================
+// analyze_bytecode — static scan
+// =============================================================================
+
+/// Statically scans EVM bytecode for Monad (`MONAD_TEN`) hazards.
+///
+/// Disassembles `code` once (PUSH1..PUSH32 immediates skipped; truncated trailing PUSH reads
+/// missing bytes as zero; trailing CBOR metadata trimmed heuristically), runs presence rules
+/// over the opcode stream and a tiny straight-line abstract stack for constant storage slots
+/// (`SLOAD`/`SSTORE`) and tiny constant-gas `CALL`/`CALLCODE`, then returns a sorted report.
+///
+/// `spec`: target revision — `SpecId.MonadTen` is the normal choice. `spec` gates the
+/// MIP-8 static page rule (`has_monad()`), the deployability limit of the code-size rule and
+/// which opcodes count as invalid (CLZ is valid on `MonadTen`, invalid on `Cancun`). The other
+/// rules describe Monad behaviour and always run, so a `Cancun` scan doubles as a porting checklist.
+///
+/// Rules (see research/bloodwork.md for facts + citations):
+/// `block-number-time`, `extcodesize-eoa-check`, `gas-opcode-assumptions`,
+/// `stipend-call-storage`, `origin-auth`, `fee-model-assumptions`, `weak-randomness`,
+/// `selfdestruct-semantics`, `page-hostile-static-storage`, `clz-non-portable`,
+/// `code-size-over-ethereum-limit`, `blob-opcode-no-blobs`, `create-in-delegated-context`,
+/// `invalid-opcode`.
+pub fn analyze_bytecode(spec: SpecId, code: [u8]) -> BloodworkReport {
+    let full_len: u64 = code.len()
+    let meta_len: u64 = detect_metadata_len(code)
+    let code_end: u64 = full_len - meta_len
+
+    // --- 1. Disassemble: skip PUSH immediate bytes; collect per-opcode hits + stats. ---
+    let ins_list: Vec<Ins> = Vec.with_capacity<Ins>(code_end)
+    let op_counts: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
+    let op_first: Vec<u64> = Vec.filled<u64>(1024u64, 0u64)
+    let invalid_items: Vec<str> = Vec.new<str>()
+    let push0_count: u64 = 0
+    let jumpdest_count: u64 = 0
+    let invalid_count: u64 = 0
+    let truncated_push: bool = false
+    let pc: u64 = 0
+    while pc < code_end {
+        let op: u8 = code[pc]
+        let imm_len: u8 = if op >= 0x60u8 && op <= 0x7Fu8 { op - 0x5Fu8 } else { 0u8 }
+        let rem: u64 = code_end - (pc + 1u64)
+        let avail: u8 = if rem < imm_len.to_u64() { rem.to_u8() } else { imm_len }
+        if imm_len > 0u8 && avail < imm_len {
+            truncated_push = true
+        }
+        ins_list.push(Ins { pc, op, imm_len, avail })
+        let oi: u64 = op.to_u64()
+        let seen: u64 = op_counts[oi]
+        if seen < 4u64 {
+            op_first[oi * 4u64 + seen] = pc
+        }
+        op_counts[oi] = seen + 1u64
+        if op == 0x5Fu8 {
+            push0_count += 1u64
+        }
+        if op == 0x5Bu8 {
+            jumpdest_count += 1u64
+        }
+        if !is_valid_opcode(spec, op) {
+            invalid_count += 1u64
+            if invalid_items.len() < 4u64 {
+                invalid_items.push(invalid_item_ev(op, pc))
+            }
+        }
+        pc += 1u64 + imm_len.to_u64()
+    }
+    let opcode_count: u64 = ins_list.len()
+
+    // --- 2. NUMBER near arithmetic/comparison (block-number time math signal). ---
+    let number_math_found: bool = false
+    let number_math_pc: u64 = 0
+    let number_math_op: u8 = 0
+    let ni: u64 = 0
+    while ni < ins_list.len() && !number_math_found {
+        if ins_list[ni].op == 0x43u8 {
+            if number_arith_near(ins_list.view_of(), ni) is .Some(hit) {
+                number_math_found = true
+                number_math_pc = hit.pc
+                number_math_op = hit.op
+            }
+        }
+        ni += 1u64
+    }
+
+    // --- 3. Abstract-stack pass: constant SLOAD/SSTORE slots, tiny-gas CALL/CALLCODE. ---
+    let stack: Vec<StackVal> = Vec.with_capacity<StackVal>(64u64)
+    let seen_slots: Map<U256Key, u64> = Map.new<U256Key, u64>()
+    let seen_pages: Map<U256Key, u64> = Map.new<U256Key, u64>()
+    let slot_list: Vec<blood_u256.U256> = Vec.new<blood_u256.U256>()
+    let page_list: Vec<blood_u256.U256> = Vec.new<blood_u256.U256>()
+    let tiny_calls: Vec<str> = Vec.new<str>()
+    let tiny_call_count: u64 = 0
+    let slot_op_hits: u64 = 0
+    let si: u64 = 0
+    while si < ins_list.len() {
+        let ins: Ins = ins_list[si]
+        let op: u8 = ins.op
+        let pushed: StackVal = if op == 0x5Fu8 {
+            StackVal.Const(blood_u256.ZERO)
+        } else if ins.imm_len > 0u8 {
+            StackVal.Const(push_const(code, ins.pc + 1u64, ins.imm_len.to_u64(), ins.avail.to_u64()))
+        } else {
+            StackVal.Unknown
+        }
+        if op == 0x54u8 || op == 0x55u8 {
+            if stack.len() > 0u64 {
+                if stack[stack.len() - 1u64] is .Const(slot) {
+                    slot_op_hits += 1u64
+                    let skey: U256Key = U256Key { value: slot }
+                    if !seen_slots.contains(skey) {
+                        let _sk = seen_slots.insert(skey, 1u64)
+                        insert_sorted_u256(mut slot_list, slot)
+                    }
+                    let pg: blood_u256.U256 = page_of_slot(slot)
+                    let pkey: U256Key = U256Key { value: pg }
+                    if !seen_pages.contains(pkey) {
+                        let _pk = seen_pages.insert(pkey, 1u64)
+                        insert_sorted_u256(mut page_list, pg)
+                    }
+                }
+            }
+        }
+        if (op == 0xF1u8 || op == 0xF2u8) && stack.len() > 0u64 {
+            if stack[stack.len() - 1u64] is .Const(gasv) {
+                if u256_le_u64(gasv, BLOODWORK_TINY_CALL_GAS) {
+                    tiny_call_count += 1u64
+                    if tiny_calls.len() < 4u64 {
+                        tiny_calls.push(tiny_call_ev(op, ins.pc, gasv.w0))
+                    }
+                }
+            }
+        }
+        stack_apply(mut stack, op, pushed)
+        si += 1u64
+    }
+
+    let static_slot_count: u64 = slot_list.len()
+    let static_pages: u64 = page_list.len()
+    let static_min_pages: u64 = if static_slot_count == 0u64 {
+        0u64
+    } else {
+        (static_slot_count + MONAD_PAGE_SLOTS - 1u64) / MONAD_PAGE_SLOTS
+    }
+    let static_surplus_pages: u64 = if static_pages > static_min_pages {
+        static_pages - static_min_pages
+    } else {
+        0u64
+    }
+    let static_est_saving_gas: u64 = static_surplus_pages * MONAD_GAS_PAGE_LOAD
+
+    let oc: [u64] = op_counts.view_of()
+    let of: [u64] = op_first.view_of()
+    let findings: Vec<BloodworkFinding> = Vec.new<BloodworkFinding>()
+
+    // 1. block-number-time ------------------------------------------------------
+    if oc[0x43u64] > 0u64 {
+        let sev: BloodworkSeverity = if number_math_found { BloodworkSeverity.Bleed } else { BloodworkSeverity.Warn }
+        let nh: str = op_hits_str("NUMBER", oc, of, 0x43u8)
+        let detail: str = if number_math_found {
+            "NUMBER (0x43) feeds arithmetic/comparison (${bw_op_name(number_math_op)} at pc ${number_math_pc}). Monad produces blocks every 300 ms (MIP-12; 400 ms before) versus Ethereum's 12 s (40x faster) and TIMESTAMP has 1-second granularity across consecutive blocks, so block-number durations, lockups, TWAP windows and blocks-per-year constants are ~40x off (DOCS differences.md:88-93; monad-evm-rules G.5)."
+        } else {
+            "NUMBER (0x43) is read without nearby arithmetic. Monad blocks are 300 ms vs Ethereum's 12 s (40x faster) and consecutive 300 ms blocks often share a 1-second TIMESTAMP, so block-count durations are ~40x off (DOCS differences.md:88-93). Heuristic: a plain read/store of block.number is only a hazard if it feeds time math."
+        }
+        let ev: str = if number_math_found {
+            "${nh}; arithmetic ${bw_op_name(number_math_op)} at pc ${number_math_pc}"
+        } else {
+            nh
+        }
+        findings.push(mk_finding("block-number-time", sev, FindingCopy { title: "Block-number time math", detail, fix: "Measure elapsed time with block.timestamp (1 s granularity) instead of block.number; if block counts are unavoidable, re-derive constants for 300 ms blocks (~2,628,000 blocks/year on Ethereum -> ~105,120,000 on Monad) and keep them per-chain.", evidence: ev }))
+    }
+
+    // 2. extcodesize-eoa-check --------------------------------------------------
+    if oc[0x3Bu64] + oc[0x3Fu64] > 0u64 {
+        let ev: str = op_hits_pair("EXTCODESIZE", 0x3Bu8, "EXTCODEHASH", 0x3Fu8, oc, of)
+        findings.push(mk_finding("extcodesize-eoa-check", BloodworkSeverity.Warn, FindingCopy { title: "EOA check via EXTCODESIZE/EXTCODEHASH misclassifies EIP-7702 delegated EOAs", detail: "An EIP-7702-delegated EOA carries 23-byte code 0xef0100||addr, and EXTCODESIZE/EXTCODEHASH do not resolve delegation: they see that designator (size 23, non-empty hash; monad-evm-rules F.1, DOCS eip-7702.md:153-163). An extcodesize(addr) == 0 EOA check therefore treats delegated EOAs as contracts (and extcodesize > 0 guards see them as code-bearing). Monad also reprices cold EXTCODESIZE/EXTCODEHASH at 10,100 vs Ethereum 2,600 (DOCS opcode-pricing.md:57-66). Heuristic: flags any use of these opcodes.", fix: "Treat an account as an EOA only when its code is empty OR is a 23-byte 0xef0100 delegation designator (extcodesize == 23 plus an EXTCODECOPY prefix check); never rely on extcodesize == 0 to prove no code will run, and budget 10,100 gas for cold EXTCODESIZE/EXTCODEHASH.", evidence: ev }))
+    }
+
+    // 3. gas-opcode-assumptions -------------------------------------------------
+    if oc[0x5Au64] > 0u64 {
+        let ev: str = op_hits_str("GAS", oc, of, 0x5Au8)
+        findings.push(mk_finding("gas-opcode-assumptions", BloodworkSeverity.Warn, FindingCopy { title: "GAS (gasleft) assumptions calibrated for Ethereum", detail: "GAS (0x5a) is read. Monad charges on the gas limit, reprices cold account access at 10,100 and cold storage pages at 8,100, prices memory linearly and reprices precompiles (monad-evm-rules B.2/B.7; DOCS opcode-pricing.md). Hardcoded gasleft() thresholds (ERC-4337 validation/paymaster checks, keeper limits, 'enough gas for a transfer') and 63/64 gas-griefing math calibrated for Ethereum behave differently; the SSTORE sentry (gasleft <= 2300 -> OOG) is still enforced (monad-evm-rules B.3.2). Heuristic: GAS is legitimate for forwarding gas.", fix: "Avoid hardcoded gasleft thresholds; forward explicit gas or use try/catch. Re-derive thresholds from Monad's table (cold SLOAD page 8,100, cold account 10,100) and remember the full gas limit is charged.", evidence: ev }))
+    }
+
+    // 4. stipend-call-storage ---------------------------------------------------
+    if tiny_call_count > 0u64 {
+        let evb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+        evb.push_str("tiny-gas calls x")
+        evb.push_u64(tiny_call_count)
+        evb.push_str(" (")
+        evb.push_str(join_strs(tiny_calls.view_of(), "; "))
+        evb.push_str("); ")
+        push_op_hits(mut evb, "CALL", oc, of, 0xF1u8)
+        evb.push_str("; ")
+        push_op_hits(mut evb, "CALLCODE", oc, of, 0xF2u8)
+        let ev: str = evb.to_str() ?? ""
+        findings.push(mk_finding("stipend-call-storage", BloodworkSeverity.Warn, FindingCopy { title: "Tiny-gas CALL/CALLCODE (2,300 stipend) cannot cold-SLOAD on Monad", detail: "CALL/CALLCODE with a constant gas operand <= 10,000 found (for example PUSH2 0x08fc = 2,300, emitted by Solidity transfer()/send()). On Monad the 2,300 stipend does not cover a cold SLOAD (8,100 gas per 128-slot page), so a transfer to a contract whose receive/fallback reads storage reverts even though it succeeds on Ethereum (DOCS differences.md:43-45; monad-evm-rules B.2). Heuristic: constant gas operand only, tracked through PUSH/DUP/SWAP on the abstract stack; tiny gas values computed at runtime are not detected, and tiny-gas calls to EOAs or storage-free code are harmless.", fix: "Replace transfer()/send() with a low-level call{value: ...}('') that forwards gas (and check the return value), or use pull-payments; never assume a 2,300-gas stipend can read storage on Monad.", evidence: ev }))
+    }
+
+    // 5. origin-auth ------------------------------------------------------------
+    if oc[0x32u64] > 0u64 {
+        let ev: str = op_hits_str("ORIGIN", oc, of, 0x32u8)
+        findings.push(mk_finding("origin-auth", BloodworkSeverity.Warn, FindingCopy { title: "tx.origin authentication (ORIGIN)", detail: "ORIGIN (0x32) is read. tx.origin authentication is phishing-prone: any contract the EOA calls inherits its origin. On Monad EIP-7702 delegation is live and tx.origin stays the EOA while CALLER inside delegated code is whoever called the EOA (monad-evm-rules F.5), so origin-based owner checks also misjudge delegated accounts. Heuristic: ORIGIN has benign uses (logging, rejecting contract callers).", fix: "Authenticate with msg.sender (CALLER) against an explicit owner/role check; if you must reject contract callers, remember delegated EOAs carry 23-byte 0xef0100 code and callers may be smart accounts.", evidence: ev }))
+    }
+
+    // 6. fee-model-assumptions --------------------------------------------------
+    if oc[0x3Au64] + oc[0x48u64] > 0u64 {
+        let ev: str = op_hits_pair("GASPRICE", 0x3Au8, "BASEFEE", 0x48u8, oc, of)
+        findings.push(mk_finding("fee-model-assumptions", BloodworkSeverity.Warn, FindingCopy { title: "Fee-model assumptions (GASPRICE / BASEFEE)", detail: "GASPRICE (0x3a) / BASEFEE (0x48) present. Monad charges the full gas limit (value + gas_price * gas_limit), refunds nothing, and settled receipts show gasUsed == gasLimit; the mainnet minimum base fee is 100 MON-gwei (1e11 wei) and observed mainnet baseFeePerGas is 100 gwei (DOCS differences.md:66-69; monad-evm-rules B.7, G.3; research/rpc-capabilities.md 3). Code that hardcodes Ethereum gas prices/base fees or assumes unused-gas refunds (gas-token mint/burn, gasleft-based rebates, ERC-4337 prefund refunds) is wrong on Monad. Heuristic: reading GASPRICE/BASEFEE for runtime fee math is legitimate.", fix: "Use tx.gasprice / block.basefee at runtime, never hardcoded Ethereum gwei values; drop unused-gas-refund accounting and size gas limits tightly because the limit is what the sender pays.", evidence: ev }))
+    }
+
+    // 7. weak-randomness --------------------------------------------------------
+    if oc[0x44u64] + oc[0x41u64] + oc[0x40u64] > 0u64 {
+        let sev: BloodworkSeverity = if oc[0x44u64] > 0u64 { BloodworkSeverity.Warn } else { BloodworkSeverity.Info }
+        let ev: str = op_hits_triple("PREVRANDAO", 0x44u8, "COINBASE", 0x41u8, "BLOCKHASH", 0x40u8, oc, of)
+        findings.push(mk_finding("weak-randomness", sev, FindingCopy { title: "Weak on-chain randomness (PREVRANDAO/COINBASE/BLOCKHASH)", detail: "PREVRANDAO/DIFFICULTY (0x44), COINBASE (0x41), BLOCKHASH (0x40) present. Monad does not validate or use the prevrandao header field (monad-revm handler.rs:6,144-146; monad-evm-rules G.5), so PREVRANDAO is not a consensus RANDAO beacon; COINBASE is the block beneficiary (warm per EIP-3651) and BLOCKHASH keeps Ethereum semantics (last 256 blocks, 20 gas; monad-evm-rules G.5). All are predictable or proposer-influenced. Heuristic: these opcodes have legitimate non-random uses (coinbase payments, historical lookups, protocol values).", fix: "Use a VRF, oracle or commit-reveal scheme for randomness; never derive winners, secrets or prices from PREVRANDAO, COINBASE, BLOCKHASH or block.timestamp.", evidence: ev }))
+    }
+
+    // 8. selfdestruct-semantics -------------------------------------------------
+    if oc[0xFFu64] > 0u64 {
+        let ev: str = op_hits_str("SELFDESTRUCT", oc, of, 0xFFu8)
+        findings.push(mk_finding("selfdestruct-semantics", BloodworkSeverity.Warn, FindingCopy { title: "SELFDESTRUCT: EIP-6780 semantics and 10,100 cold beneficiary", detail: "SELFDESTRUCT (0xff) present. EIP-6780 applies on MONAD_TEN: the opcode always transfers the balance, but code and storage are deleted only if the account was created in the same transaction; otherwise code, storage and nonce stay and a second SELFDESTRUCT moves 0 (monad-evm-rules B.5). Monad prices a cold beneficiary at 10,100 (base 5,000 + 10,100 + 25,000 if value > 0 and the beneficiary does not exist = 40,100 total vs 32,600 on Ethereum) with no refund (monad-evm-rules B.2/B.5). Heuristic: only matters on reachable paths.", fix: "Do not use SELFDESTRUCT to remove code/storage or force-send to a fresh account; implement explicit withdraw/sweep functions and budget the 10,100 cold-beneficiary surcharge.", evidence: ev }))
+    }
+
+    // 9. page-hostile-static-storage -------------------------------------------
+    if spec.has_monad() && static_surplus_pages > 0u64 {
+        let sev: BloodworkSeverity = if static_surplus_pages >= 2u64 { BloodworkSeverity.Bleed } else { BloodworkSeverity.Warn }
+        let detail: str = "Constant SLOAD/SSTORE operands touch ${static_slot_count} distinct static slots across ${static_pages} MIP-8 pages (slot >> 7), but only ${static_min_pages} page(s) are needed: up to ${static_surplus_pages} avoidable cold page load(s), ~${static_est_saving_gas} gas per cold execution. On Monad the first SLOAD/SSTORE touching a 128-slot page costs 8,100, then 100 per slot (DOCS opcode-pricing.md:75-129; monad-evm-rules B.3). Heuristic: upper bound; only constant slot operands tracked through a straight-line abstract stack are counted (runtime storage keys such as mappings, arrays and keccak-derived slots are not), assumes every page is cold and that the layout can change."
+        let evb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+        evb.push_str("slots=")
+        evb.push_u64(static_slot_count)
+        evb.push_str(" pages=")
+        evb.push_u64(static_pages)
+        evb.push_str(" min_pages=")
+        evb.push_u64(static_min_pages)
+        evb.push_str(" surplus_pages=")
+        evb.push_u64(static_surplus_pages)
+        evb.push_str(" est_saving_gas=")
+        evb.push_u64(static_est_saving_gas)
+        evb.push_str(" const_slot_ops=")
+        evb.push_u64(slot_op_hits)
+        evb.push_str(" slot_pages=")
+        let shown: u64 = if static_slot_count < 4u64 { static_slot_count } else { 4u64 }
+        for i in 0..shown {
+            if i > 0u64 {
+                evb.push_byte(',')
+            }
+            evb.push_str(slot_list[i].to_hex())
+            evb.push_byte(':')
+            evb.push_str(page_of_slot(slot_list[i]).to_hex())
+        }
+        if static_slot_count > 4u64 {
+            evb.push_str(",...")
+        }
+        let ev: str = evb.to_str() ?? ""
+        findings.push(mk_finding("page-hostile-static-storage", sev, FindingCopy { title: "Page-hostile static storage layout (MIP-8)", detail, fix: "Pack hot slots touched together into the same 128-slot page (slot >> 7): reorder state variables/struct fields, avoid widely spaced unstructured-storage slots, and on upgradeable contracts only pack new storage. Upper bound: confirm with a trace (cyte pages --advice).", evidence: ev }))
+    }
+
+    // 10. clz-non-portable ------------------------------------------------------
+    if oc[0x1Eu64] > 0u64 {
+        let ev: str = op_hits_str("CLZ", oc, of, 0x1Eu8)
+        let detail: str = if spec.has_monad() {
+            "CLZ (0x1e) is active on Monad (MonadNine+/MONAD_TEN, EIP-7939, 5 gas, CLZ(0)=256) but is an invalid opcode on Cancun/older EVM targets (monad-evm-rules A.2/B.2). Ethereum's Fusaka fork also includes EIP-7939; the portability risk is Cancun-class chains and tooling."
+        } else {
+            "CLZ (0x1e) is an invalid opcode on this spec; it works on Monad MONAD_TEN (MonadNine+, EIP-7939, 5 gas, CLZ(0)=256; monad-evm-rules A.2/B.2)."
+        }
+        findings.push(mk_finding("clz-non-portable", BloodworkSeverity.Info, FindingCopy { title: "CLZ (0x1e) works on Monad, not portable to Cancun/older EVM", detail, fix: "Fine on Monad MONAD_TEN; avoid CLZ (or gate it behind a chain check) if the same bytecode must run on Cancun or older EVM chains.", evidence: ev }))
+    }
+
+    // 11. code-size-over-ethereum-limit -----------------------------------------
+    if full_len > MAX_CODE_SIZE {
+        let sev: BloodworkSeverity = if full_len > max_code_size(spec) { BloodworkSeverity.Bleed } else { BloodworkSeverity.Info }
+        let detail: str = "Bytecode is ${full_len} bytes. Monad allows 131,072-byte (128 KB) deployed code and 262,144-byte (256 KB) initcode vs Ethereum's 24,576 / 49,152 (EIP-170/EIP-3860), so code in the 24-128 KB band deploys on Monad but not Ethereum; code deposit costs 200 gas/byte (up to 26,214,400 gas at 128 KB, near the 30M tx cap) (DOCS differences.md:25-26; monad-evm-rules E)."
+        let fix: str = if sev == BloodworkSeverity.Bleed {
+            "Exceeds the target spec's max deployed code size and cannot be deployed as-is; split into libraries, clones or factories (and remember 200 gas per deployed byte plus EIP-3860 initcode words)."
+        } else {
+            "Deployable on Monad; for Ethereum keep runtime code <= 24,576 bytes (split into libraries/clones/factories) and budget 200 gas per deployed byte plus EIP-3860 initcode words."
+        }
+        let ev: str = "bytes=${full_len} ethereum_limit=24576 target_limit=${max_code_size(spec)}"
+        findings.push(mk_finding("code-size-over-ethereum-limit", sev, FindingCopy { title: "Code exceeds Ethereum's 24 KB limit (fits Monad's 128 KB)", detail, fix, evidence: ev }))
+    }
+
+    // 12. blob-opcode-no-blobs --------------------------------------------------
+    if oc[0x49u64] + oc[0x4Au64] > 0u64 {
+        let sev: BloodworkSeverity = if oc[0x49u64] > 0u64 { BloodworkSeverity.Warn } else { BloodworkSeverity.Info }
+        let ev: str = op_hits_pair("BLOBHASH", 0x49u8, "BLOBBASEFEE", 0x4Au8, oc, of)
+        findings.push(mk_finding("blob-opcode-no-blobs", sev, FindingCopy { title: "Blob opcodes on a chain without blob transactions", detail: "BLOBHASH (0x49) / BLOBBASEFEE (0x4a) present. Monad rejects type-3 blob transactions (InvalidTransaction::Eip4844NotSupported), BLOBHASH always returns 0 (empty blob-hash list) and BLOBBASEFEE returns 1 per the OCaml spec (monad-evm-rules A.2, G.1, I.1; DOCS differences.md:83); revm-based tooling may expose 0 for BLOBBASEFEE. Heuristic: may be dead code or a library branch.", fix: "Do not rely on blob hashes or blob base fee on Monad: BLOBHASH is always 0 and blob transactions cannot land; gate blob-based paths by chain or remove them.", evidence: ev }))
+    }
+
+    // 13. create-in-delegated-context -------------------------------------------
+    if oc[0xF0u64] + oc[0xF5u64] > 0u64 {
+        let ev: str = op_hits_pair("CREATE", 0xF0u8, "CREATE2", 0xF5u8, oc, of)
+        findings.push(mk_finding("create-in-delegated-context", BloodworkSeverity.Warn, FindingCopy { title: "CREATE/CREATE2 halts in EIP-7702 delegated context", detail: "CREATE (0xf0) / CREATE2 (0xf5) present. On Monad, code executing in the context of an EIP-7702-delegated EOA (storage context holds 0xef0100||addr) cannot use CREATE/CREATE2: the frame halts exceptionally (NotActivated, all frame gas consumed, CALL returns 0), while normal contracts and create transactions from delegated EOAs are unaffected (DOCS differences.md:101-102; DOCS eip-7702.md:112-130; monad-evm-rules F.3). Heuristic: only matters if this bytecode is installed as a 7702 delegation target or reached via DELEGATECALL from delegated code.", fix: "Move deployment out of 7702 delegate code: call a factory contract with a regular CALL (its own storage context is allowed) or use pre-deployed implementations/clones.", evidence: ev }))
+    }
+
+    // 14. invalid-opcode --------------------------------------------------------
+    if invalid_count > 0u64 {
+        let evb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        evb.push_str("invalid x")
+        evb.push_u64(invalid_count)
+        evb.push_str(": ")
+        evb.push_str(join_strs(invalid_items.view_of(), ", "))
+        if invalid_count > 4u64 {
+            evb.push_str(",...")
+        }
+        let ev: str = evb.to_str() ?? ""
+        let detail: str = "Instruction(s) decode to opcodes that are not valid on the target spec (${bw_spec_label(spec)}). Reaching one halts the frame with InvalidOpcode (Amsterdam DUPN/SWAPN/EXCHANGE 0xe6-0xe8 and MIP-7 EXTENSION 0xae are not active on MONAD_TEN; monad-evm-rules A.2). If execution reaches it the frame consumes all its gas, and Monad still charges the full gas limit. Heuristic: trailing CBOR metadata is trimmed, but unused data or dead code may still decode as invalid opcodes."
+        findings.push(mk_finding("invalid-opcode", BloodworkSeverity.Info, FindingCopy { title: "Invalid opcode bytes on the target spec", detail, fix: "Remove or jump over invalid bytes; never execute data. If this is metadata or unreachable data, ignore.", evidence: ev }))
+    }
+
+    let sorted: Vec<BloodworkFinding> = bloodwork_sorted_findings(findings.view_of())
+    let (bleed, warn, info) = bloodwork_count_findings(sorted.view_of())
+    let score: u64 = bloodwork_score(bleed, warn, info)
+    BloodworkReport {
+        spec,
+        findings: sorted,
+        bleed_count: bleed,
+        warn_count: warn,
+        info_count: info,
+        score,
+        summary: bw_summary(spec, bleed, warn, info),
+        bytecode_len: full_len,
+        metadata_len: meta_len,
+        opcode_count,
+        push0_count,
+        jumpdest_count,
+        static_slot_count,
+        static_pages,
+        static_min_pages,
+        static_surplus_pages,
+        static_est_saving_gas,
+        invalid_opcode_count: invalid_count,
+        truncated_push,
+    }
+}
+
+// =============================================================================
+// Merging + JSON
+// =============================================================================
+
+/// Returns `base` with `extra` findings appended (e.g. dynamic trace findings from
+/// `bloodwork_pages_findings`), re-sorted by severity (`Bleed` → `Warn` → `Info`) then `id`,
+/// with counts, score and summary recomputed. Bytecode stats are kept from `base`.
+pub fn bloodwork_with_findings(base: BloodworkReport, extra: [BloodworkFinding]) -> BloodworkReport {
+    let all: Vec<BloodworkFinding> = Vec.with_capacity<BloodworkFinding>(base.findings.len() + extra.len())
+    for i in 0..base.findings.len() {
+        all.push(base.findings[i].clone())
+    }
+    for i in 0..extra.len() {
+        all.push(extra[i].clone())
+    }
+    let sorted: Vec<BloodworkFinding> = bloodwork_sorted_findings(all.view_of())
+    let (bleed, warn, info) = bloodwork_count_findings(sorted.view_of())
+    let score: u64 = bloodwork_score(bleed, warn, info)
+    BloodworkReport {
+        spec: base.spec,
+        findings: sorted,
+        bleed_count: bleed,
+        warn_count: warn,
+        info_count: info,
+        score,
+        summary: bw_summary(base.spec, bleed, warn, info),
+        bytecode_len: base.bytecode_len,
+        metadata_len: base.metadata_len,
+        opcode_count: base.opcode_count,
+        push0_count: base.push0_count,
+        jumpdest_count: base.jumpdest_count,
+        static_slot_count: base.static_slot_count,
+        static_pages: base.static_pages,
+        static_min_pages: base.static_min_pages,
+        static_surplus_pages: base.static_surplus_pages,
+        static_est_saving_gas: base.static_est_saving_gas,
+        invalid_opcode_count: base.invalid_opcode_count,
+        truncated_push: base.truncated_push,
+    }
+}
+
+priv fn bw_push_finding_json(mut b: std.bytes.Bytes, f: BloodworkFinding) {
+    b.push_str("{\"id\":")
+    bw_push_json_str(mut b, f.id)
+    b.push_str(",\"severity\":")
+    bw_push_json_str(mut b, f.severity.label())
+    b.push_str(",\"title\":")
+    bw_push_json_str(mut b, f.title)
+    b.push_str(",\"detail\":")
+    bw_push_json_str(mut b, f.detail)
+    b.push_str(",\"fix\":")
+    bw_push_json_str(mut b, f.fix)
+    b.push_str(",\"evidence\":")
+    bw_push_json_str(mut b, f.evidence)
+    b.push_byte('}')
+}
+
+/// Serializes a `BloodworkReport` to the Bloodwork JSON document (schema 1).
+///
+/// Findings are emitted sorted (`Bleed` → `Warn` → `Info`, then `id`); `score`, `counts`
+/// and `summary` are recomputed from the findings list so hand-merged reports stay consistent.
+///
+/// Key order: `schema`, `tool`, `spec`, `summary`, `score`, `counts{bleed,warn,info}`,
+/// `findings[{id,severity,title,detail,fix,evidence}]`,
+/// `stats{bytes,metadata_bytes,opcodes,push0,jumpdests,invalid_opcodes,truncated_push,static_slots,static_pages,static_min_pages,static_surplus_pages,static_est_saving_gas}`.
+/// `tool` is `"bloodwork"`; `severity` is `"bleed" | "warn" | "info"`; `spec` is
+/// `"monad" | "cancun" | "constantinople" | "frontier"`.
+pub fn bloodwork_json(rep: BloodworkReport) -> str {
+    let sorted: Vec<BloodworkFinding> = bloodwork_sorted_findings(rep.findings.view_of())
+    let (bleed, warn, info) = bloodwork_count_findings(sorted.view_of())
+    let score: u64 = bloodwork_score(bleed, warn, info)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("{\"schema\":")
+    b.push_u64(BLOODWORK_SCHEMA)
+    b.push_str(",\"tool\":\"bloodwork\",\"spec\":")
+    bw_push_json_str(mut b, bw_spec_label(rep.spec))
+    b.push_str(",\"summary\":")
+    bw_push_json_str(mut b, bw_summary(rep.spec, bleed, warn, info))
+    b.push_str(",\"score\":")
+    b.push_u64(score)
+    b.push_str(",\"counts\":{\"bleed\":")
+    b.push_u64(bleed)
+    b.push_str(",\"warn\":")
+    b.push_u64(warn)
+    b.push_str(",\"info\":")
+    b.push_u64(info)
+    b.push_str("},\"findings\":[")
+    for i in 0..sorted.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        bw_push_finding_json(mut b, sorted[i].clone())
+    }
+    b.push_str("],\"stats\":{\"bytes\":")
+    b.push_u64(rep.bytecode_len)
+    b.push_str(",\"metadata_bytes\":")
+    b.push_u64(rep.metadata_len)
+    b.push_str(",\"opcodes\":")
+    b.push_u64(rep.opcode_count)
+    b.push_str(",\"push0\":")
+    b.push_u64(rep.push0_count)
+    b.push_str(",\"jumpdests\":")
+    b.push_u64(rep.jumpdest_count)
+    b.push_str(",\"invalid_opcodes\":")
+    b.push_u64(rep.invalid_opcode_count)
+    b.push_str(",\"truncated_push\":")
+    if rep.truncated_push {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+    b.push_str(",\"static_slots\":")
+    b.push_u64(rep.static_slot_count)
+    b.push_str(",\"static_pages\":")
+    b.push_u64(rep.static_pages)
+    b.push_str(",\"static_min_pages\":")
+    b.push_u64(rep.static_min_pages)
+    b.push_str(",\"static_surplus_pages\":")
+    b.push_u64(rep.static_surplus_pages)
+    b.push_str(",\"static_est_saving_gas\":")
+    b.push_u64(rep.static_est_saving_gas)
+    b.push_str("}}")
+    b.to_str() ?? ""
+}
+
+// =============================================================================
+// Dynamic bridge — storage page-packing advice (traced execution) -> findings
+// =============================================================================
+
+/// Converts dynamic page-packing advice (`monad_pages.blood` `ContractAdvice` from
+/// `advise_pages_from_result` / `advise_pages`) into Bloodwork findings.
+///
+/// Only contracts with `est_saving_gas > 0` produce a finding
+/// (`id = "page-hostile-traced-storage"`):
+/// - `Bleed` when the upper-bound saving is at least 10% of the storage gas attributed to the
+///   contract (`est_saving_gas * 10 >= storage_gas`),
+/// - `Warn` otherwise.
+///
+/// `est_saving_gas` is the upper bound computed by `advise_pages_from_result`
+/// (`min(surplus_pages, cold_loads) * page-load price`); see `ContractAdvice`.
+/// Output order follows `advice` (already sorted by `est_saving_gas` descending); merge with
+/// the static report via `bloodwork_with_findings`.
+pub fn bloodwork_pages_findings(advice: [ContractAdvice]) -> Vec<BloodworkFinding> {
+    let out: Vec<BloodworkFinding> = Vec.with_capacity<BloodworkFinding>(advice.len())
+    let i: u64 = 0
+    while i < advice.len() {
+        let a: ContractAdvice = advice[i].clone()
+        if a.est_saving_gas > 0u64 {
+            let sev: BloodworkSeverity = if a.storage_gas == 0u64 || a.est_saving_gas * 10u64 >= a.storage_gas {
+                BloodworkSeverity.Bleed
+            } else {
+                BloodworkSeverity.Warn
+            }
+            let pct: u64 = if a.storage_gas == 0u64 {
+                100u64
+            } else {
+                (a.est_saving_gas * 100u64) / a.storage_gas
+            }
+            let detail: str = "Traced execution touched ${a.distinct_slots} distinct slots across ${a.distinct_pages} MIP-8 pages (minimum ${a.min_pages} for ${a.distinct_slots} slots; ${a.cold_loads} cold page loads, ${a.est_wasted_cold_loads} avoidable). Co-locating the slots into ${a.min_pages} page(s) would save up to ~${a.est_saving_gas} gas (${pct}% of the ${a.storage_gas} storage gas attributed to this contract). First touch of each 128-slot page costs 8,100, then 100 per slot (DOCS opcode-pricing.md:75-129; monad-evm-rules B.3). Upper-bound heuristic from advise_pages_from_result."
+            let fix: str = "Pack storage touched together into the same 128-slot page (slot >> 7): reorder state variables/struct fields, avoid widely spaced unstructured-storage slots, and on upgradeable contracts only pack new storage; confirm with cyte pages --advice."
+            let ev: str = "address=${a.address.to_hex()} slots=${a.distinct_slots} pages=${a.distinct_pages} min_pages=${a.min_pages} cold_loads=${a.cold_loads} surplus_pages=${a.surplus_pages} wasted_cold_loads=${a.est_wasted_cold_loads} saving_gas=${a.est_saving_gas} storage_gas=${a.storage_gas}"
+            out.push(mk_finding("page-hostile-traced-storage", sev, FindingCopy { title: "Page-hostile storage layout (traced execution)", detail, fix, evidence: ev }))
+        }
+        i += 1u64
+    }
+    out
+}

@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Monocyte — run Monad in your browser</title>
+<style>
+  :root {
+    --bg: #0a0d13;
+    --panel: #111621;
+    --panel-2: #0c1018;
+    --code-bg: #080b11;
+    --line: #1e2636;
+    --line-2: #2b3650;
+    --text: #e6eaf2;
+    --muted: #8a93a8;
+    --dim: #5c6680;
+    --accent: #a78bfa;
+    --accent-2: #7c6cf2;
+    --accent-bg: rgba(139, 124, 246, 0.14);
+    --cyan: #67e8f9;
+    --green: #3ddc97;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background:
+      radial-gradient(1100px 480px at 12% -10%, rgba(124, 108, 242, 0.16), transparent 60%),
+      radial-gradient(900px 380px at 102% -5%, rgba(103, 232, 249, 0.07), transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.5;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  code { color: var(--accent); }
+
+  /* ---- header ---- */
+  header.top {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 22px 24px 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; gap: 14px; align-items: flex-start; min-width: 0; }
+  .logo {
+    width: 38px; height: 38px; flex: 0 0 auto;
+    border-radius: 11px;
+    background: linear-gradient(145deg, #2a2352, #141a2c);
+    border: 1px solid var(--line-2);
+    display: grid; place-items: center;
+    box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.12), 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+  .logo svg { display: block; }
+  h1 { margin: 0; font-size: 20px; letter-spacing: 0.01em; font-weight: 700; }
+  h1 .tag {
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.35);
+    background: rgba(251, 191, 36, 0.08); border-radius: 999px; padding: 1px 7px;
+    vertical-align: 2px; margin-left: 6px;
+  }
+  .sub { margin: 5px 0 0; color: var(--muted); font-size: 12.5px; max-width: 78ch; }
+  .meta { color: var(--muted); font-size: 11.5px; text-align: right; padding-top: 4px; }
+
+  /* ---- layout ---- */
+  main {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 4px 24px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 14px 16px;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.22);
+    min-width: 0;
+  }
+  .card-head {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 10px; margin-bottom: 10px; flex-wrap: wrap;
+  }
+  h2 {
+    margin: 0; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.12em;
+    color: var(--muted); font-weight: 700;
+  }
+  .hint { color: var(--dim); font-size: 11.5px; }
+
+  /* ---- presets ---- */
+  .presets { display: flex; flex-wrap: wrap; gap: 7px; }
+  .chip {
+    font-family: inherit; font-size: 12px; color: #c7d0e2;
+    background: var(--panel-2); border: 1px solid var(--line);
+    border-radius: 9px; padding: 6px 10px; cursor: pointer;
+    transition: border-color 0.12s, background 0.12s, color 0.12s, transform 0.08s;
+    text-align: left;
+  }
+  .chip:hover { border-color: var(--line-2); color: #fff; background: #131a28; }
+  .chip:active { transform: translateY(1px); }
+  .chip.active {
+    border-color: var(--accent); background: var(--accent-bg); color: #f1edff;
+    box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.25);
+  }
+  .preset-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+
+  /* ---- layout columns ---- */
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 430px) minmax(0, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+  .results { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+
+  /* ---- editor ---- */
+  .seg {
+    display: inline-flex; background: var(--code-bg); border: 1px solid var(--line);
+    border-radius: 9px; padding: 2px; gap: 2px;
+  }
+  .seg button {
+    font-family: inherit; font-size: 12px; color: var(--muted); background: transparent;
+    border: 0; border-radius: 7px; padding: 4px 11px; cursor: pointer;
+  }
+  .seg button.active { background: var(--accent-bg); color: #ece7ff; box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.55); }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; min-width: 0; }
+  .field > span { color: var(--muted); font-size: 11px; letter-spacing: 0.03em; }
+  textarea, input[type="text"], input[type="number"], input:not([type]) {
+    font-family: var(--mono); font-size: 12.5px; color: var(--text);
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; width: 100%; outline: none;
+    transition: border-color 0.12s, box-shadow 0.12s;
+  }
+  textarea { resize: vertical; line-height: 1.5; min-height: 34px; }
+  textarea:focus, input:focus { border-color: rgba(167, 139, 250, 0.6); box-shadow: 0 0 0 3px rgba(124, 108, 242, 0.16); }
+  textarea::placeholder, input::placeholder { color: #3f4860; }
+  .row2 { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 10px; }
+  .gas-field input { text-align: right; }
+  details#adv { margin: 2px 0 10px; border: 1px dashed var(--line); border-radius: 9px; padding: 8px 10px; background: rgba(8, 11, 17, 0.35); }
+  details#adv summary { cursor: pointer; color: var(--muted); font-size: 11.5px; }
+  details#adv summary:hover { color: var(--text); }
+  details#adv[open] summary { margin-bottom: 8px; color: var(--text); }
+  details#adv .field:last-child { margin-bottom: 0; }
+  .runbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 2px; }
+  .check { display: inline-flex; align-items: center; gap: 6px; color: #c3cbdb; font-size: 12px; cursor: pointer; user-select: none; }
+  .check input { accent-color: var(--accent-2); width: 14px; height: 14px; margin: 0; }
+  .primary {
+    margin-left: auto; font-family: inherit; font-size: 13px; font-weight: 700; color: #fff;
+    background: linear-gradient(180deg, #7d6cf5, #6353d6); border: 1px solid #8878ff;
+    border-radius: 9px; padding: 7px 18px; cursor: pointer;
+    box-shadow: 0 6px 18px rgba(99, 83, 214, 0.35);
+  }
+  .primary:hover { filter: brightness(1.1); }
+  .primary:active { transform: translateY(1px); }
+  .form-error, .alert {
+    background: rgba(248, 113, 113, 0.08); border: 1px solid rgba(248, 113, 113, 0.35);
+    color: #fecaca; border-radius: 9px; padding: 8px 10px; font-size: 12px;
+    word-break: break-word;
+  }
+  .form-error { margin-top: 10px; }
+
+  /* ---- compare bar ---- */
+  .compare-bar {
+    background: linear-gradient(180deg, rgba(139, 124, 246, 0.10), rgba(139, 124, 246, 0.04));
+    border: 1px solid rgba(167, 139, 250, 0.3);
+    border-radius: 12px; padding: 10px 14px;
+  }
+  .cmp-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: #d5dbeb; }
+  .cmp-tag {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+    border-radius: 999px; padding: 2px 8px;
+  }
+  .cmp-tag.monad { color: #e9e3ff; background: rgba(139, 124, 246, 0.25); border: 1px solid rgba(167, 139, 250, 0.45); }
+  .cmp-tag.cancun { color: #d7f8ff; background: rgba(103, 232, 249, 0.12); border: 1px solid rgba(103, 232, 249, 0.35); }
+  .cmp-sep { color: var(--dim); }
+  .cmp-verdict { margin-top: 5px; color: var(--accent); font-size: 12.5px; font-weight: 700; }
+  .cmp-text { color: var(--muted); }
+
+  /* ---- results ---- */
+  .result-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .result-grid.compare { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .result {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 13px 14px 14px; min-width: 0;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.22);
+  }
+  .result[data-spec="monad"] { border-top: 2px solid var(--accent); }
+  .result[data-spec="cancun"] { border-top: 2px solid var(--cyan); }
+  .result-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  .spec-name { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; letter-spacing: 0.01em; }
+  .spec-name small { color: var(--dim); font-size: 10px; font-weight: 600; letter-spacing: 0.1em; }
+  .spec-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .spec-dot.monad { background: var(--accent); box-shadow: 0 0 8px rgba(167, 139, 250, 0.8); }
+  .spec-dot.cancun { background: var(--cyan); box-shadow: 0 0 8px rgba(103, 232, 249, 0.6); }
+  .pill {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em;
+    border-radius: 999px; padding: 2px 9px; white-space: nowrap;
+  }
+  .pill.ok { color: var(--green); background: rgba(61, 220, 151, 0.10); border: 1px solid rgba(61, 220, 151, 0.35); }
+  .pill.warn { color: var(--amber); background: rgba(251, 191, 36, 0.10); border: 1px solid rgba(251, 191, 36, 0.35); }
+  .pill.halt, .pill.err { color: var(--red); background: rgba(248, 113, 113, 0.10); border: 1px solid rgba(248, 113, 113, 0.38); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 8px; margin-bottom: 8px; }
+  .stat {
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
+    padding: 7px 10px; display: flex; flex-direction: column; gap: 1px; min-width: 0;
+  }
+  .stat .k, .block > .k, .kv .k {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--dim); font-weight: 700;
+  }
+  .stat .v { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat.big .v { font-size: 18px; color: #f2eeff; }
+  .kv { display: flex; gap: 10px; align-items: baseline; padding: 5px 2px; flex-wrap: wrap; }
+  .kv .v { font-size: 12.5px; font-weight: 700; word-break: break-word; }
+  .kv .v.halt { color: var(--red); }
+  .block { margin-top: 10px; min-width: 0; }
+  .block > .k { margin-bottom: 4px; display: block; }
+  pre.hex {
+    margin: 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; color: #cfe3ff; font-family: var(--mono); font-size: 12px;
+    white-space: pre-wrap; word-break: break-all; max-height: 180px; overflow-y: auto;
+  }
+  pre.hex.empty { color: var(--dim); }
+  .log {
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 10px; margin-bottom: 6px; word-break: break-all;
+  }
+  .log-line { font-size: 11.5px; color: #cfe3ff; white-space: pre-wrap; }
+  .log-line:first-child { color: var(--accent); }
+  .muted-note { color: var(--muted); font-size: 12px; padding: 4px 0; }
+  details.trace summary {
+    cursor: pointer; color: var(--muted); font-size: 10.5px; text-transform: uppercase;
+    letter-spacing: 0.09em; font-weight: 700; margin-bottom: 6px; user-select: none;
+  }
+  details.trace summary:hover { color: var(--text); }
+  .table-wrap {
+    overflow: auto; max-height: 430px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--code-bg);
+  }
+  table.trace-table { border-collapse: collapse; width: 100%; font-size: 11.5px; }
+  table.trace-table th {
+    position: sticky; top: 0; z-index: 1; background: #101624; color: var(--muted);
+    text-align: left; padding: 5px 8px; font-weight: 700; font-size: 10px;
+    text-transform: uppercase; letter-spacing: 0.07em; border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  table.trace-table td { padding: 4px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.035); white-space: nowrap; }
+  table.trace-table tr:last-child td { border-bottom: 0; }
+  table.trace-table td.num { text-align: right; font-variant-numeric: tabular-nums; color: #b9c4d9; }
+  table.trace-table td.dim { color: var(--dim); }
+  table.trace-table td.op { font-weight: 700; color: #dfe6f4; }
+  table.trace-table td.op.hot { color: var(--accent); }
+  table.trace-table td.op.acc { color: var(--cyan); }
+  table.trace-table td.op.bad { color: var(--red); }
+  table.trace-table td.top { color: #93a7c7; }
+  .table-foot { margin-top: 6px; color: var(--muted); font-size: 11px; }
+
+  /* ---- bloodwork ---- */
+  .left-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .bw-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .bw-score { font-size: 22px; font-weight: 700; color: #f2eeff; font-variant-numeric: tabular-nums; }
+  .bw-summary { color: var(--muted); font-size: 11.5px; }
+  .bw-finding {
+    background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--line-2);
+    border-radius: 9px; padding: 8px 10px; margin-bottom: 7px;
+  }
+  .bw-finding.bleed { border-left-color: var(--red); }
+  .bw-finding.warn { border-left-color: var(--amber); }
+  .bw-finding.info { border-left-color: var(--cyan); }
+  .bw-finding-head { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; margin-bottom: 4px; }
+  .bw-finding-id { font-weight: 700; color: #dfe6f4; }
+  .bw-finding-title { color: var(--muted); font-size: 12px; }
+  .bw-line { font-size: 11.5px; color: #b9c4d9; margin: 3px 0; word-break: break-word; }
+  .bw-line b { color: var(--dim); font-weight: 700; text-transform: uppercase; font-size: 10px; letter-spacing: 0.07em; margin-right: 4px; }
+  .bw-line.evidence { color: #93a7c7; }
+  .pill.bleed { color: var(--red); background: rgba(248, 113, 113, 0.12); border: 1px solid rgba(248, 113, 113, 0.42); }
+  .pill.info { color: var(--cyan); background: rgba(103, 232, 249, 0.10); border: 1px solid rgba(103, 232, 249, 0.35); }
+
+  /* ---- footer ---- */
+  footer.foot {
+    max-width: 1320px; margin: 0 auto; padding: 0 24px 26px;
+    display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    color: var(--dim); font-size: 11px;
+  }
+
+  @media (max-width: 1080px) {
+    .layout { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 760px) {
+    .result-grid.compare { grid-template-columns: minmax(0, 1fr); }
+    .row2 { grid-template-columns: minmax(0, 1fr); }
+    .meta { text-align: left; }
+    header.top, main, footer.foot { padding-left: 14px; padding-right: 14px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="8.2" stroke="#a78bfa" stroke-width="1.6"/>
+        <circle cx="12" cy="12" r="3.4" fill="#7c6cf2"/>
+        <circle cx="17.4" cy="6.6" r="1.7" fill="#67e8f9"/>
+      </svg>
+    </div>
+    <div>
+      <h1>Monocyte <span class="tag">pre-alpha</span></h1>
+      <p class="sub">Run Monad in your browser — a Monad-exact (<code>MONAD_TEN</code>) EVM written in pure Blood and compiled to a zero-import WebAssembly module. Everything runs locally on this page.</p>
+    </div>
+  </div>
+  <div class="meta" id="wasm-meta">loading wasm…</div>
+</header>
+
+<main>
+  <section class="card presets-card">
+    <div class="card-head">
+      <h2>Experiments</h2>
+      <span class="hint">click a preset, then edit anything · Ctrl/⌘+Enter to run</span>
+    </div>
+    <div id="presets" class="presets"></div>
+    <p id="preset-note" class="preset-note"></p>
+  </section>
+
+  <div class="layout">
+    <div class="left-col">
+    <section class="card editor-card" id="editor-card">
+      <div class="card-head">
+        <h2>Bytecode</h2>
+        <div class="seg" id="spec-seg" role="group" aria-label="EVM spec">
+          <button type="button" data-spec="monad" class="active">Monad</button>
+          <button type="button" data-spec="cancun">Cancun</button>
+        </div>
+      </div>
+
+      <label class="field">
+        <span>Bytecode (hex)</span>
+        <textarea id="code" spellcheck="false" rows="3" placeholder="0x600054"></textarea>
+      </label>
+
+      <div class="row2">
+        <label class="field">
+          <span>Calldata (hex, optional)</span>
+          <input id="calldata" type="text" spellcheck="false" placeholder="0x" />
+        </label>
+        <label class="field gas-field">
+          <span>Gas limit (max 30,000,000)</span>
+          <input id="gas" type="number" min="0" max="30000000" step="1" value="100000" />
+        </label>
+      </div>
+
+      <label class="field">
+        <span>Storage pre-state (JSON, optional — slots of the target contract)</span>
+        <textarea id="storage" spellcheck="false" rows="2" placeholder='{"0x0": "0x2a"}'></textarea>
+      </label>
+
+      <details id="adv">
+        <summary>Accounts &amp; transaction (optional)</summary>
+        <label class="field">
+          <span>Accounts (JSON array — balance / nonce / code pre-state)</span>
+          <textarea id="accounts" spellcheck="false" rows="5" placeholder='[{"address":"0x…aa","balance":"0xde0b6b3a7640000"}]'></textarea>
+        </label>
+        <label class="field">
+          <span>Tx (JSON object — when set, runs a full transaction: 21,000 intrinsic gas, nonce/balance checks)</span>
+          <textarea id="tx" spellcheck="false" rows="5" placeholder='{"from":"0x…aa","to":"0x…42","value":"0x0","gas":100000}'></textarea>
+        </label>
+      </details>
+
+      <div class="runbar">
+        <label class="check"><input type="checkbox" id="trace" /> Trace opcode steps</label>
+        <label class="check"><input type="checkbox" id="compare" /> Compare Monad vs Cancun</label>
+        <button type="button" id="run" class="primary">Run ▶</button>
+      </div>
+      <div id="form-error" class="form-error" hidden></div>
+    </section>
+
+    <section class="card bloodwork-card" id="bloodwork-card">
+      <div class="card-head">
+        <h2>Bloodwork</h2>
+        <button type="button" id="bw-run" class="chip">Rescan</button>
+      </div>
+      <p class="hint" style="margin: 0 0 8px;">Static Monad-compatibility scan of the bytecode above (<code>monad_bloodwork_json</code>, schema 1).</p>
+      <div id="bloodwork-out" aria-live="polite"></div>
+    </section>
+    </div>
+
+    <section id="results" class="results" aria-live="polite"></section>
+  </div>
+</main>
+
+<footer class="foot">
+  <span>Pre-alpha · simulation only · not audited · never use for consensus or production funds.</span>
+  <span>Monocyte · pure Blood · zero-import WASM</span>
+</footer>
+
+<script src="monocyte.wasm.js"></script>
+<script src="presets.js"></script>
+<script src="wasm_api.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

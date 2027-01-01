@@ -1,0 +1,787 @@
+namespace monocyte
+
+/// High-level Cancun/Constantinople/Frontier EVM engine.
+pub struct Evm {
+    pub spec: SpecId
+    pub block: BlockEnv
+    pub state: WorldState
+    pub trace_enabled: bool
+}
+
+pub fn Evm.new(spec: SpecId) -> Evm {
+    Evm {
+        spec,
+        block: BlockEnv.default(),
+        state: WorldState.new(),
+        trace_enabled: false,
+    }
+}
+
+pub fn Evm.with_env(spec: SpecId, move block: BlockEnv, move state: WorldState) -> Evm {
+    Evm {
+        spec,
+        block: move block,
+        state: move state,
+        trace_enabled: false,
+    }
+}
+
+/// Structural equality for `ExecutionResult` (field-by-field, used by `RecordingResult`'s derived `Eq`).
+impl std.Eq for ExecutionResult {
+    pub fn eq(a: ExecutionResult, b: ExecutionResult) -> bool {
+        if a.tx_invalid != b.tx_invalid
+            || a.gas_used != b.gas_used
+            || a.gas_refunded != b.gas_refunded
+            || a.gas_remaining != b.gas_remaining {
+            return false
+        }
+        if a.created_address != b.created_address {
+            return false
+        }
+        let outcomes_eq: bool = match a.outcome {
+            .Success { reason: ra, output: oa } => match b.outcome {
+                .Success { reason: rb, output: ob } => ra == rb && evm_bytes_eq(oa, ob),
+                _ => false,
+            },
+            .Revert { output: oa } => match b.outcome {
+                .Revert { output: ob } => evm_bytes_eq(oa, ob),
+                _ => false,
+            },
+            .Halt { reason: ra } => match b.outcome {
+                .Halt { reason: rb } => ra == rb,
+                _ => false,
+            },
+        }
+        if !outcomes_eq {
+            return false
+        }
+        if a.logs.len() != b.logs.len() {
+            return false
+        }
+        for i in 0..a.logs.len() {
+            let la = a.logs[i]
+            let lb = b.logs[i]
+            if la.address != lb.address || la.topics.len() != lb.topics.len() || la.data.len() != lb.data.len() {
+                return false
+            }
+            for ti in 0..la.topics.len() {
+                if la.topics[ti] != lb.topics[ti] {
+                    return false
+                }
+            }
+            if !evm_bytes_eq(la.data, lb.data) {
+                return false
+            }
+        }
+        if a.trace.len() != b.trace.len() {
+            return false
+        }
+        for i in 0..a.trace.len() {
+            let ta = a.trace[i]
+            let tb = b.trace[i]
+            if ta.pc != tb.pc || ta.opcode != tb.opcode || ta.gas_remaining != tb.gas_remaining
+                || ta.stack_depth != tb.stack_depth || ta.top != tb.top
+                || ta.mem_size != tb.mem_size || ta.depth != tb.depth {
+                return false
+            }
+        }
+        true
+    }
+}
+
+priv fn evm_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Result of `Evm.transact_recording`: the execution result plus the transaction's access log.
+@derive(Eq)
+pub struct RecordingResult {
+    pub result: ExecutionResult
+    pub access: TxAccess
+}
+
+priv fn rejected_tx_result(reason: HaltReason, gas_limit: u64) -> ExecutionResult {
+    ExecutionResult {
+        outcome: ExecutionOutcome.Halt { reason },
+        tx_invalid: true,
+        gas_used: 0,
+        gas_refunded: 0,
+        gas_remaining: gas_limit,
+        logs: Vec.new<Log>(),
+        created_address: .None,
+        trace: Vec.new<TraceStep>(),
+    }
+}
+
+/// Executes a single raw bytecode frame WITHOUT charging 21,000 transaction intrinsic gas.
+/// Used for Ethereum Foundation VMTests, direct bytecode runs, and raw execution benchmarking.
+pub fn Evm.execute_frame(mut evm: Evm, move frame: CallFrame) -> ExecutionResult {
+    let gas_limit: u64 = frame.gas_limit
+    let empty_al: Vec<AccessListItem> = Vec.new<AccessListItem>()
+    evm.state.begin_tx(evm.spec, frame.caller, frame.address, evm.block.coinbase, empty_al)
+    let cp: Checkpoint = evm.state.checkpoint()
+    let trace: Vec<TraceStep> = Vec.new<TraceStep>()
+
+    let res: FrameResult = run_frame(
+        evm.spec,
+        evm.block,
+        mut evm.state,
+        frame,
+        evm.trace_enabled,
+        mut trace,
+        0,
+    )
+
+    let failed: bool = match res.outcome {
+        .Success { .. } => false
+        .Revert { .. } | .Halt { .. } => true
+    }
+    if failed {
+        evm.state.revert_execution(cp)
+    }
+
+    let raw_used: u64 = gas_limit - res.gas_remaining
+    let refunded: u64 = if failed || evm.spec.has_monad() {
+        0
+    } else {
+        cap_refund(evm.spec, raw_used, evm.state.refund)
+    }
+    let final_used: u64 = raw_used - refunded
+    let final_rem: u64 = gas_limit - final_used
+
+    let logs_out: Vec<Log> = Vec.with_capacity<Log>(evm.state.logs.len())
+    for i in 0..evm.state.logs.len() {
+        let t_copy: Vec<B256> = Vec.with_capacity<B256>(evm.state.logs[i].topics.len())
+        for ti in 0..evm.state.logs[i].topics.len() {
+            t_copy.push(evm.state.logs[i].topics[ti])
+        }
+        let d_copy: Vec<u8> = Vec.with_capacity<u8>(evm.state.logs[i].data.len())
+        d_copy.push_bytes(evm.state.logs[i].data)
+        logs_out.push(Log {
+            address: evm.state.logs[i].address,
+            topics: move t_copy,
+            data: move d_copy,
+        })
+    }
+    evm.state.finalize_tx(evm.spec)
+
+    ExecutionResult {
+        outcome: move res.outcome,
+        tx_invalid: false,
+        gas_used: final_used,
+        gas_refunded: refunded,
+        gas_remaining: final_rem,
+        logs: move logs_out,
+        created_address: .None,
+        trace: move trace,
+    }
+}
+
+/// Core transaction runner with optional state commit (`commit = true` mutates `evm.state`,
+/// `commit = false` rolls back all state changes after execution — matching `revm`'s `transact()`).
+priv fn Evm.transact_inner(mut evm: Evm, move tx: TxEnv, commit: bool) -> ExecutionResult {
+    let is_create: bool = tx.to.is_none()
+    let is_blob_tx: bool = tx.max_fee_per_blob_gas.is_some()
+
+    // Pre-execution validation BEFORE any state mutation:
+    // 0. EIP-7702 (type 4): Monad only, non-empty auth list, system sender may not be an authority.
+    let sender_is_authority: bool = false
+    if tx.is_type4_tx {
+        if !evm.spec.has_monad() || is_create || tx.auth_list.len() == 0 {
+            return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        }
+        for ai in 0..tx.auth_list.len() {
+            if recover_authority(tx.auth_list[ai]) is .Some(authority) {
+                if authority == SYSTEM_SENDER_ADDRESS {
+                    return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+                }
+                if authority == tx.caller {
+                    sender_is_authority = true
+                }
+            }
+        }
+    }
+
+    // 0b. EIP-4844 Type 3 blob transaction validation.
+    let max_blob_fee: blood_u256.U256 = blood_u256.ZERO
+    let total_blob_gas: u64 = 0
+    if is_blob_tx {
+        if !evm.spec.has_cancun() || evm.spec.has_monad() || is_create {
+            return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        }
+        let n_blobs: u64 = tx.blob_hashes.len()
+        if n_blobs == 0 || n_blobs > MAX_BLOBS_PER_BLOCK {
+            return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        }
+        for bi in 0..n_blobs {
+            let v_byte: u8 = ((tx.blob_hashes[bi].value.w3 >> 56) & 0xFFu64).to_u8()
+            if v_byte != KZG_VERSIONED_HASH_VERSION {
+                return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+            }
+        }
+        max_blob_fee = tx.max_fee_per_blob_gas ?? blood_u256.ZERO
+        if blood_u256.lt(max_blob_fee, evm.block.blob_basefee) {
+            return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        }
+        total_blob_gas = n_blobs * GAS_PER_BLOB
+    }
+
+    // 0c. Block gas allowance: tx.gas_limit <= block.gas_limit
+    if blood_u256.gt(blood_u256.U256.from_u64(tx.gas_limit), evm.block.gas_limit) {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
+    // 0d. Monad (`MONAD_TEN`): EIP-7825-style per-transaction gas cap is 30,000,000 (not 16,777,216).
+    if evm.spec.has_monad() && tx.gas_limit > 30_000_000 {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
+    // 1. EIP-3860 initcode size limit
+    if is_create && evm.spec.has_cancun() && tx.data.len() > max_initcode_size(evm.spec) {
+        return rejected_tx_result(HaltReason.CreateInitCodeSizeLimit, tx.gas_limit)
+    }
+
+    // 2. Intrinsic gas (21000 + calldata + create + EIP-2930 access lists + EIP-7702 auths)
+    let intrinsic: u64 = tx_intrinsic_gas(evm.spec, is_create, tx.data, tx.access_list)
+        ?? return rejected_tx_result(HaltReason.OutOfGas, tx.gas_limit)
+    if tx.is_type4_tx {
+        let auth_count: u64 = tx.auth_list.len()
+        if auth_count > (std.u64.MAX - intrinsic) / 25_000u64 {
+            return rejected_tx_result(HaltReason.OutOfGas, tx.gas_limit)
+        }
+        intrinsic += auth_count * 25_000u64
+    }
+    if tx.gas_limit < intrinsic {
+        return rejected_tx_result(HaltReason.OutOfGas, tx.gas_limit)
+    }
+
+    // 2b. EIP-7623 calldata floor — a validity check only on Monad (gas is charged on the limit anyway).
+    if evm.spec.has_monad() {
+        let floor: u64 = calldata_floor_gas(tx.data)
+            ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        if tx.gas_limit < floor {
+            return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        }
+    }
+
+    // 3. EIP-3607: reject transactions from senders with deployed code (valid 7702 designators allowed)
+    if evm.state.code_len(tx.caller) != 0 {
+        if !evm.spec.has_monad() || !evm.state.is_delegated_account(tx.caller) {
+            return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        }
+    }
+
+    // 4. EIP-2681: sender nonce must be < u64::MAX, and tx.nonce must match sender nonce
+    let sender_nonce: u64 = evm.state.nonce_of(tx.caller)
+    if sender_nonce == std.u64.MAX || tx.nonce != sender_nonce {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
+    // 5. EIP-1559 fee validation and effective gas price calculation.
+    let max_fee_per_gas: blood_u256.U256 = tx.gas_price
+    let effective_gas_price: blood_u256.U256 = tx.gas_price
+    match tx.max_priority_fee_per_gas {
+        .Some(max_priority_fee) => {
+            if blood_u256.gt(max_priority_fee, max_fee_per_gas) {
+                return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+            }
+            if evm.spec.has_cancun() {
+                if blood_u256.lt(max_fee_per_gas, evm.block.basefee) {
+                    return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+                }
+                let max_tip: blood_u256.U256 = blood_u256.wrapping_sub(max_fee_per_gas, evm.block.basefee)
+                let tip: blood_u256.U256 = if blood_u256.lt(max_priority_fee, max_tip) {
+                    max_priority_fee
+                } else {
+                    max_tip
+                }
+                effective_gas_price = blood_u256.wrapping_add(evm.block.basefee, tip)
+            }
+        }
+        .None => {
+            if evm.spec.has_cancun() && blood_u256.lt(max_fee_per_gas, evm.block.basefee) {
+                return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+            }
+        }
+    }
+
+    // 6. Checked balance sufficiency.
+    //    Monad (monad-revm `validate_monad_against_state_and_deduct_caller`): reject only when
+    //    balance < gas_limit * effective_gas_price. Neither tx.value nor the max_fee_per_gas
+    //    ceiling is part of tx validity; a value transfer the sender cannot afford fails during
+    //    execution instead (audit repro: block 37735611 tx 31).
+    //    Ethereum: balance >= tx.value + gas_limit * max_fee_per_gas + blob max fee.
+    let required_balance: blood_u256.U256 = if evm.spec.has_monad() {
+        blood_u256.checked_mul(
+            blood_u256.U256.from_u64(tx.gas_limit),
+            effective_gas_price,
+        ) ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    } else {
+        let max_gas_fee: blood_u256.U256 = blood_u256.checked_mul(
+            blood_u256.U256.from_u64(tx.gas_limit),
+            max_fee_per_gas,
+        ) ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        let max_blob_cost: blood_u256.U256 = if is_blob_tx {
+            blood_u256.checked_mul(blood_u256.U256.from_u64(total_blob_gas), max_blob_fee)
+                ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        } else {
+            blood_u256.ZERO
+        }
+        let val_plus_gas: blood_u256.U256 = blood_u256.checked_add(tx.value, max_gas_fee)
+            ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        blood_u256.checked_add(val_plus_gas, max_blob_cost)
+            ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+    if blood_u256.lt(evm.state.balance_of(tx.caller), required_balance) {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
+    // Actual upfront deduction uses `effective_gas_price` + burned `blob_basefee * total_blob_gas`.
+    let actual_gas_upfront: blood_u256.U256 = blood_u256.wrapping_mul(
+        blood_u256.U256.from_u64(tx.gas_limit),
+        effective_gas_price,
+    )
+    let actual_blob_cost: blood_u256.U256 = if is_blob_tx {
+        blood_u256.wrapping_mul(blood_u256.U256.from_u64(total_blob_gas), evm.block.blob_basefee)
+    } else {
+        blood_u256.ZERO
+    }
+    let upfront_deduct: blood_u256.U256 = blood_u256.wrapping_add(actual_gas_upfront, actual_blob_cost)
+
+    let target: Address = match tx.to {
+        .Some(a) => a
+        .None => compute_create_address(tx.caller, sender_nonce)
+    }
+
+    evm.state.begin_tx(evm.spec, tx.caller, target, evm.block.coinbase, tx.access_list)
+    let outer_cp: Checkpoint = evm.state.checkpoint()
+
+    // Deduct upfront gas + blob fee and increment sender nonce (persist even on revert/halt).
+    evm.state.sub_balance(tx.caller, upfront_deduct)
+    let _prev_nonce = evm.state.inc_nonce(tx.caller)
+
+    // Apply EIP-7702 authorization list (persists even if execution reverts). Invalid entries skip.
+    if tx.is_type4_tx {
+        let chain_id: blood_u256.U256 = evm.block.chain_id
+        for ai in 0..tx.auth_list.len() {
+            let _applied: bool = apply_authorization(mut evm.state, chain_id, tx.auth_list[ai])
+        }
+    }
+    // Warm the tx recipient's delegation target (after authorizations).
+    if evm.spec.has_monad() && !is_create {
+        if evm.state.delegated_target_of(target) is .Some(delegate) {
+            let _warm: bool = evm.state.warm_address(delegate)
+        }
+    }
+    // Initialize the reserve-balance tracker (post-auth code, pre-execution).
+    if evm.spec.has_monad() {
+        let sender_is_delegated: bool = evm.state.is_delegated_account(tx.caller)
+        let sender_can_dip: bool = !sender_is_delegated && !sender_is_authority
+        // MonadNine+ `allow_init_selfdestruct_exemption` (monad-revm reserve_balance/tracker.rs).
+        evm.state.reserve_allow_init_selfdestruct = evm.spec.has_monad_nine()
+        reserve_init(mut evm.state, tx.caller, effective_gas_price, tx.gas_limit, sender_can_dip)
+    }
+
+    let exec_gas_limit: u64 = tx.gas_limit - intrinsic
+    let cp: Checkpoint = evm.state.checkpoint()
+    let trace: Vec<TraceStep> = Vec.new<TraceStep>()
+
+    let outcome: ExecutionOutcome = ExecutionOutcome.Success { reason: SuccessReason.Stop, output: Vec.new<u8>() }
+    let gas_rem: u64 = exec_gas_limit
+    let created: Option<Address> = .None
+
+    if is_create {
+        // EIP-684 + EIP-7610: check collision BEFORE touching/incrementing/deploying on `target`!
+        if evm.state.has_create_collision(target) {
+            evm.state.revert_execution(cp)
+            outcome = ExecutionOutcome.Halt { reason: HaltReason.CreateCollision }
+            gas_rem = 0
+        } else {
+            let _idx = evm.state.touch_account(target, true)
+            if evm.spec.has_spurious_dragon() {
+                let _n = evm.state.inc_nonce(target)
+            }
+            if !evm.state.transfer(tx.caller, target, tx.value) {
+                evm.state.revert_execution(cp)
+                outcome = ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }
+                gas_rem = 0
+            } else {
+                let jd: Vec<u8> = analyze_jumpdests(tx.data)
+                let frame: CallFrame = CallFrame {
+                    address: target,
+                    caller: tx.caller,
+                    code_address: target,
+                    origin: tx.origin,
+                    value: tx.value,
+                    gas_price: effective_gas_price,
+                    calldata: Vec.new<u8>(),
+                    code: move tx.data,
+                    jumpdests: move jd,
+                    blob_hashes: move tx.blob_hashes,
+                    gas_limit: exec_gas_limit,
+                    is_static: false,
+                    depth: 0,
+                }
+                let res: FrameResult = run_frame(
+                    evm.spec,
+                    evm.block,
+                    mut evm.state,
+                    frame,
+                    evm.trace_enabled,
+                    mut trace,
+                    0,
+                )
+                match move res.outcome {
+                    .Success { output, .. } => {
+                        let dep_len: u64 = output.len()
+                        let invalid_ef: bool = evm.spec.has_cancun() && dep_len > 0 && output[0] == 0xEFu8
+                        let too_big: bool = evm.spec.has_spurious_dragon() && dep_len > max_code_size(evm.spec)
+                        let deposit_gas: u64 = dep_len * GAS_CODE_DEPOSIT_PER_BYTE
+                        if invalid_ef {
+                            evm.state.revert_execution(cp)
+                            outcome = ExecutionOutcome.Halt { reason: HaltReason.InvalidCodePrefix }
+                            gas_rem = 0
+                        } else if too_big {
+                            evm.state.revert_execution(cp)
+                            outcome = ExecutionOutcome.Halt { reason: HaltReason.CreateContractSizeLimit }
+                            gas_rem = 0
+                        } else if res.gas_remaining < deposit_gas {
+                            evm.state.revert_execution(cp)
+                            outcome = ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }
+                            gas_rem = 0
+                        } else {
+                            evm.state.deploy_code(target, output)
+                            gas_rem = res.gas_remaining - deposit_gas
+                            outcome = ExecutionOutcome.Success { reason: SuccessReason.Return, output: move output }
+                            created = .Some(target)
+                        }
+                    }
+                    .Revert { output } => {
+                        evm.state.revert_execution(cp)
+                        gas_rem = res.gas_remaining
+                        outcome = ExecutionOutcome.Revert { output: move output }
+                    }
+                    .Halt { reason } => {
+                        evm.state.revert_execution(cp)
+                        gas_rem = 0
+                        outcome = ExecutionOutcome.Halt { reason }
+                    }
+                }
+            }
+        }
+    } else {
+        if !evm.state.transfer(tx.caller, target, tx.value) {
+            evm.state.revert_execution(cp)
+            outcome = ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }
+            gas_rem = 0
+        } else if is_precompile(evm.spec, target) {
+            if evm.spec.has_monad_nine() && is_reserve_balance_precompile(target) {
+                let rp: ReservePrecompileOutcome = reserve_precompile_call(
+                    exec_gas_limit,
+                    tx.data,
+                    tx.value,
+                    false,
+                    true,
+                    false,
+                    evm.state.reserve_has_violation(),
+                )
+                match move rp {
+                    .Ok { gas_used, output } => {
+                        gas_rem = exec_gas_limit - gas_used
+                        outcome = ExecutionOutcome.Success { reason: SuccessReason.Return, output: move output }
+                    }
+                    .Revert { output } => {
+                        evm.state.revert_execution(cp)
+                        gas_rem = 0
+                        outcome = ExecutionOutcome.Revert { output: move output }
+                    }
+                    .OutOfGas => {
+                        evm.state.revert_execution(cp)
+                        gas_rem = 0
+                        outcome = ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }
+                    }
+                }
+            } else {
+                let p_res: PrecompileOutcome = execute_precompile(evm.spec, target, tx.data, exec_gas_limit)
+                match move p_res {
+                    .Ok { gas_used, output } => {
+                        gas_rem = exec_gas_limit - gas_used
+                        outcome = ExecutionOutcome.Success { reason: SuccessReason.Return, output: move output }
+                    }
+                    .OutOfGas => {
+                        evm.state.revert_execution(cp)
+                        gas_rem = 0
+                        outcome = ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }
+                    }
+                    .Error => {
+                        evm.state.revert_execution(cp)
+                        gas_rem = 0
+                        outcome = ExecutionOutcome.Halt { reason: HaltReason.PrecompileError }
+                    }
+                }
+            }
+        } else {
+            // `copy_code` records a `Code{target}` read when access logging is enabled.
+            let code_vec: Vec<u8> = evm.state.copy_code(target)
+            let jd_vec: Vec<u8> = Vec.new<u8>()
+            if !code_vec.is_empty() {
+                if evm.state.account_index.get_view(target) is .Some(idx) {
+                    jd_vec.push_bytes(evm.state.accounts[idx].jumpdests)
+                }
+            }
+            let code_addr: Address = target
+            let delegated_handled: bool = false
+            if evm.spec.has_monad() && is_delegation_designator(code_vec.view_of()) {
+                let del_addr: Address = delegation_target(code_vec.view_of()) ?? ZERO_ADDRESS
+                if is_precompile(evm.spec, del_addr) {
+                    delegated_handled = true
+                    if is_monad_native_precompile(del_addr) {
+                        // Authority delegated to a Monad precompile: whole tx reverts with empty output.
+                        evm.state.revert_execution(cp)
+                        gas_rem = 0
+                        outcome = ExecutionOutcome.Revert { output: Vec.new<u8>() }
+                    } else {
+                        // Authority delegated to an Ethereum precompile: empty success, no execution gas.
+                        gas_rem = exec_gas_limit
+                        outcome = ExecutionOutcome.Success { reason: SuccessReason.Return, output: Vec.new<u8>() }
+                    }
+                } else {
+                    code_vec = evm.state.copy_code(del_addr)
+                    jd_vec = Vec.new<u8>()
+                    if !code_vec.is_empty() {
+                        if evm.state.account_index.get_view(del_addr) is .Some(didx) {
+                            jd_vec.push_bytes(evm.state.accounts[didx].jumpdests)
+                        }
+                    }
+                    code_addr = del_addr
+                }
+            }
+            if !delegated_handled {
+                if code_vec.is_empty() {
+                    gas_rem = exec_gas_limit
+                    outcome = ExecutionOutcome.Success { reason: SuccessReason.Stop, output: Vec.new<u8>() }
+                } else {
+                    let frame: CallFrame = CallFrame {
+                        address: target,
+                        caller: tx.caller,
+                        code_address: code_addr,
+                        origin: tx.origin,
+                        value: tx.value,
+                        gas_price: effective_gas_price,
+                        calldata: move tx.data,
+                        code: move code_vec,
+                        jumpdests: move jd_vec,
+                        blob_hashes: move tx.blob_hashes,
+                        gas_limit: exec_gas_limit,
+                        is_static: false,
+                        depth: 0,
+                    }
+                    let res: FrameResult = run_frame(
+                        evm.spec,
+                        evm.block,
+                        mut evm.state,
+                        frame,
+                        evm.trace_enabled,
+                        mut trace,
+                        0,
+                    )
+                    match move res.outcome {
+                        .Success { reason, output } => {
+                            gas_rem = res.gas_remaining
+                            outcome = ExecutionOutcome.Success { reason, output: move output }
+                        }
+                        .Revert { output } => {
+                            evm.state.revert_execution(cp)
+                            gas_rem = res.gas_remaining
+                            outcome = ExecutionOutcome.Revert { output: move output }
+                        }
+                        .Halt { reason } => {
+                            evm.state.revert_execution(cp)
+                            gas_rem = 0
+                            outcome = ExecutionOutcome.Halt { reason }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reserve-balance adjudication at root-frame end (Monad): a violation rolls back execution
+    // state (fees, nonce, authorizations persist) and surfaces as ReserveBalanceViolation.
+    if evm.state.reserve_active {
+        let violated: bool = evm.state.reserve_has_violation() || evm.state.reserve_reverted_violation
+        if violated {
+            let was_halt: bool = match outcome {
+                .Halt { .. } => true
+                _ => false
+            }
+            evm.state.revert(cp)
+            if is_create || was_halt {
+                gas_rem = 0
+            }
+            outcome = ExecutionOutcome.Halt { reason: HaltReason.ReserveBalanceViolation }
+            created = .None
+        }
+        reserve_finish(mut evm.state)
+    }
+
+    let raw_used: u64 = tx.gas_limit - gas_rem
+    let failed: bool = match outcome {
+        .Success { .. } => false
+        .Revert { .. } | .Halt { .. } => true
+    }
+    // Monad charges on gas LIMIT: the sender paid `gas_limit * effective_gas_price` upfront with no
+    // unused-gas refund and no EIP-3529 refund counter; settlement only pays the beneficiary.
+    let refunded: u64 = if evm.spec.has_monad() || failed {
+        0
+    } else {
+        cap_refund(evm.spec, raw_used, evm.state.refund)
+    }
+    let final_used: u64 = raw_used - refunded
+    let final_rem: u64 = tx.gas_limit - final_used
+
+    if evm.spec.has_monad() {
+        let tip_price_m: blood_u256.U256 = blood_u256.wrapping_sub(effective_gas_price, evm.block.basefee)
+        let coinbase_fee_m: blood_u256.U256 = blood_u256.wrapping_mul(
+            blood_u256.U256.from_u64(tx.gas_limit),
+            tip_price_m,
+        )
+        evm.state.add_balance(evm.block.coinbase, coinbase_fee_m)
+    } else {
+        // Refund unused gas (`final_rem * effective_gas_price`) to caller and credit coinbase tip.
+        let refund_wei: blood_u256.U256 = blood_u256.wrapping_mul(
+            blood_u256.U256.from_u64(final_rem),
+            effective_gas_price,
+        )
+        evm.state.add_balance(tx.caller, refund_wei)
+
+        let tip_price: blood_u256.U256 = if evm.spec.has_cancun() {
+            blood_u256.wrapping_sub(effective_gas_price, evm.block.basefee)
+        } else {
+            effective_gas_price
+        }
+        let coinbase_fee: blood_u256.U256 = blood_u256.wrapping_mul(
+            blood_u256.U256.from_u64(final_used),
+            tip_price,
+        )
+        evm.state.add_balance(evm.block.coinbase, coinbase_fee)
+    }
+    if evm.spec.has_spurious_dragon() {
+        // EIP-161: coinbase is always touched at tx settlement even if tip == 0.
+        let _cb = evm.state.touch_account(evm.block.coinbase, false)
+    }
+
+    let logs_out: Vec<Log> = Vec.with_capacity<Log>(evm.state.logs.len())
+    for i in 0..evm.state.logs.len() {
+        let t_copy: Vec<B256> = Vec.with_capacity<B256>(evm.state.logs[i].topics.len())
+        for ti in 0..evm.state.logs[i].topics.len() {
+            t_copy.push(evm.state.logs[i].topics[ti])
+        }
+        let d_copy: Vec<u8> = Vec.with_capacity<u8>(evm.state.logs[i].data.len())
+        d_copy.push_bytes(evm.state.logs[i].data)
+        logs_out.push(Log {
+            address: evm.state.logs[i].address,
+            topics: move t_copy,
+            data: move d_copy,
+        })
+    }
+
+    // Access-log writes collected by an optimistic (`commit = false`) recording run must survive
+    // the final rollback: snapshot the tail beyond `outer_cp`, revert, then re-append it.
+    let keep_access: bool = evm.state.access_enabled
+    let saved_writes: Vec<AccessKey> = Vec.with_capacity<AccessKey>(evm.state.access_writes.len())
+    if keep_access {
+        let base_len: u64 = outer_cp.access_writes_len
+        let end_len: u64 = evm.state.access_writes.len()
+        let ai: u64 = base_len
+        while ai < end_len {
+            saved_writes.push(evm.state.access_writes[ai])
+            ai += 1
+        }
+    }
+
+    if commit {
+        evm.state.finalize_tx(evm.spec)
+    } else {
+        evm.state.revert(outer_cp)
+        evm.state.transient.clear()
+        evm.state.tx_original_storage.clear()
+        evm.state.journal.clear()
+        if keep_access {
+            for ai in 0..saved_writes.len() {
+                evm.state.access_writes.push(saved_writes[ai])
+            }
+        }
+    }
+
+    ExecutionResult {
+        outcome: move outcome,
+        tx_invalid: false,
+        gas_used: final_used,
+        gas_refunded: refunded,
+        gas_remaining: final_rem,
+        logs: move logs_out,
+        created_address: created,
+        trace: move trace,
+    }
+}
+
+/// Executes a full Ethereum transaction and commits state mutations to `evm.state`.
+pub fn Evm.transact(mut evm: Evm, move tx: TxEnv) -> ExecutionResult {
+    evm.transact_inner(move tx, true)
+}
+
+/// Executes a full Ethereum transaction (validation, gas accounting, execution, logs) without
+/// committing state changes to `evm.state` — symmetric to `revm`'s non-committing `Evm::transact()`.
+pub fn Evm.transact_readonly(mut evm: Evm, move tx: TxEnv) -> ExecutionResult {
+    evm.transact_inner(move tx, false)
+}
+
+/// Runs a full tx with state-access recording. `commit = true` mutates `evm.state` like
+/// `transact`; `commit = false` leaves state as before the tx (like `transact_readonly`), yet the
+/// returned access log still holds the optimistic execution's reads and non-reverted writes
+/// (validation reads, fee settlement writes — sender balance, sender nonce, coinbase balance —
+/// and all committed execution writes). The log is cleared at the start of every tx.
+pub fn Evm.transact_recording(mut evm: Evm, move tx: TxEnv, commit: bool) -> RecordingResult {
+    evm.state.begin_access_log()
+    let result: ExecutionResult = evm.transact_inner(move tx, commit)
+    let access: TxAccess = evm.state.end_access_log()
+    RecordingResult { result: move result, access: move access }
+}
+
+/// Convenience one-shot bytecode runner (raw frame execution without 21,000 tx intrinsic gas).
+pub fn run_bytecode(spec: SpecId, code: [u8], calldata: [u8], gas_limit: u64) -> ExecutionResult {
+    let evm: Evm = Evm.new(spec)
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let code_vec: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    code_vec.push_bytes(code)
+    let jd: Vec<u8> = analyze_jumpdests(code)
+    let cd_vec: Vec<u8> = Vec.with_capacity<u8>(calldata.len())
+    cd_vec.push_bytes(calldata)
+    let frame: CallFrame = CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: move cd_vec,
+        code: move code_vec,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<B256>(),
+        gas_limit,
+        is_static: false,
+        depth: 0,
+    }
+    evm.execute_frame(move frame)
+}

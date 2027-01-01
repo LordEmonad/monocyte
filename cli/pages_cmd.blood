@@ -1,0 +1,304 @@
+namespace cyte
+
+// =============================================================================
+// `cyte pages <txhash> [--rpc URL] [--json] [--top N] [--pages] [--advice]`
+//
+// Fetches one Monad mainnet transaction with its prestateTracer snapshot
+// (cli/rpc.blood: fetch_tx_replay_checked), replays it under the historical rules with
+// opcode tracing enabled, and reports the MIP-8 storage-page heat map / gas
+// attribution from monad_pages.blood (analyze_pages_from_result).
+//
+// With --advice, appends a page-packing advice section (upper-bound heuristic from
+// monad_pages.advise_pages_from_result); --json carries it as an additive "advice"
+// array after the existing "pages" array.
+// =============================================================================
+
+const PAGES_DEFAULT_TOP: u64 = 10
+const PAGES_ADVICE_DEFAULT_TOP: u64 = 8
+const PAGES_MAX_TOP: u64 = 100_000
+
+fn pages_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: cyte pages <txhash> [--rpc URL] [--json] [--top N] [--pages] [--advice]")
+}
+
+/// Formats a u64 with thousands separators (e.g. 64800 → "64,800").
+fn pages_format_u64_commas(v: u64) -> str {
+    let digits: str = "${v}"
+    let n: u64 = digits.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + n / 3u64)
+    for i in 0..n {
+        if i > 0 && ((n - i) % 3u64) == 0 {
+            buf.push_byte(',')
+        }
+        buf.push_byte(digits.byte(i))
+    }
+    buf.to_str() ?? ""
+}
+
+/// One additive `"advice"` array element for `cyte pages --json`.
+pub fn pages_format_advice_json(a: monocyte.ContractAdvice) -> str {
+    let j: str = "{"
+    j.push("\"address\":\"${a.address.to_hex()}\"")
+    j.push(",\"distinct_slots\":${a.distinct_slots}")
+    j.push(",\"distinct_pages\":${a.distinct_pages}")
+    j.push(",\"min_pages\":${a.min_pages}")
+    j.push(",\"cold_loads\":${a.cold_loads}")
+    j.push(",\"surplus_pages\":${a.surplus_pages}")
+    j.push(",\"est_wasted_cold_loads\":${a.est_wasted_cold_loads}")
+    j.push(",\"est_saving_gas\":${a.est_saving_gas}")
+    j.push(",\"storage_gas\":${a.storage_gas}")
+    j.push("}")
+    j
+}
+
+/// Human-readable page-packing advice section (`cyte pages --advice`).
+pub fn pages_print_advice(
+    advice: [monocyte.ContractAdvice],
+    top_n: u64,
+    gas_used: u64,
+) needs { std.sys.Stdio } {
+    block_write_line("PAGE PACKING ADVICE (upper bound — co-locating hot slots into fewer 128-slot pages)")
+    let total_saving: u64 = 0
+    for i in 0..advice.len() {
+        total_saving += advice[i].est_saving_gas
+    }
+    if advice.len() == 0 {
+        block_write_line("(no storage contracts touched)")
+    } else {
+        let h_contract: str = block_pad_right("contract", 46)
+        let h_slots: str = block_pad_left("slots", 5)
+        let h_pages: str = block_pad_left("pages", 5)
+        let h_min: str = block_pad_left("min", 3)
+        let h_cold: str = block_pad_left("cold", 4)
+        let h_save: str = block_pad_left("est. save", 13)
+        block_write_line("${h_contract}${h_slots}  ${h_pages}  ${h_min}  ${h_cold}  ${h_save}")
+        let shown: u64 = if top_n == 0 || top_n > advice.len() { advice.len() } else { top_n }
+        for i in 0..shown {
+            let a: monocyte.ContractAdvice = advice[i].clone()
+            let c_addr: str = block_pad_right(a.address.to_hex(), 46)
+            let c_slots: str = block_pad_left("${a.distinct_slots}", 5)
+            let c_pages: str = block_pad_left("${a.distinct_pages}", 5)
+            let c_min: str = block_pad_left("${a.min_pages}", 3)
+            let c_cold: str = block_pad_left("${a.cold_loads}", 4)
+            let c_save: str = block_pad_left("${pages_format_u64_commas(a.est_saving_gas)} gas", 13)
+            block_write_line("${c_addr}${c_slots}  ${c_pages}  ${c_min}  ${c_cold}  ${c_save}")
+        }
+        if advice.len() > shown {
+            block_write_line("(showing top ${shown} of ${advice.len()} contracts by est. saving; use --top N)")
+        }
+    }
+    let pct: str = block_format_pct(total_saving, gas_used)
+    block_write_line("total est. saving: ${pages_format_u64_commas(total_saving)} gas (${pct} of gas_used=${gas_used}) — upper bound if hot slots co-located")
+}
+
+pub fn cmd_pages(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t_start: u64 = std.perf.now_ns()
+    let tx_hash: str = ""
+    let rpc_url: str = ""
+    let json_out: bool = false
+    let top_n: u64 = PAGES_DEFAULT_TOP
+    let top_explicit: bool = false
+    let show_all: bool = false
+    let advice_out: bool = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rpc" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --rpc")
+                return 2u8
+            }
+            rpc_url = args[i + 1].clone()
+            i += 2
+        } else if arg == "--json" {
+            json_out = true
+            i += 1
+        } else if arg == "--pages" {
+            show_all = true
+            i += 1
+        } else if arg == "--advice" {
+            advice_out = true
+            i += 1
+        } else if arg == "--top" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("cyte: missing value for --top")
+                return 2u8
+            }
+            let parsed: u64 = std.num.parse_u64(args[i + 1]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cyte: invalid --top value '${args[i + 1]}'")
+                    return 2u8
+                }
+            }
+            if parsed == 0 || parsed > PAGES_MAX_TOP {
+                std.sys.Stdio.eprintln("cyte: --top must be in 1..=${PAGES_MAX_TOP}, got ${parsed}")
+                return 2u8
+            }
+            top_n = parsed
+            top_explicit = true
+            i += 2
+        } else if arg == "--help" || arg == "-h" {
+            pages_usage()
+            return 0u8
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("cyte: unknown flag '${arg}'")
+            pages_usage()
+            return 2u8
+        } else if tx_hash == "" {
+            tx_hash = arg.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("cyte: unexpected argument '${arg}'")
+            pages_usage()
+            return 2u8
+        }
+    }
+
+    if tx_hash == "" {
+        pages_usage()
+        return 2u8
+    }
+
+    let data: ReplayTxData = fetch_tx_replay_checked(tx_hash, rpc_url) catch {
+        RpcError { message } => {
+            std.sys.Stdio.eprintln("cyte: ${message}")
+            if json_out {
+                block_write_line("{\"ok\":false,\"command\":\"pages\",\"tx\":\"${rpc_json_escape(tx_hash)}\",\"error\":\"${rpc_json_escape(message)}\"}")
+            }
+            return 1u8
+        }
+    }
+    let fetch_ms: u64 = (std.perf.now_ns() - t_start) / 1_000_000
+
+    let hash: str = data.hash.clone()
+    let block_number: u64 = monocyte.u256_to_u64_opt(data.block.number) ?? 0
+    let block_hex: str = data.block.number.to_hex()
+    let tx_type: u8 = data.tx_type
+    let receipt_status_ok: bool = data.receipt_status_ok
+    let receipt_gas_used: u64 = data.receipt_gas_used
+    let prestate_accounts: u64 = data.prestate_accounts
+    let prestate_slots: u64 = data.prestate_slots
+    let logs_expected: u64 = data.receipt_logs.len()
+
+    let t_replay0: u64 = std.perf.now_ns()
+    let blk_copy: monocyte.BlockEnv = block_copy_block(data.block)
+    let st_copy: monocyte.WorldState = data.state.deep_copy()
+    let replay_spec: monocyte.SpecId = replay_spec_for_header(data.block.timestamp)
+    let evm: monocyte.Evm = monocyte.Evm.with_env(replay_spec, move blk_copy, move st_copy)
+    evm.trace_enabled = true
+    let res: monocyte.ExecutionResult = evm.transact(block_copy_tx(data.tx))
+    let replay_ms: u64 = (std.perf.now_ns() - t_replay0) / 1_000_000
+
+    let logs_match: bool = logs_equal(res.logs, data.receipt_logs)
+    let report: monocyte.PageReport = monocyte.analyze_pages_from_result(replay_spec, res)
+    let advice: Vec<monocyte.ContractAdvice> = monocyte.advise_pages_from_result(replay_spec, res)
+    let tx_invalid: bool = res.tx_invalid
+    let gas_used: u64 = res.gas_used
+    let gas_remaining: u64 = res.gas_remaining
+    let steps: u64 = res.trace.len()
+    let logs_replayed: u64 = res.logs.len()
+
+    let replayed_ok: bool = false
+    let outcome_kind: str = "halt"
+    let outcome_detail: str = ""
+    match res.outcome {
+        .Success { reason, output: _out } => {
+            replayed_ok = true
+            outcome_kind = "success"
+            outcome_detail = "SUCCESS (${std.text.show(reason)})"
+        }
+        .Revert { output: _out } => {
+            outcome_kind = "revert"
+            outcome_detail = "REVERT"
+        }
+        .Halt { reason } => {
+            outcome_kind = "halt"
+            outcome_detail = "HALT (${std.text.show(reason)})"
+        }
+    }
+    let status_match: bool = replayed_ok == receipt_status_ok && !tx_invalid
+    let total_ms: u64 = (std.perf.now_ns() - t_start) / 1_000_000
+    let pct_str: str = block_format_pct(report.total_storage_gas, gas_used)
+
+    if json_out {
+        let j: str = "{"
+        j.push("\"ok\":true")
+        j.push(",\"command\":\"pages\"")
+        j.push(",\"tx\":\"${hash}\"")
+        j.push(",\"type\":${tx_type}")
+        j.push(",\"spec\":\"${audit_spec_name(replay_spec)}\",\"page_model\":\"monad-ten\"")
+        j.push(",\"block\":${block_number}")
+        j.push(",\"block_hex\":\"${block_hex}\"")
+        j.push(",\"status\":\"${outcome_kind}\"")
+        j.push(",\"status_detail\":\"${rpc_json_escape(outcome_detail)}\"")
+        j.push(",\"tx_invalid\":${block_json_bool(tx_invalid)}")
+        j.push(",\"replayed_status_ok\":${block_json_bool(replayed_ok)}")
+        j.push(",\"receipt_status_ok\":${block_json_bool(receipt_status_ok)}")
+        j.push(",\"status_match\":${block_json_bool(status_match)}")
+        j.push(",\"logs_match\":${block_json_bool(logs_match)}")
+        j.push(",\"logs_replayed\":${logs_replayed}")
+        j.push(",\"logs_expected\":${logs_expected}")
+        j.push(",\"gas_used\":${gas_used}")
+        j.push(",\"gas_remaining\":${gas_remaining}")
+        j.push(",\"receipt_gas_used\":${receipt_gas_used}")
+        j.push(",\"step_count\":${steps}")
+        j.push(",\"prestate_accounts\":${prestate_accounts}")
+        j.push(",\"prestate_slots\":${prestate_slots}")
+        j.push(",\"storage_gas\":${report.total_storage_gas}")
+        j.push(",\"storage_gas_pct\":\"${pct_str}\"")
+        j.push(",\"total_gas\":${report.total_gas_used}")
+        j.push(",\"page_count\":${report.page_count}")
+        j.push(",\"timing_ms\":{\"fetch\":${fetch_ms},\"replay\":${replay_ms},\"total\":${total_ms}}")
+        j.push(",\"pages\":[")
+        for pi in 0..report.pages.len() {
+            if pi > 0 {
+                j.push(",")
+            }
+            j.push(block_format_page_json(report.pages[pi], gas_used))
+        }
+        j.push("]")
+        j.push(",\"advice\":[")
+        for ai in 0..advice.len() {
+            if ai > 0 {
+                j.push(",")
+            }
+            j.push(pages_format_advice_json(advice[ai]))
+        }
+        j.push("]}")
+        block_write_line(j)
+        if status_match && logs_match {
+            return 0u8
+        }
+        return 1u8
+    }
+
+    // ---- human-readable report ----
+    block_write_line("tx: ${hash}  type: ${tx_type}  block: ${block_number} (${block_hex})")
+    block_write_line("status: ${outcome_detail}  gas_used=${gas_used} gas_remaining=${gas_remaining} steps=${steps}${if tx_invalid { "  tx_invalid" } else { "" }}")
+    let receipt_status_str: str = if receipt_status_ok { "1 (ok)" } else { "0 (failed)" }
+    block_write_line("receipt: status=${receipt_status_str}  gasUsed=${receipt_gas_used}  match: status=${if status_match { "OK" } else { "MISMATCH" }} logs=${if logs_match { "OK" } else { "MISMATCH" }} (replayed=${logs_replayed} expected=${logs_expected})")
+    block_write_line("prestate: ${prestate_accounts} accounts, ${prestate_slots} slots  | spec: ${audit_spec_name(replay_spec)}  page_model=monad-ten (MIP-8)")
+    block_write_line("storage pages: ${report.page_count} page(s)  storage ops gas = ${report.total_storage_gas} (${pct_str} of gas_used=${gas_used})")
+    if report.page_count == 0 {
+        block_write_line("(no storage pages touched)")
+    } else {
+        let table_top: u64 = if show_all { report.page_count } else { top_n }
+        block_print_pages_table(report.pages, table_top, gas_used, true)
+        if !show_all && report.page_count > top_n {
+            block_write_line("(showing top ${top_n} of ${report.page_count} pages; use --pages for all)")
+        }
+    }
+    block_write_line("timing: fetch=${fetch_ms} ms  replay=${replay_ms} ms  total=${total_ms} ms")
+    if advice_out && !replay_spec.has_mip8_pages() {
+        block_write_line("Historical replay: cold access charges apply to individual slots. MIP-8 page grouping is illustrative only.")
+    } else if advice_out {
+        let advice_top: u64 = if top_explicit { top_n } else { PAGES_ADVICE_DEFAULT_TOP }
+        pages_print_advice(advice.view_of(), advice_top, gas_used)
+    }
+    if status_match && logs_match {
+        0u8
+    } else {
+        1u8
+    }
+}
