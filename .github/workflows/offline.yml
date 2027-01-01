@@ -31,6 +31,26 @@ jobs:
           "BLOOD_STD_STORE=$store" >> $env:GITHUB_ENV
           "BLOOD_CPU=x86-64" >> $env:GITHUB_ENV
           Split-Path $compiler >> $env:GITHUB_PATH
+          # Use Blood's native workspace for the Windows SDK headers.
+          # Pin exactly the same UI sources as the Mac dependency lock.
+          $kit = "$env:RUNNER_TEMP\kit"
+          git clone --quiet --sparse --filter=blob:none --depth 1 -b v0.0.28 https://github.com/anomalyco/blood.git $kit
+          $commit = (git -C $kit rev-parse HEAD)
+          if ($commit -ne 'c3b7430d145ebedb7248e0b92a86780d14c8c211') { throw 'Wrong UI revision' }
+          git -C $kit sparse-checkout set pkg
+          if ($LASTEXITCODE) { throw 'UI checkout failed' }
+          Copy-Item -Recurse desktop,wasm $kit
+          Copy-Item *.blood $kit
+          Set-Content "$kit\workspace.blood" 'Workspace { members: [".", "wasm", "desktop", "pkg/**"] }'
+          $manifest = (Get-Content desktop/package.blood -Raw).Replace(', source: .Blood','').Replace(', allow_callbacks: ["blood_ui_live_relayout_cb"]','')
+          Set-Content "$kit\desktop\package.blood" $manifest
+          Push-Location $kit
+          & $compiler pkg lock
+          if ($LASTEXITCODE) { throw 'Dependency lock failed' }
+          Pop-Location
+          foreach ($line in (Select-String -Path "$kit\package.lock" -Pattern 'commit:|hash:').Line) {
+            if (!(Select-String -Path package.lock -SimpleMatch $line)) { throw 'Dependency mismatch' }
+          }
       - name: Build and exercise the Windows executable
         if: runner.os == 'Windows'
         shell: cmd
@@ -41,9 +61,10 @@ jobs:
           mkdir build.noindex\data
           copy dashboard\data\*.json build.noindex\data\
           copy desktop\presets.json build.noindex\data\
-          cd desktop
-          blood build desktop.main --release --opt z -o ..\build.noindex\Monocyte.exe || exit /b 1
-          cd ..\cli
+          pushd "%RUNNER_TEMP%\kit\desktop"
+          blood build desktop.main --release --opt z -o "%GITHUB_WORKSPACE%\build.noindex\Monocyte.exe" || exit /b 1
+          popd
+          cd cli
           blood build cyte.main --release --opt z -o ..\build.noindex\cyte.exe || exit /b 1
           cd ..
           build.noindex\cyte.exe verify-vectors vectors || exit /b 1

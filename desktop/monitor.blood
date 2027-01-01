@@ -1,0 +1,187 @@
+namespace desktop
+
+priv fn timeline(mut v: ui.View<Msg>, st: State) {
+    let blocks = node(st.feed,"blocks")
+    let len = std.num.min(count(blocks),40u64)
+    if len == 0 { return }
+    let width = v.width() - 306.0
+    let dx = width / len.to_f32()
+    let max_gas: u64 = 1
+    let max_tx: u64 = 1
+    for i in 0..len {
+        max_gas = std.num.max(max_gas,n(item(blocks,i),"gas_used"))
+        max_tx = std.num.max(max_tx,n(item(blocks,i),"tx_count"))
+    }
+    let gas = max_gas.to_f32()
+    let tx = max_tx.to_f32()
+    let card = paper(mut v)
+    v.col("activity",card) { mut v =>
+        v.row("title",across()) { mut v =>
+            h2(mut v,"t","Block activity")
+            mono(mut v,"legend","${len} blocks    /    newest at right",QUIET)
+        }
+        v.canvas_static("chart",ui.Size { w: width,h: 136.0 }) { mut c =>
+            for i in 0..5u64 {
+                let y = 7.0+i.to_f32()*30.0
+                segment(mut c,0.0,y,width,y,RULE,1.0)
+            }
+            let last: f32 = 0.0
+            for i in 0..len {
+                let b = item(blocks,len-i-1)
+                let x = (i.to_f32()+0.5)*dx
+                let g = n(b,"gas_used").to_f32()/gas
+                let y = 127.0-116.0*n(b,"tx_count").to_f32()/tx
+                segment(mut c,x,127.0,x,127.0-114.0*g,0x514671,std.num.min(24.0,dx*0.65))
+                if i > 0 { segment(mut c,x-dx,last,x,y,RED,2.4) }
+                last = y
+            }
+        }
+        v.on_drag(|e| if e.kind is .Start { .Some(.Select { id: len-1-std.num.min(len-1,(std.f32.max(0.0,e.x-e.rect.x)/dx).to_u64()) }) } else { .None })
+        v.row("legend",line()) { mut v =>
+            bar(mut v,"a",12.0,5.0,RED)
+            label(mut v,"t","Transactions    ·    peak ${digits(max_tx)}")
+            bar(mut v,"b",12.0,5.0,VIOLET)
+            label(mut v,"g","Gas used    ·    peak ${digits(max_gas)}")
+        }
+    }
+}
+priv fn recent(mut v: ui.View<Msg>,st: State) {
+    let blocks = node(st.feed,"blocks")
+    let card = paper(mut v)
+    v.col("blocks",card) { mut v =>
+        v.row("head",across()) { mut v =>
+            h2(mut v,"h","Recent blocks")
+            action(mut v,"live","Inspect live feed",false,.Tab { id: 1 })
+        }
+        for i in 0..std.num.min(8u64,count(blocks)) {
+            let b = item(blocks,i)
+            let row = row_style(mut v,false)
+            v.row_ix(i,row) { mut v =>
+                cell(mut v,"num","#${n(b,"number")}",110.0,WHITE)
+                cell(mut v,"tx","${n(b,"tx_count")} tx",80.0,QUIET)
+                cell(mut v,"gas","${digits(n(b,"gas_used"))} gas",150.0,VIOLET)
+                cell(mut v,"events","${n(b,"log_count")} logs",100.0,QUIET)
+                let e = item(node(b,"events"),0)
+                mono(mut v,"event",clip(s(e,"kind"),23),GREEN)
+            }
+            v.on_click(.Select { id: i })
+        }
+    }
+}
+priv fn point(addr: str, angle: f32, cx: f32) -> ui.canvas.Pt {
+    let bytes: [u8] = addr
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..bytes.len() {
+        a = (a*31+bytes[i].to_u64())%65521
+        b = (b*137+bytes[i].to_u64())%65519
+    }
+    let phi = a.to_f32()*0.00009588+angle
+    let y = b.to_f32()/32760.0-1.0
+    let r = std.f32.sqrt(std.num.max(0.0,1.0-y*y))
+    pt(cx+131.0*r*std.f32.cos(phi),150.0+131.0*y)
+}
+priv fn globe(mut v: ui.View<Msg>,st: State) {
+    let w = v.width()-306.0
+    let cx = w/2.0
+    let blocks = node(st.feed,"blocks")
+    let card = paper(mut v)
+    v.col("map",card) { mut v =>
+        v.row("controls",across()) { mut v =>
+            h2(mut v,"t","Network pulse")
+            action(mut v,"spin",if st.spin { "Stop rotation" } else { "Rotate" },false,.Spin)
+        }
+        v.canvas_static("pulse",ui.Size { w,h: 300.0 }) { mut c =>
+            c.arc(pt(cx,150.0),134.0,0.0,6.28318,stroke(0x635785,1.5))
+            c.arc(pt(cx,150.0),143.0,0.0,6.28318,stroke(RULE,1.0))
+            for i in 0..9u64 {
+                let y = i.to_f32()*27.0-108.0
+                let d = std.f32.sqrt(134.0*134.0-y*y)
+                segment(mut c,cx-d,150.0+y,cx+d,150.0+y,RULE,0.8)
+                c.quad_bezier(pt(cx,16.0),pt(cx+2.0*y,150.0),pt(cx,284.0),stroke(RULE,1.0))
+            }
+            let links: u64 = 0
+            for i in st.selected..count(blocks) {
+                let txs = node(item(blocks,i),"txs")
+                for j in 0..count(txs) {
+                    if links >= 180 { break }
+                    let t = item(txs,j)
+                    let a = point(s(t,"from"),st.angle,cx)
+                    let b = point(s(t,"to"),st.angle,cx)
+                    let mid = pt((a.x+b.x)*0.5+(a.y-b.y)*0.29,(a.y+b.y)*0.5+(b.x-a.x)*0.29)
+                    let color = if i == st.selected { RED } else if links%4 == 0 { GREEN } else { VIOLET }
+                    c.quad_bezier(a,mid,b,ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(color,if i == st.selected { 0.86 } else { 0.37 }),width: 1.2 })
+                    if links < 62 {
+                        c.tri_solid(pt(a.x-2.3,a.y+2.0),pt(a.x+2.3,a.y+2.0),pt(a.x,a.y-2.4),ink(color),0u32)
+                        c.tri_solid(pt(b.x-2.3,b.y+2.0),pt(b.x+2.3,b.y+2.0),pt(b.x,b.y-2.4),ink(color),0u32)
+                    }
+                    links += 1
+                }
+                if links >= 180 { break }
+            }
+        }
+        v.on_drag(|e| if e.kind is .Move { .Some(.Rotate { angle: e.dx*0.013 }) } else { .None })
+        label(mut v,"note","Drag to rotate    /    Up to 180 paths    /    Address positions are non-geographic")
+    }
+}
+priv fn detail(mut v: ui.View<Msg>,st: State) {
+    let b = selected_block(st)
+    let txs = node(b,"txs")
+    let card = paper(mut v)
+    v.col("detail",card) { mut v =>
+        v.row("heading",across()) { mut v =>
+            h2(mut v,"head","Block #${n(b,"number")}     /     ${n(b,"tx_count")} transactions")
+            action(mut v,"replay","Replay block",true,.Jump { tab: 4,value: "${n(b,"number")}" })
+        }
+        if b.get_view("deep") is .Some(d) && d.is_object() {
+            mono(mut v,"deep","${n(d,"matched")} / ${n(d,"total")} matched    ·    ${n(d,"waves")} waves    ·    ${n(d,"conflicts")} conflicts    ·    ${n(d,"pages")} pages",GREEN)
+        }
+        let events = node(b,"events")
+        for i in 0..std.num.min(4u64,count(events)) {
+            let event = item(events,i)
+            label(mut v,"event${i}","${s(event,"kind")}    ×${n(event,"count")}")
+        }
+        field(mut v,"filter","Filter by address, hash, status or method",st.query,1)
+        pager(mut v,st.offset,st.matches.len())
+        for j in st.offset..std.num.min(st.offset+12,st.matches.len()) {
+            let i = st.matches[j]
+            let tx = item(txs,i)
+            let row = row_style(mut v,st.active == i+1)
+            v.row_ix(j,row) { mut v =>
+                cell(mut v,"id",short(s(tx,"hash")),134.0,VIOLET)
+                cell(mut v,"from",short(s(tx,"from")),134.0,WHITE)
+                cell(mut v,"to",short(s(tx,"to")),134.0,QUIET)
+                cell(mut v,"status",s(tx,"status"),55.0,if s(tx,"status") == "ok" { GREEN } else { RED })
+                mono(mut v,"method",clip(if s(tx,"selector_name")=="" { s(tx,"selector") } else { s(tx,"selector_name") },17),QUIET)
+            }
+            v.on_click(.Entry { id: i+1 })
+            if st.active == i+1 {
+                paragraph(mut v,"summary",tx.encode())
+                v.row("tools",line()) { mut v =>
+                    action(mut v,"trace","Trace",true,.Jump { tab: 3,value: s(tx,"hash") })
+                    action(mut v,"pages","Storage pages",false,.Jump { tab: 5,value: s(tx,"hash") })
+                    action(mut v,"copy","Copy hash",false,.Copy { value: s(tx,"hash") })
+                }
+            }
+        }
+        label(mut v,"limit","Showing up to 64 transactions per block. Block totals include every transaction.")
+    }
+}
+pub fn monitor(mut v: ui.View<Msg>,st: State) {
+    let stats = node(st.feed,"stats")
+    v.row("stats",line()) { mut v =>
+        metric(mut v,"tps","Transactions / s",decimal(n(stats,"tps_x10")),RED)
+        metric(mut v,"gas","Gas / s",digits(n(stats,"gas_per_s")),VIOLET)
+        metric(mut v,"height","Chain head","#${n(st.feed,"head")}",WHITE)
+        metric(mut v,"parallel","Parallelism",if n(stats,"deep_count")==0 { "—" } else { "${decimal(n(stats,"deep_parallelism_avg_x100")/10)}×" },GREEN)
+    }
+    if st.tab == 0 { timeline(mut v,st); recent(mut v,st) }
+    else {
+        v.row("mode",line()) { mut v =>
+            action(mut v,"toggle",if st.pulse { "Block activity" } else { "Network pulse" },st.pulse,.Pulse)
+            label(mut v,"tip","Select a block to pause and inspect it.")
+        }
+        if st.pulse { globe(mut v,st) } else { timeline(mut v,st) }
+        detail(mut v,st)
+    }
+}

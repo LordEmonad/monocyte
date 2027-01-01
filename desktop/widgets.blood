@@ -1,0 +1,88 @@
+namespace desktop
+
+pub const BG: u32 = 0x0d0e13
+pub const PANEL: u32 = 0x171920
+pub const RULE: u32 = 0x2b2d38
+pub const WHITE: u32 = 0xf4f4f9
+pub const QUIET: u32 = 0xa8acbf
+pub const RED: u32 = 0xff6279
+pub const VIOLET: u32 = 0xb19aff
+pub const GREEN: u32 = 0x58deb4
+pub const AMBER: u32 = 0xf3bf6d
+pub fn ink(color: u32) -> ui.Color { ui.Color.from_rgb(color,1.0) }
+pub fn text(mut v: ui.View<Msg>, id: str, label: str, pt: f32, rgb: u32, face: u8) {
+    let style = v.style(ui.Style { color: .Some(ink(rgb)), font: ui.Font.sized(pt,face) })
+    v.text(id,label,style)
+}
+pub fn label(mut v: ui.View<Msg>, id: str, t: str) { text(mut v,id,t,13.0,QUIET,ui.FACE_MEDIUM) }
+pub fn h2(mut v: ui.View<Msg>, id: str, t: str) { text(mut v,id,t,16.0,WHITE,ui.FACE_SEMIBOLD) }
+pub fn mono(mut v: ui.View<Msg>, id: str, t: str, rgb: u32) { text(mut v,id,t,12.5,rgb,ui.FACE_MONO) }
+pub fn paper(mut v: ui.View<Msg>) -> ui.Box {
+    let style = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(RULE)), border_w: 1.0, radius: 13.0 })
+    ui.Box { pad: ui.Insets.xy(18.0,16.0), gap: 11.0, style }
+}
+pub fn line() -> ui.Box { ui.Box { gap: 10.0, align: .Center } }
+pub fn across() -> ui.Box { ui.Box { justify: .SpaceBetween, gap: 10.0, align: .Center } }
+pub fn bar(mut v: ui.View<Msg>, id: str, width: f32, height: f32, color: u32) {
+    let style = v.style(ui.Style { bg: .Some(ink(color)), radius: std.num.min(height*0.5,4.0) })
+    v.rect(id,ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style })
+}
+pub fn action(mut v: ui.View<Msg>, id: str, caption: str, active: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if active { 0x49212f } else { 0x242632 })), radius: 7.0,
+        hover_bg: .Some(ink(if active { 0x62283c } else { 0x343747 })),
+        color: .Some(ink(if active { 0xff8a9b } else { 0xd7d9e7 })),
+        font: ui.Font.sized(12.5,ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0,0.0),
+    })
+    v.button_box(id,caption,.Hug,.Fixed { pt: 32.0 },style,move msg)
+}
+pub fn field(mut v: ui.View<Msg>, id: str, hint: str, value: str, i: u64) {
+    let style = v.style(ui.Style { color: .Some(ink(WHITE)), bg: .Some(ink(0x111218)), border: .Some(ink(0x353846)), border_w: 1.0, radius: 7.0 })
+    v.field(id,hint,value,ui.FieldSpec { font: .Some(ui.Font.sized(13.0,ui.FACE_MONO)),style }, |move t| .Edit { field: i, value: move t })
+}
+pub fn metric(mut v: ui.View<Msg>, id: str, name: str, value: str, color: u32) {
+    let card = paper(mut v)
+    v.col(id,card) { mut v =>
+        label(mut v,"name",name)
+        text(mut v,"num",value,24.0,color,ui.FACE_BOLD)
+    }
+}
+pub fn cell(mut v: ui.View<Msg>, id: str, value: str, width: f32, rgb: u32) {
+    v.col(id,ui.Box { w: .Fixed { pt: width } }) { mut v => mono(mut v,"value",value,rgb) }
+}
+pub fn paragraph(mut v: ui.View<Msg>, id: str, t: str) {
+    let limit = std.num.max(40.0,(v.width()-345.0)/7.6).to_u64()
+    v.col(id,ui.Box { gap: 3.0 }) { mut v =>
+        let start: u64 = 0
+        while start < t.len() {
+            let end = std.text.floor_char_boundary(t,std.num.min(t.len(),start+limit))
+            if end < t.len() {
+                let p = end
+                let bytes: [u8] = t
+                while p > start+limit/2 && bytes[p-1] != 32u8 { p -= 1 }
+                if p > start+limit/2 { end = p }
+            }
+            let a = start
+            label(mut v,"line${a}",piece(t,a,end))
+            start = end
+        }
+    }
+}
+pub fn row_style(mut v: ui.View<Msg>, active: bool) -> ui.Box {
+    let style = v.style(ui.Style { bg: .Some(ink(if active { 0x32263c } else { 0x1c1e27 })), hover_bg: .Some(ink(0x2a2d3a)), radius: 7.0 })
+    ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(12.0,9.0), style }
+}
+pub fn pager(mut v: ui.View<Msg>, offset: u64, count: u64) {
+    v.row("pager",across()) { mut v =>
+        label(mut v,"count",if count == 0 { "No matches" } else { "${offset+1}–${std.num.min(offset+12,count)} of ${digits(count)}" })
+        v.row("buttons",ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            if offset > 0 { action(mut v,"back","Previous",false,.Page { next: false }) }
+            if offset+12 < count { action(mut v,"next","Next",false,.Page { next: true }) }
+        }
+    }
+}
+pub fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x,y } }
+pub fn stroke(color: u32, width: f32) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink: ink(color) } }
+pub fn segment(mut c: ui.canvas.Ctx, x: f32,y: f32,u: f32,z: f32,color: u32,width: f32) {
+    c.line(pt(x,y),pt(u,z),stroke(color,width))
+}

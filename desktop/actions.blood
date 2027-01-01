@@ -1,0 +1,122 @@
+namespace desktop
+
+pub fn selected_block(st: State) -> view std.json.Value from { st } { item(node(st.feed,"blocks"),st.selected) }
+pub fn results(st: State) -> view std.json.Value from { st } {
+    match st.tab {
+        2 => st.report, 3 => st.trace, 4 => st.block, 5 => st.pages, 6 => st.monad, 7 => st.receipts, _ => st.feed,
+    }
+}
+pub fn contains(t: str, lower: str) -> bool { lower == "" || std.text.contains(std.text.ascii_lower_str(t),lower) }
+pub fn index_rows(mut st: State) {
+    let ids = Vec.new<u64>()
+    let q = std.text.ascii_lower_str(std.text.trim(st.query))
+    if st.tab == 3 {
+        let steps = node(st.trace,"steps")
+        let frame = item(node(st.trace,"call_tree"),if st.frame == 0 { 0 } else { st.frame-1 })
+        for i in 0..count(steps) {
+            let step = item(steps,i)
+            if st.frame != 0 && (i < n(frame,"entry_step") || i >= n(frame,"exit_step") || n(step,"depth") != n(frame,"depth")) { continue }
+            if q == "" || contains(s(step,"op"),q) || q == "${n(step,"pc")}" { ids.push(i) }
+        }
+    } else if st.tab == 1 {
+        let txs = node(selected_block(st),"txs")
+        for i in 0..count(txs) {
+            let tx = item(txs,i)
+            if q == "" || contains(tx.encode(),q) { ids.push(i) }
+        }
+    } else if st.tab == 5 {
+        let pages = node(st.pages,"pages")
+        for i in 0..count(pages) {
+            if q == "" || contains(item(pages,i).encode(),q) { ids.push(i) }
+        }
+    }
+    st.matches = move ids
+    st.offset = 0
+}
+pub fn switch_to(mut st: State, tab: u64) {
+    st.tab = tab
+    st.palette = false
+    st.message = ""
+    st.input = ""
+    st.query = ""
+    st.frame = 0
+    st.mode = 0
+    st.active = 0
+    index_rows(mut st)
+}
+pub fn example(mut st: State, id: u64) needs { std.sys.Fs } {
+    st.input = ""
+    st.query = ""
+    st.frame = 0
+    st.active = 0
+    st.mode = 0
+    match st.tab {
+        2 => { scan_sample(mut st,id); st.severity = 0 },
+        3 => { st.trace = saved(st.root,fixture(3,id)); st.trace_id = id },
+        4 => { st.block = saved(st.root,fixture(4,id)); st.block_id = id },
+        5 => { st.pages = saved(st.root,fixture(5,id)); st.pages_id = id },
+        6 => preset(mut st,id),
+        _ => {},
+    }
+    index_rows(mut st)
+}
+pub fn on(mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    st.message = ""
+    match move msg {
+        .Tab { id } => switch_to(mut st,id),
+        .Select { id } => {
+            st.selected = id
+            st.pause = true
+            switch_to(mut st,1)
+        },
+        .Mode { id } => {
+            if st.tab == 2 {
+                if id < 3 { st.scan_mode = id; st.scan_input = "" }
+                else if id == 3 { st.scan_spec = if st.scan_spec == "monad" { "cancun" } else { "monad" } }
+                else { st.severity = id-4 }
+            } else { st.mode = id; st.offset = 0; st.active = 0 }
+        },
+        .Entry { id } => { st.active = if id == st.active { 0 } else { id } },
+        .Frame { id } => { st.frame = id; index_rows(mut st) },
+        .Page { next } => {
+            if next { st.offset += 12 } else if st.offset >= 12 { st.offset -= 12 }
+            st.active = 0
+        },
+        .Edit { field, value } => {
+            match field {
+                0 => st.input = move value, 1 => { st.query = move value; index_rows(mut st) },
+                2 => st.scan_input = move value, 3 => st.code = move value, 4 => st.gas = move value,
+                5 => st.data = move value, 6 => st.extra = move value, _ => st.command = move value,
+            }
+        },
+        .Jump { tab,value } => {
+            switch_to(mut st,tab)
+            st.input = move value
+            st.pending = .Run
+        },
+        .Pulse => st.pulse = !st.pulse,
+        .Spin => st.spin = !st.spin,
+        .Rotate { angle } => { st.spin = false; st.angle += angle },
+        .Pause => { st.pause = !st.pause; if !st.pause { st.selected = 0; index_rows(mut st) } },
+        .Palette => { st.palette = !st.palette; st.command = "" },
+        .Escape => { st.palette = false; st.active = 0 },
+        .Pin => { st.baseline = if st.baseline.is_null() { st.report.clone() } else { .Null } },
+        .Accept => {
+            if st.palette {
+                let q = std.text.ascii_lower_str(st.command)
+                for i in 0..8u64 {
+                    if contains(title(i),q) { switch_to(mut st,i); break }
+                }
+            } else if st.tab >= 2 && st.tab <= 6 { st.pending = .Run }
+        },
+        .Example { id } => { st.pending = .Example { id } },
+        .Copy { value } => st.pending = .Copy { value: move value },
+        .Run => st.pending = .Run,
+        .Export => st.pending = .Export,
+        .Markdown => st.pending = .Markdown,
+        .Demo => st.pending = .Demo,
+        .Cancel => st.pending = .Cancel,
+        _ => {},
+    }
+    move cmds
+}
