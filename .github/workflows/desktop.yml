@@ -60,17 +60,14 @@ jobs:
           if-no-files-found: error
   windows:
     runs-on: windows-2025
-    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/desktop-install'
     timeout-minutes: 12
     permissions:
-      contents: write
+      contents: read
     steps:
-      - name: Download the candidate and compare the installer hash
+      - name: Verify the public installer
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh api repos/LordEmonad/monocyte/releases/assets/986979075 -H 'Accept: application/octet-stream' > Monocyte-Setup.exe
+          curl.exe -q -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o Monocyte-Setup.exe 'https://github.com/LordEmonad/monocyte/releases/download/desktop-0.4.0-preview.1/Monocyte-Setup.exe'
           if ($LASTEXITCODE -or (Get-FileHash Monocyte-Setup.exe).Hash -ne 'f696a8b1eb437713787a5eec7247ba510b6fc2a9fd9d8217053b2a903da3c41f') {throw 'Different installer'}
       - name: Install, open dashboard, test cyte and reinstall in place
         shell: pwsh
