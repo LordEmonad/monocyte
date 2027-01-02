@@ -58,3 +58,46 @@ jobs:
           name: desktop-mac
           path: Monocyte.dmg
           if-no-files-found: error
+  windows:
+    runs-on: windows-2025
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/desktop-install'
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - name: Download the candidate and compare the installer hash
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/LordEmonad/monocyte/releases/assets/986979075 -H 'Accept: application/octet-stream' > Monocyte-Setup.exe
+          if ($LASTEXITCODE -or (Get-FileHash Monocyte-Setup.exe).Hash -ne 'f696a8b1eb437713787a5eec7247ba510b6fc2a9fd9d8217053b2a903da3c41f') {throw 'Different installer'}
+      - name: Install, open dashboard, test cyte and reinstall in place
+        shell: pwsh
+        run: |
+          $appdir="$env:LOCALAPPDATA\Programs\Monocyte"
+          $app="$appdir\Monocyte.exe"
+          if (Test-Path $appdir) {throw 'Expected a clean Windows account'}
+          foreach ($pass in 'first','second') {
+            $setup=Start-Process -FilePath "$PWD\Monocyte-Setup.exe" -ArgumentList '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES' -WindowStyle Hidden -PassThru -Wait
+            if ($setup.ExitCode -ne 0) {throw "Install failed $($setup.ExitCode)"}
+            foreach ($file in @("$appdir\vcruntime140.dll","$appdir\data\presets.json","$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Monocyte.lnk","$([Environment]::GetFolderPath('Desktop'))\Monocyte.lnk")) {
+              if (!(Test-Path -LiteralPath $file)) {throw $file}
+            }
+            $r=& "$appdir\cyte.exe" run 600054 --spec monad
+            if ($LASTEXITCODE -or !($r -match 'gas_used=8103')) {throw 'CLI'}
+            foreach ($mode in '--self-test','--smoke') {
+              $check=Start-Process -FilePath $app -ArgumentList $mode -PassThru -Wait -WindowStyle Hidden
+              if ($check.ExitCode) {throw $mode}
+            }
+            Invoke-Item -LiteralPath $app
+            Start-Sleep -Seconds 8
+            $ui=Get-Process -Name Monocyte -ErrorAction Stop
+            if (!$ui.Responding -or !$ui.MainWindowHandle) {throw 'Dashboard window'}
+            if (!$ui.CloseMainWindow() -or !$ui.WaitForExit(20000)) {throw 'Close dashboard'}
+            if ($pass -eq 'first') {
+              'keep' | Set-Content "$appdir\user-export.json"
+              'keep' | Set-Content "$appdir\data\user-file.txt"
+            }
+            if ((Get-Content "$appdir\user-export.json") -ne 'keep' -or (Get-Content "$appdir\data\user-file.txt") -ne 'keep') {throw 'Lost user files'}
+          }
