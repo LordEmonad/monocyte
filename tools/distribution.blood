@@ -1,0 +1,76 @@
+/// Shared distribution gate. Always run from the repository root.
+/// Only copy the public examples. Never include live captures or scratch files.
+namespace distribution
+
+priv fn ship(source: str, dest: str, write: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(source)?
+    if bytes.is_empty() { return false }
+    if write { std.sys.Fs.write(dest, bytes)? }
+    if std.sys.Fs.read(dest)? != bytes {
+        std.sys.Stdio.eprintln("Package differs from source at $dest")
+        return false
+    }
+    true
+}
+
+priv fn payload(root: str, write: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = "$root/data"
+    if write { std.sys.Fs.make_dir_all(data)? }
+    for license in ["LICENSE-APACHE", "LICENSE-MIT"] {
+        if !ship(license, "$root/$license", write)? { return false }
+    }
+    if !ship("docs/screens/monocyte.svg", "$data/monocyte.svg", write)? { return false }
+    if !ship("dashboard/emonad.svg", "$data/emonad.svg", write)? { return false }
+    if !ship("desktop/presets.json", "$data/presets.json", write)? { return false }
+    let examples = [
+        "block-815ba71", "block-815ba78", "block-815ba7c", "block-815ba7d",
+        "block-demo", "block-emo-day1", "block-monad-ten", "block-unlock",
+        "bloodwork-samples", "live-demo", "receipts",
+        "pages-aggregator", "pages-swap", "pages-usdc",
+        "trace-aggregator", "trace-swap", "trace-usdc"
+    ]
+    for name in examples {
+        if !ship("dashboard/data/$name.json", "$data/$name.json", write)? { return false }
+    }
+    if std.sys.Fs.list(data)?.len() != examples.len() + 3 {
+        std.sys.Stdio.eprintln("Unexpected file in $data. Start with a fresh staging directory.")
+        return false
+    }
+    true
+}
+
+priv fn check(exe: str, args: Vec<str>, expected: str) -> bool
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let result = std.sys.Process.run_status(cmd)?
+    if !result.stderr.is_empty() { std.sys.Stdio.eprintln(result.stderr) }
+    std.sys.Stdio.write_out(result.stdout)?
+    if result.status != (std.sys.Exit.Code { code: 0u8 }) { return false }
+    expected.is_empty() || (result.stdout.starts_with("STATUS SUCCESS ") && result.stdout.contains(expected))
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let action = std.sys.Env.arg(0) ?? ""
+        let root = std.sys.Env.arg(1) ?? ""
+        if root.is_empty() || (action != "stage" && action != "verify") {
+            std.sys.Stdio.eprintln("Usage: distribution stage|verify <Windows folder or Mac .app>")
+            return 2
+        }
+        let mac = std.os.target() is .MacOs
+        let data = if mac { "$root/Contents/Resources" } else { root }
+        if !payload(data, action == "stage")? { return 1 }
+        if action == "stage" { return 0 }
+        let cli = if mac { "$root/Contents/Helpers/cyte" } else { "$root/cyte.exe" }
+        let ui = if mac { "$root/Contents/MacOS/Monocyte" } else { "$root/Monocyte.exe" }
+        if !check(cli, ["run", "600054", "--spec", "monad"], "gas_used=8103 ")? { return 1 }
+        if !check(cli, ["run", "600054", "--spec", "cancun"], "gas_used=2103 ")? { return 1 }
+        if !check(cli, ["verify-vectors", "vectors"], "")? { return 1 }
+        if !check(ui, ["--self-test"], "")? { return 1 }
+        if !check(ui, ["--smoke"], "")? { return 1 }
+        0
+    }
+}

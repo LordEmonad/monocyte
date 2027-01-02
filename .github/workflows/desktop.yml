@@ -1,0 +1,100 @@
+name: Desktop downloads
+on:
+  push:
+    branches: [codex/desktop-install]
+    paths: [.github/workflows/desktop.yml, tools/installer.blood]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Wrap the verified v0.4.0 app in a disk image
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          curl -q -fsSL --retry 3 --proto '=https' --proto-redir '=https' https://github.com/LordEmonad/monocyte/releases/download/v0.4.0/Monocyte-macOS-arm64.zip -o app.zip
+          echo 'bd26f05b645d41aa8bd967f652f812e847ecd6c5e14b8f3dc558cbe7ec3d7603  app.zip' | shasum -a 256 -c -
+          ditto -x -k app.zip "$RUNNER_TEMP/disk"
+          app="$RUNNER_TEMP/disk/Monocyte.app"
+          codesign --verify --deep --strict "$app"
+          test -x "$app/Contents/Helpers/cyte"
+          ln -s /Applications "$RUNNER_TEMP/disk/Applications"
+          hdiutil create -volname 'Monocyte' -fs HFS+ -format UDZO -srcfolder "$RUNNER_TEMP/disk" Monocyte.dmg
+          hdiutil verify Monocyte.dmg
+          shasum -a 256 Monocyte.dmg
+      - name: Test clean install, launch, replacement and retained files after eject
+        run: |
+          set -euo pipefail
+          dst="$RUNNER_TEMP/Test User/Applications"
+          mount="$RUNNER_TEMP/Monocyte Disk"
+          app="$dst/Monocyte.app"
+          mkdir -p "$dst" "$mount"
+          for pass in clean update; do
+            hdiutil attach -readonly -nobrowse -mountpoint "$mount" Monocyte.dmg
+            test "$(readlink "$mount/Applications")" = /Applications
+            if [ "$pass" = update ]; then mv "$app" "$RUNNER_TEMP/Previous.app"; fi
+            ditto "$mount/Monocyte.app" "$app"
+            hdiutil detach "$mount"
+            codesign --verify --deep --strict "$app"
+            "$app/Contents/MacOS/Monocyte" --self-test
+            "$app/Contents/Helpers/cyte" run 600054 --spec monad | grep gas_used=8103
+            open -W -n "$app" --args --smoke
+            open -n "$app" --args --offline
+            sleep 5
+            pid=$(pgrep -f "^$app/Contents/MacOS/Monocyte( |$)")
+            kill -TERM "$pid"
+            if [ "$pass" = clean ]; then
+              echo keep > "$dst/../My export.json"
+              echo keep > "$dst/Unrelated.txt"
+            fi
+            grep -qx keep "$dst/../My export.json"
+            grep -qx keep "$dst/Unrelated.txt"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-mac
+          path: Monocyte.dmg
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - name: Verify the public installer
+        shell: pwsh
+        run: |
+          curl.exe -q -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o Monocyte-Setup.exe 'https://github.com/LordEmonad/monocyte/releases/download/desktop-0.4.0-preview.1/Monocyte-Setup.exe'
+          if ($LASTEXITCODE -or (Get-FileHash Monocyte-Setup.exe).Hash -ne 'f696a8b1eb437713787a5eec7247ba510b6fc2a9fd9d8217053b2a903da3c41f') {throw 'Different installer'}
+      - name: Install, open dashboard, test cyte and reinstall in place
+        shell: pwsh
+        run: |
+          $appdir="$env:LOCALAPPDATA\Programs\Monocyte"
+          $app="$appdir\Monocyte.exe"
+          if (Test-Path $appdir) {throw 'Expected a clean Windows account'}
+          foreach ($pass in 'first','second') {
+            $setup=Start-Process -FilePath "$PWD\Monocyte-Setup.exe" -ArgumentList '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES' -WindowStyle Hidden -PassThru -Wait
+            if ($setup.ExitCode -ne 0) {throw "Install failed $($setup.ExitCode)"}
+            foreach ($file in @("$appdir\vcruntime140.dll","$appdir\data\presets.json","$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Monocyte.lnk","$([Environment]::GetFolderPath('Desktop'))\Monocyte.lnk")) {
+              if (!(Test-Path -LiteralPath $file)) {throw $file}
+            }
+            $r=& "$appdir\cyte.exe" run 600054 --spec monad
+            if ($LASTEXITCODE -or !($r -match 'gas_used=8103')) {throw 'CLI'}
+            foreach ($mode in '--self-test','--smoke') {
+              $check=Start-Process -FilePath $app -ArgumentList $mode -PassThru -Wait -WindowStyle Hidden
+              if ($check.ExitCode) {throw $mode}
+            }
+            Invoke-Item -LiteralPath $app
+            Start-Sleep -Seconds 8
+            $ui=Get-Process -Name Monocyte -ErrorAction Stop
+            if (!$ui.Responding -or !$ui.MainWindowHandle) {throw 'Dashboard window'}
+            if (!$ui.CloseMainWindow() -or !$ui.WaitForExit(20000)) {throw 'Close dashboard'}
+            if ($pass -eq 'first') {
+              'keep' | Set-Content "$appdir\user-export.json"
+              'keep' | Set-Content "$appdir\data\user-file.txt"
+            }
+            if ((Get-Content "$appdir\user-export.json") -ne 'keep' -or (Get-Content "$appdir\data\user-file.txt") -ne 'keep') {throw 'Lost user files'}
+          }

@@ -25,9 +25,10 @@ fi
 work=$(mktemp -d /private/tmp/monocyte.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 workdir="$work/build.noindex"
-mkdir -p "$workdir/source/desktop" "$workdir/source/cli" "$workdir/source/wasm"
+mkdir -p "$workdir/source/desktop" "$workdir/source/cli" "$workdir/source/wasm" "$workdir/source/tools"
 source_dir="$workdir/source"
 cp ./*.blood package.lock blood-lint.json "$source_dir/"
+cp tools/*.blood "$source_dir/tools/"
 cp cli/*.blood "$source_dir/cli/"
 cp wasm/*.blood "$source_dir/wasm/"
 cp desktop/*.blood "$source_dir/desktop/"
@@ -61,9 +62,8 @@ res="$contents/Resources"
 mkdir -p "$contents/MacOS" "$contents/Helpers" "$res/data"
 cp macos/Info.plist "$contents/"
 cp "$workdir/cyte" "$contents/Helpers/cyte"
-cp LICENSE-APACHE LICENSE-MIT macos/Monocyte.icns "$res/"
-cp docs/screens/monocyte.svg dashboard/emonad.svg "$res/data/"
-cp dashboard/data/{block-*,pages-*,trace-*,bloodwork-samples,live-demo,receipts}.json desktop/presets.json "$res/data/"
+cp macos/Monocyte.icns "$res/"
+"$compiler" run tools/distribution.blood -- stage "$bundle"
 (cd "$source_dir/desktop" && "$compiler" build desktop.main --release --opt z -o "$contents/MacOS/Monocyte")
 cmp package.lock "$source_dir/package.lock"
 codesign --force --sign - --identifier org.emonad.Monocyte.cyte "$contents/Helpers/cyte"
@@ -72,7 +72,6 @@ codesign --verify --deep --strict "$bundle"
 plutil -lint "$contents/Info.plist"
 "$contents/MacOS/Monocyte" --self-test
 "$contents/Helpers/cyte" version | grep -F "cyte $(plutil -extract CFBundleShortVersionString raw "$contents/Info.plist") "
-"$contents/Helpers/cyte" run 600054 --spec monad | grep 'STATUS SUCCESS .*gas_used=8103 '
-"$contents/Helpers/cyte" run 600054 --spec cancun | grep 'STATUS SUCCESS .*gas_used=2103 '
+"$compiler" run tools/distribution.blood -- verify "$bundle"
 mv "$bundle" "$app"
 echo "Built $app"
