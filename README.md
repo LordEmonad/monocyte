@@ -6,13 +6,13 @@
 Written in <strong>Blood</strong> by the $EMO / Emonad Foundation.</p>
 
 <p align="center">
-  <a href="https://github.com/LordEmonad/monocyte/releases/latest/download/Monocyte-Windows-x64.zip"><img src="docs/download-windows.svg" width="268" alt="Download for Windows x64 (ZIP)"></a>
-  <a href="https://github.com/LordEmonad/monocyte/releases/latest/download/Monocyte-macOS-arm64.zip"><img src="docs/download-mac.svg" width="268" alt="Download for Mac with Apple silicon, macOS 15 or later (ZIP)"></a>
+  <a href="https://github.com/LordEmonad/monocyte/releases/download/desktop-0.4.0-preview.1/Monocyte-Setup.exe"><img src="docs/download-windows.svg" width="268" alt="Download for Windows x64 (EXE)"></a>
+  <a href="https://github.com/LordEmonad/monocyte/releases/download/desktop-0.4.0-preview.1/Monocyte.dmg"><img src="docs/download-mac.svg" width="268" alt="Download for Mac with Apple silicon, macOS 15 or later (DMG)"></a>
 </p>
 
 <p align="center">
-  <a href="#run-it-locally">Install guide</a> &nbsp;·&nbsp;
-  <a href="https://github.com/LordEmonad/monocyte/releases/latest">Release notes</a> &nbsp;·&nbsp;
+  <a href="https://foundation.emonad.lol/monocyte/">Install guide</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/monocyte/releases/tag/desktop-0.4.0-preview.1">Release notes</a> &nbsp;·&nbsp;
   <a href="dashboard/README.md">Dashboard</a> &nbsp;·&nbsp;
   <a href="docs/reference.md">CLI &amp; engine</a> &nbsp;·&nbsp;
   <a href="docs/build.md">Build from source</a> &nbsp;·&nbsp;
@@ -30,10 +30,12 @@ The native dashboard, Lab and `cyte` CLI share one [Blood execution engine](evm.
 
 ## Run it locally
 
-- **[Download for Windows x64](https://github.com/LordEmonad/monocyte/releases/latest/download/Monocyte-Windows-x64.zip)** — Extract the complete ZIP and start `Monocyte.exe`. Keep `cyte.exe` and `data` beside it.
-- **[Download for Mac](https://github.com/LordEmonad/monocyte/releases/latest/download/Monocyte-macOS-arm64.zip)** — Requires Apple silicon and macOS 15 or later. Extract `Monocyte.app` and put it in `~/Applications`. The app uses a local signature and has no Apple notarization. The [source installer](docs/build.md#mac-with-apple-silicon) builds a copy locally with Apple’s Command Line Tools.
+Quit Monocyte before updating. Keep your portable folder and any exports. The dashboard, cyte and recorded examples are included.
 
-The Windows executable is unsigned. Compare your archive with the [release checksums](https://github.com/LordEmonad/monocyte/releases/latest/download/SHA256SUMS.txt) before use. Choose **Recorded** for the saved snapshot, or launch with `--offline` to skip live ingestion at startup. All saved examples and Lab presets run locally.
+- **Windows 10 (2004+) or 11, x64 with Direct3D 12** · Open **Monocyte-Setup.exe**, choose **Install** and leave **Launch Monocyte** selected. The unsigned installer includes the Microsoft runtime. Open it later from Start or the desktop.
+- **Mac with Apple silicon, macOS 15+** · Open **Monocyte.dmg**, drag **Monocyte** into Applications, eject the disk image and open the app. Choose **Replace** to update. The app is locally signed without Apple notarization. See [first-open help](https://foundation.emonad.lol/monocyte/#mac).
+
+Choose **Recorded** for local examples. Live mode uses a public RPC endpoint. [Installer checksums](https://github.com/LordEmonad/monocyte/releases/download/desktop-0.4.0-preview.1/SHA256SUMS.txt) · [Portable ZIPs](https://github.com/LordEmonad/monocyte/releases/tag/v0.4.0) · [Build instructions](docs/build.md)
 
 ## Follow one transfer
 
