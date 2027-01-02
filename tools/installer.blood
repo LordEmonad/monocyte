@@ -1,0 +1,83 @@
+/// Package the pinned Monocyte desktop release for a single Windows account.
+namespace distribution.installer
+
+priv fn manifest() -> str {
+    r#"[Setup]
+AppId=Monocyte-Emonad-Desktop
+AppName=Monocyte
+AppVersion={#Build}
+AppPublisher=The Emonad Foundation
+AppPublisherURL=https://foundation.emonad.lol/monocyte/
+AppSupportURL=https://github.com/LordEmonad/monocyte
+DefaultDirName={localappdata}\Programs\Monocyte
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableWelcomePage=yes
+DisableReadyPage=no
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.19041
+UninstallDisplayIcon={app}\Monocyte.exe
+OutputDir={#Output}
+OutputBaseFilename=Monocyte-Setup
+Compression=lzma2/fast
+SolidCompression=yes
+WizardStyle=modern
+WizardSizePercent=105
+CloseApplications=yes
+RestartApplications=no
+[Messages]
+ReadyLabel1=Install Monocyte on this PC
+ReadyLabel2a=Setup includes the dashboard, cyte, saved examples and Microsoft runtime. Close Monocyte before updating.
+[Files]
+Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+[Icons]
+Name: "{userdesktop}\Monocyte"; Filename: "{app}\Monocyte.exe"; WorkingDir: "{app}"
+Name: "{userprograms}\Monocyte"; Filename: "{app}\Monocyte.exe"; WorkingDir: "{app}"
+[Run]
+Filename: "{app}\Monocyte.exe"; Description: "Launch Monocyte"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent"#
+}
+
+priv fn invoke(tool:str,args:Vec<str>) needs {std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let cmd=std.sys.command(tool)
+    cmd.args=args.clone()
+    let result=std.sys.Process.run_status(cmd)?
+    if !result.stderr.is_empty() {std.sys.Stdio.eprintln(result.stderr)}
+    if result.status!=(std.sys.Exit.Code {code:0u8}) {
+        std.sys.Stdio.eprintln(result.stdout)
+        fail std.sys.io(.Invalid,"Packaging failed with $tool")
+    }
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=4 {
+            std.sys.Stdio.eprintln("Pass ISCC.exe, v0.4.0 Windows ZIP, Microsoft x64 vcruntime140.dll and an empty output directory")
+            return 2
+        }
+        let out=std.sys.Fs.resolve(args[3])?
+        if !std.sys.Fs.list(out)?.is_empty() {fail std.sys.io(.Invalid,"Choose an empty output folder")}
+        let archive=std.sys.Fs.read(args[1])?
+        if std.enc.hex_32(std.crypto.sha256(archive.view_of()))!="889b8ac434fee5ad44b0015f27ea037838d51c230eb182e9ffeba1f50377dd11" {
+            fail std.sys.io(.Invalid,"Expected unmodified v0.4.0 Windows release")
+        }
+        let tmp=std.r#test.TempDir.new_in(out,"package")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=tmp.path()
+        let payload="$path/Monocyte"
+        invoke("tar.exe",["-xmf",std.sys.Fs.resolve(args[1])?,"-C",path.clone()])?
+        let runtime=std.sys.Fs.read(args[2])?
+        if std.enc.hex_32(std.crypto.sha256(runtime.view_of()))!="eb1ee979bf02324712346e5bdbfc59c785388bc50d18cc2688aae4b0734915a0" {
+            fail std.sys.io(.Invalid,"Expected Microsoft VC145 x64 runtime 14.52.37029")
+        }
+        std.sys.Fs.write("$payload/vcruntime140.dll",runtime)?
+        invoke("editbin.exe",["/NOLOGO","/SUBSYSTEM:WINDOWS","$payload/Monocyte.exe"])?
+        let file="$path/desktop.iss"
+        std.sys.write_text(file,manifest())?
+        invoke(args[0],["/Q","/DStage=$payload","/DOutput=$out","/DBuild=0.4.0.1",file.clone()])?
+        std.sys.Stdio.eprintln("Built $out/Monocyte-Setup.exe")
+        0
+    }
+}
